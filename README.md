@@ -42,20 +42,70 @@ Tested only with a Rex server on Linux and the Rex Mac app. Untested: a Rex
 server on macOS (closed-pane cleanup uses `/proc`), SSH hosts, other people's
 setups. There are no automated tests yet.
 
-## Try it
+## Set up (once)
 
 ```sh
-# once: put the command on your PATH
+# Put the command on your PATH
 ln -s ~/src/rexbench/rexbench ~/.local/bin/rexbench
-
-rexbench ~/some/project      # from a terminal inside Rex
 ```
 
-Optional keys (Cmd/Ctrl-Shift-F for search): copy `rex/rexbench-keys.lua` to
-`~/.config/rex/`, add `pcall(require, "rexbench-keys")` to
-`~/.config/rex/init.lua`, then run `rex config reload`.
+Optional: Cmd-Shift-F / Ctrl-Shift-F for search, like VS Code.
 
-State (file history, focus, settings) lives in `~/.local/state/rexbench`.
+```sh
+cp ~/src/rexbench/rex/rexbench-keys.lua ~/.config/rex/
+echo 'pcall(require, "rexbench-keys")' >> ~/.config/rex/init.lua
+rex config reload
+```
+
+State (file history, settings) lives in `~/.local/state/rexbench`.
+
+## Use it
+
+1. In any terminal inside Rex, run `rexbench` followed by a project folder:
+
+   ```sh
+   rexbench ~/src/my-project
+   ```
+
+   A new Rex tab opens with buttons, a file tree, an editor and a terminal.
+   Without a folder, it uses the current one.
+2. Click things. **Help** (top left, or F1 in the editor) explains every
+   button.
+3. Use the terminal pane at the bottom for anything: `git`, tests, or an AI
+   CLI such as `claude`. `ide open FILE:LINE` opens a file in the editor
+   from there.
+4. Done? Close the tab. Your files are saved as you type.
+
+Something closed or looks wrong? Click **Bring back closed panes**. Running
+`rexbench` again inside a workbench tab repairs that tab instead of opening a
+new one.
+
+## Work on Rexbench itself
+
+Rexbench is a good place to work on Rexbench:
+
+1. Open it on its own folder:
+
+   ```sh
+   rexbench ~/src/rexbench
+   ```
+
+2. In that tab's terminal pane, start a new AI session (for example
+   `claude`). It runs in `~/src/rexbench`, so it reads
+   [AGENTS.md](AGENTS.md) with the working rules (for example: test in a
+   temporary tab, never restart your panes without checking for unsaved
+   work).
+3. Ask for changes, try them, and commit as usual.
+
+Things to know:
+
+- **Changes reach new panes, not running ones.** A change shows up when a
+  pane restarts or in a new workbench tab. To pick it up everywhere, close
+  the tab and run `rexbench` again (files are autosaved).
+- **You're editing the tool you're sitting in.** If a change breaks the
+  workbench, any plain Rex terminal still works: fix or revert there (for
+  example `git -C ~/src/rexbench stash`) and reopen with `rexbench`.
+- Each change gets a short entry in [docs/HISTORY.md](docs/HISTORY.md).
 
 ## Status
 
