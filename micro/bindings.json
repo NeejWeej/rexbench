@@ -1,0 +1,10 @@
+{
+    "CtrlP": "command:idepalette",
+    "CtrlG": "command:idegit",
+    "CtrlW": "Quit",
+    "F1": "command:idehelp",
+    "F12": "command:idedef",
+    "Ctrl-MouseLeft": "MousePress,command:idedef",
+    "MouseRight": "MousePress,command:idedef",
+    "CtrlB": "command:ideback"
+}
