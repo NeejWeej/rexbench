@@ -1,6 +1,6 @@
-# Baby Rex 🦖
+# Rexbench
 
-*Baby's first IDE, in [Rex](https://superlogical.com).*
+*A VS Code-style workbench in [Rex](https://superlogical.com). Not affiliated with Superlogical.*
 
 A small VS Code-style workbench built from Rex panes and terminal tools you
 probably already have. It's for people who want a file tree, tabs, split
@@ -45,19 +45,22 @@ setups. There are no automated tests yet.
 ## Try it
 
 ```sh
-~/src/babyrex/babyrex ~/some/project      # from a terminal inside Rex
+# once: put the command on your PATH
+ln -s ~/src/rexbench/rexbench ~/.local/bin/rexbench
+
+rexbench ~/some/project      # from a terminal inside Rex
 ```
 
-Optional keys (Cmd/Ctrl-Shift-F for search): copy `rex/babyrex-keys.lua` to
-`~/.config/rex/`, add `pcall(require, "babyrex-keys")` to
+Optional keys (Cmd/Ctrl-Shift-F for search): copy `rex/rexbench-keys.lua` to
+`~/.config/rex/`, add `pcall(require, "rexbench-keys")` to
 `~/.config/rex/init.lua`, then run `rex config reload`.
 
-State (file history, focus, settings) lives in `~/.local/state/babyrex`.
+State (file history, focus, settings) lives in `~/.local/state/rexbench`.
 
 ## Status
 
 Experimental and private. Before publishing: an install script, a dependency
-check, screenshots, a license for Baby Rex's own code, and testing on a second
+check, screenshots, a license for Rexbench's own code, and testing on a second
 machine. `micro/plug/lsp` is a vendored, patched copy of
 [micro-plugin-lsp](https://github.com/AndCake/micro-plugin-lsp) (MIT, see its
 LICENSE and VENDORED.md). See [docs/HISTORY.md](docs/HISTORY.md) for how it was

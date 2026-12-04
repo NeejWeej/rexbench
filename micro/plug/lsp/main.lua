@@ -57,7 +57,7 @@ function startServer(filetype, callback)
 	if envSettings ~= nil and #envSettings > 0 then
 		settings = envSettings
 	end
-	-- babyrex patch: only start the servers that are configured.
+	-- rexbench patch: only start the servers that are configured.
 	if settings ~= nil and #settings > 0 then
 		settings = settings
 	else

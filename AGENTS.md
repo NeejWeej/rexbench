@@ -1,6 +1,6 @@
-# Baby Rex
+# Rexbench
 
-Baby's first IDE, in Rex: a VS Code-style workbench built from Rex panes
+A VS Code-style workbench built from Rex panes
 (micro, yazi, fzf, lazygit, glow). Read [README.md](README.md) and the latest
 sections of [docs/HISTORY.md](docs/HISTORY.md) before changing anything, and
 add a short entry to HISTORY.md for each change: what, why, how it was
@@ -21,7 +21,7 @@ verified, and what is untested.
 
 ## Map
 
-- `babyrex`: the bash entry point. Builds the layout (`ensure_layout`), runs
+- `rexbench`: the bash entry point. Builds the layout (`ensure_layout`), runs
   every pane program (`_editor`, `_tree`, `_buttons`, pop-ups), and handles
   commands like `open`, `grep`, `preview` and `history`. Labels its panes
   `ide-*`.
@@ -34,16 +34,16 @@ verified, and what is untested.
 - `micro/plug/ide/ide.lua`: editor glue (open, back stack, saved status, file
   history copies, current file for the tree).
 - `micro/plug/lsp/`: vendored micro-plugin-lsp (MIT). Patches are marked
-  "babyrex patch"; keep VENDORED.md current.
+  "rexbench patch"; keep VENDORED.md current.
 - `yazi/`: single-click open, a draggable column divider (hover, grip, saved
   width).
-- `rex/babyrex-keys.lua`: Cmd/Ctrl-Shift-F. It acts only in `ide-*` panes.
-- Per-user state lives in `~/.local/state/babyrex`: a `bin/` symlink, focus,
+- `rex/rexbench-keys.lua`: Cmd/Ctrl-Shift-F. It acts only in `ide-*` panes.
+- Per-user state lives in `~/.local/state/rexbench`: a `bin/` symlink, focus,
   current, back, root, history, preview, missing, folded and tree-ratio.
 
 ## Testing rules
 
-- Validate with `bash -n babyrex` and `python3 -m py_compile *.py` (then
+- Validate with `bash -n rexbench` and `python3 -m py_compile *.py` (then
   delete `__pycache__`).
 - Then drive real Rex: open a **temporary** workbench tab on a scratch
   project, act on it with `rex send`, `send-key`, `block call ... write` (SGR

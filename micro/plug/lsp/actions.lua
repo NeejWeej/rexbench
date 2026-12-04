@@ -1,6 +1,6 @@
 local config = import('micro/config')
 
--- babyrex patch: no default shortcuts (Option keys type characters
+-- rexbench patch: no default shortcuts (Option keys type characters
 -- on macOS); the ide plugin binds its own keys.
 local commands = {
 	['hover'] = { action = hoverAction, shortcut = nil },

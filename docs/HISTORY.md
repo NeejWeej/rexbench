@@ -1,11 +1,12 @@
 # History
 
-Baby Rex started on 2026-12-04 as an experimental `ide` script inside a
-personal machine-setup repository and was moved here the same day. Paths in
-the notes below are from that time: `~/.local/state/machine-setup/ide` is now
-`~/.local/state/babyrex`, the `ide` command is now `babyrex` (with `ide` kept
-as an alias inside the workbench's terminals), and `ide/rex/ide-keys.lua` is
-now `rex/babyrex-keys.lua`.
+Rexbench started on 2026-12-04 as an experimental `ide` script inside a
+personal machine-setup repository. It was moved out the same day (briefly
+named "Baby Rex", command `babyrex`) and then renamed Rexbench. Paths in the
+notes below are from the machine-setup days: `~/.local/state/machine-setup/ide`
+is now `~/.local/state/rexbench`, the `ide` command is now `rexbench` (with
+`ide` kept as an alias inside the workbench's terminals), and
+`ide/rex/ide-keys.lua` is now `rex/rexbench-keys.lua`.
 
 ## Experimental `ide` workbench in Rex (2026-12-04)
 

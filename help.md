@@ -1,4 +1,4 @@
-# Baby Rex help
+# Rexbench help
 
 Click **Help** again (or press F1 in the editor) to hide this; it stays where you left it. **q** closes it.
 

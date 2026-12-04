@@ -1,10 +1,10 @@
--- Rex keys for babyrex (baby's first IDE, in Rex). Loaded from ~/.config/rex/init.lua with
---   pcall(require, "babyrex-keys")
+-- Rex keys for Rexbench (a VS Code-style workbench in Rex). Loaded from ~/.config/rex/init.lua with
+--   pcall(require, "rexbench-keys")
 -- Cmd-Shift-F / Ctrl-Shift-F open "Search text", like VS Code, but only while
 -- a workbench pane is focused; in any other pane the key goes through as usual.
 
 local home = os.getenv("HOME") or ""
-local ide = home .. "/.local/state/babyrex/bin/babyrex"
+local ide = home .. "/.local/state/rexbench/bin/rexbench"
 
 local function label_of(view, block_id)
   for _, win in ipairs((view or {}).windows or {}) do

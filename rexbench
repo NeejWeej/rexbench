@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# babyrex: baby's first IDE, in Rex. A small VS Code-style workbench built
-# from Rex panes, with clickable buttons instead of shortcuts to remember.
+# rexbench: a small VS Code-style workbench built from Rex panes, with
+# clickable buttons instead of shortcuts to remember.
 #
-#   babyrex [DIR]          open a workbench tab (or repair this one)
-#   babyrex open FILE[:LINE[:COL]]   open a file in this tab's editor
-#   babyrex palette        files + commands picker (Ctrl-P in the editor)
-#   babyrex grep           search text in the project (Cmd/Ctrl-Shift-F)
-#   babyrex git            show or hide lazygit (Ctrl-G in the editor)
-#   babyrex split          add another editor pane to the right
-#   babyrex term           add another terminal pane
-#   babyrex fix            bring back any closed pane in this tab
-#   babyrex def / back     go to the definition under the cursor / go back
-#   babyrex problems       ruff + ty watcher pane
-#   babyrex help           show the cheat sheet
+#   rexbench [DIR]         open a workbench tab (or repair this one)
+#   rexbench open FILE[:LINE[:COL]]  open a file in this tab's editor
+#   rexbench palette       files + commands picker (Ctrl-P in the editor)
+#   rexbench grep          search text in the project (Cmd/Ctrl-Shift-F)
+#   rexbench git           show or hide lazygit (Ctrl-G in the editor)
+#   rexbench split         add another editor pane to the right
+#   rexbench term          add another terminal pane
+#   rexbench fix           bring back any closed pane in this tab
+#   rexbench def / back    go to the definition under the cursor / go back
+#   rexbench problems      ruff + ty watcher pane
+#   rexbench help          show the cheat sheet
 #
-# Inside the workbench's own terminals, `ide` is a short alias for babyrex.
+# Inside the workbench's own terminals, `ide` is a short alias for rexbench.
 # Layout:  buttons / files | editor / terminal
 # Experimental. Requires Rex, micro, yazi, fzf, fd, rg, jq, python3; lazygit,
 # bat, glow, ruff/ty (or uv) are optional.
@@ -22,13 +22,13 @@ set -euo pipefail
 
 self=$(readlink -f "${BASH_SOURCE[0]}")
 IDE_HOME=$(dirname "$self")
-STATE="${XDG_STATE_HOME:-$HOME/.local/state}/babyrex"
-IDE="$STATE/bin/babyrex"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/rexbench"
+IDE="$STATE/bin/rexbench"
 ROOT="${IDE_ROOT:-$PWD}"
 ROOT_KNOWN=${IDE_ROOT:+1}  # set once we know the tab's project folder
 BUTTON_ROWS=16  # buttons.py resizes itself to fit after it starts
 
-die() { printf 'babyrex: %s\n' "$*" >&2; exit 1; }
+die() { printf 'rexbench: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed"; }
 
 setup_state() {
