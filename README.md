@@ -94,7 +94,8 @@ Rexbench is a good place to work on Rexbench:
    `claude`). It runs in `~/src/rexbench`, so it reads
    [AGENTS.md](AGENTS.md) with the working rules (for example: test in a
    temporary tab, never restart your panes without checking for unsaved
-   work).
+   work) and to run `rexbench whereami` first, which tells it that it is
+   inside your workbench and which tab is yours.
 3. Ask for changes, try them, and commit as usual.
 
 Things to know:

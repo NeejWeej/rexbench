@@ -7,9 +7,12 @@ add a short entry to HISTORY.md for each change: what, why, how it was
 verified, and what is untested.
 
 The usual setup is the README's "Work on Rexbench itself": the user runs you
-in the terminal pane of a Rexbench tab opened on this repository. Your edits
-change the workbench they are using, so test in a separate temporary tab and
-tell them when a change needs a pane restart or a new tab to show up.
+in the terminal pane of a Rexbench tab opened on this repository. **Start by
+running `rexbench whereami`** (or `ide whereami`). It exits 0 inside a
+workbench and prints the tab ID: that tab is the user's, so never close it or
+restart its panes for a test. Your edits change the workbench they are using,
+so test in a separate temporary tab and tell them when a change needs a pane
+restart or a new tab to show up.
 
 ## Who it's for
 

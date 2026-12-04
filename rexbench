@@ -13,6 +13,7 @@
 #   rexbench def / back    go to the definition under the cursor / go back
 #   rexbench problems      ruff + ty watcher pane
 #   rexbench help          show the cheat sheet
+#   rexbench whereami      say whether this terminal is inside a Rexbench tab
 #
 # Inside the workbench's own terminals, `ide` is a short alias for rexbench.
 # Layout:  buttons / files | editor / terminal
@@ -558,6 +559,27 @@ run_history() {
   true
 }
 
+# Tell a program (such as an AI agent) whether it runs inside a Rexbench tab,
+# and which tab and project that is. Exit status: 0 inside, 1 not inside.
+cmd_whereami() {
+  if [[ -z "${REX_BLOCK:-}" ]]; then
+    echo "Not inside Rexbench: this terminal is not a Rex pane."
+    return 1
+  fi
+  locate
+  local label root
+  label=$(label_of "$caller")
+  if [[ "$label" != ide-* ]] && [[ -z "$(block_labeled ide-buttons)$(block_labeled ide-editor)" ]]; then
+    echo "Not inside Rexbench: this Rex tab ($window) has no workbench panes."
+    return 1
+  fi
+  root=$(cat "$STATE/root/${window##*:}" 2>/dev/null || echo "${IDE_ROOT:-unknown}")
+  echo "Inside a Rexbench tab."
+  echo "  tab:     $window (the user's workbench; don't close or restart its panes)"
+  echo "  project: $root"
+  echo "  pane:    $caller (${label:-unlabeled})"
+}
+
 cmd_editor_command() {
   locate
   local editor
@@ -817,6 +839,7 @@ case "${1:-}" in
   popout)    cmd_editor_command idepopout ;;
   follow)    cmd_follow ;;
   history)   cmd_history ;;
+  whereami)  cmd_whereami ;;
   preview)   cmd_preview ;;
   _preview)  shift; run_preview "${1:-}" ;;
   _history)  shift; run_history "${1:-}" ;;
@@ -842,6 +865,6 @@ case "${1:-}" in
   _git)      run_git ;;
   _help)     run_help ;;
   _problems) run_problems ;;
-  -h|--help) sed -n '2,20p' "$self" | sed 's/^# \{0,1\}//' ;;
+  -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$self" ;;
   *)         cmd_new "$@" ;;
 esac

@@ -186,3 +186,13 @@ committed or applied with chezmoi.
 Remaining: user trial; decide on pinning ruff/ty in mise, an `ide` entry point
 in `tools.sh`, and Rex-level keybindings.
 
+## `rexbench whereami` (2026-12-04)
+
+So an AI agent running in a workbench terminal can tell where it is:
+`rexbench whereami` (also `ide whereami`) uses `rex whoami` and the pane
+labels, prints the tab ID, project folder and pane, and exits 0 inside a
+Rexbench tab, 1 otherwise. AGENTS.md tells agents to run it first and to treat
+that tab as the user's. Tested: a plain Rex pane and a non-Rex shell both
+report "Not inside" (exit 1); the terminal of a temporary workbench tab
+reports its tab, project and `ide-term` pane (exit 0). `--help` now prints the
+whole header comment instead of a fixed line range.
