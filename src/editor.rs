@@ -1407,7 +1407,7 @@ impl EditorApp {
                 self.closed_tabs.remove(0);
             }
             self.set_msg(format!(
-                "Closed {fname} · click ↺ Reopen or press Cmd+Shift+T to undo"
+                "Closed {fname} · click ↺ Reopen or press Ctrl+Shift+T to undo"
             ));
         }
         if self.active >= self.docs.len() {
