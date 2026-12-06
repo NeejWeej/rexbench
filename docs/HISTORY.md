@@ -268,3 +268,21 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   `session.undo_close`), plus `cargo test --offline --locked` (24/24) and
   `sh -n install.sh uninstall.sh`. Untested: physical MacBook `Cmd+W` press in
   the Rex Mac app until updated.
+
+## v2.1.6: Stop binding native Rex shortcuts (`Cmd+W`, `Cmd+D`, `Cmd+F`, `Cmd+Shift+T`) (2026-12-06)
+
+- **Root cause**: User testing on Rex Mac App confirmed `rex.bind(key, "action_name")`
+  does not fire on keypress in Rex Mac App 1.0.x (while `rex.bind(key, fn)`
+  permanently shadows built-in Rex bindings underneath it).
+- **Fix (`lua/rexbench.lua`, `README.md`, `src/modals.rs`, `src/editor.rs`)**:
+  - Removed `cmd+w`, `shift+cmd+t`, `cmd+f`, and `cmd+d` bindings from
+    `lua/rexbench.lua` completely so Rex Mac App retains 100% native control of
+    Close, Undo Close, Terminal Find, and Split Right everywhere.
+  - Kept only non-conflicting editor bindings (`cmd+s`, `cmd+z`, `shift+cmd+z`,
+    `alt+cmd+f`, `cmd+/`) and global Rexbench bindings (`cmd+shift+e/b/o/f/g`,
+    `ctrl+shift+f`, `ctrl+cmd+←/→`).
+  - Updated Help/toast hints to `Ctrl+W` / `×`, `Ctrl+Shift+T` / `↺ Reopen`,
+    `Ctrl+F` / `Option+Cmd+F` (`Ctrl+H`), and bumped `Cargo.toml` to `2.1.6`.
+- **Verified**: `cargo test --offline` (24/24), `rex config check` (13 bindings,
+  0 warnings), `client.keymap` confirms `cmd+w`/`cmd+d`/`cmd+f`/`shift+cmd+t`
+  are completely absent from Rexbench's bindings.

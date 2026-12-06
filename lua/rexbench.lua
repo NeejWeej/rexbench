@@ -9,9 +9,9 @@
 --   - Cmd+Shift+O : Quick Open file or > command
 --   - Cmd+Shift+F : Project-wide text search
 --   - Cmd+Shift+G : Built-in Git diff, stage & commit
---   - Cmd+S / Cmd+Z / Shift+Cmd+Z / Option+Cmd+F / Cmd+F / Cmd+W / Shift+Cmd+T / Cmd+D / Cmd+/
---     inside Rexbench editors (context-aware: delegates Cmd+W/D/F/Shift+T back to native Rex
---     client actions outside rb-editor so zero Rex shortcuts are shadowed!)
+--   - Cmd+S / Cmd+Z / Shift+Cmd+Z / Option+Cmd+F / Cmd+/ inside Rexbench editors
+--     (never binds Cmd+W, Cmd+D, Cmd+F, Shift+Cmd+T, Cmd+H, or Option+Z so native Rex
+--     and macOS shortcuts are 100% untouched everywhere!)
 
 local M = {}
 M.bin = nil
@@ -330,73 +330,12 @@ function M.setup(opts)
     run = function(ctx) return resize_sidebar(ctx, -step, opts) end,
   }
 
-  -- Context-aware editor shortcuts:
-  -- 1. Keys that overlap with Rex's built-in Mac defaults MUST use `rex.action` +
-  --    `rex.client.queue(...)` fallback because `rex.bind(key, fn)` (`client.key.forward`)
-  --    shadows lower bindings even when `fn` returns `false`.
-  -- 2. Keys that conflict with macOS system defaults (`Cmd+H` Hide App, `Option+Z` text)
-  --    are intentionally NOT bound globally (use `Option+Cmd+F` / `Ctrl+H` for Replace and
-  --    the `Wrap` pill for soft wrap).
+  -- Non-conflicting editor shortcuts (forwarded via Kitty protocol ONLY inside rb-editor).
+  -- Intentionally does NOT bind Cmd+W, Cmd+D, Cmd+F, Shift+Cmd+T, Cmd+H, or Option+Z
+  -- because Rex's `client.key.forward` shadows built-in client bindings even when a Lua
+  -- callback returns `false`. Inside rb-editor, use × / Ctrl+W (close tab), ↺ Reopen /
+  -- Ctrl+Shift+T (reopen tab), Ctrl+F / Option+Cmd+F (find/replace), Ctrl+D (duplicate).
   if opts.editor_keys ~= false then
-    local function send_editor_key(ctx, k)
-      rex.call("block.event", sess_args(ctx, {
-        block_id = ctx.block_id,
-        event = { type = "key", payload = {
-          key = k[1], mods = k[3], consumed_mods = "", text = "",
-          unshifted_codepoint = k[2], composing = false, action = "press",
-        } },
-      }))
-    end
-
-    local delegated_keys = {
-      {
-        combo = "cmd+w",
-        name = "rexbench_close",
-        title = "Rexbench: Close Editor Tab (or Pane)",
-        key = { "key_w", 119, "super" },
-        fallback = "client.close",
-      },
-      {
-        combo = "shift+cmd+t",
-        name = "rexbench_reopen",
-        title = "Rexbench: Reopen Closed Editor Tab (or Undo Close)",
-        key = { "key_t", 116, "shift+super" },
-        fallback = "session.undo_close",
-      },
-      {
-        combo = "cmd+f",
-        name = "rexbench_find_in_pane",
-        title = "Rexbench: Find in Editor (or Terminal)",
-        key = { "key_f", 102, "super" },
-        fallback = "client.find.open",
-      },
-      {
-        combo = "cmd+d",
-        name = "rexbench_dup_or_split",
-        title = "Rexbench: Duplicate Line (or Split Pane Right)",
-        key = { "key_d", 100, "super" },
-        fallback = "pane.split.right",
-      },
-    }
-    for _, spec in ipairs(delegated_keys) do
-      rex.action{
-        name = spec.name,
-        title = spec.title,
-        keywords = "rexbench editor " .. spec.fallback,
-        run = function(ctx)
-          local b = ctx.block_id and block_info(ctx, ctx.block_id)
-          if b and b.label == EDITOR then
-            send_editor_key(ctx, spec.key)
-            return true
-          end
-          rex.client.queue(spec.fallback)
-          return true
-        end,
-      }
-      rex.bind(spec.combo, spec.name)
-    end
-
-    -- Non-conflicting editor shortcuts (unused by Rex defaults)
     local editor_only_keys = {
       ["cmd+s"]       = { "key_s",     115, "super" },
       ["cmd+z"]       = { "key_z",     122, "super" },
@@ -408,7 +347,13 @@ function M.setup(opts)
       rex.bind(combo, function(ctx)
         local b = ctx.block_id and block_info(ctx, ctx.block_id)
         if not (b and b.label == EDITOR) then return false end
-        send_editor_key(ctx, k)
+        rex.call("block.event", sess_args(ctx, {
+          block_id = ctx.block_id,
+          event = { type = "key", payload = {
+            key = k[1], mods = k[3], consumed_mods = "", text = "",
+            unshifted_codepoint = k[2], composing = false, action = "press",
+          } },
+        }))
         return true
       end)
     end
