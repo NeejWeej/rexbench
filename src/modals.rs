@@ -24,7 +24,60 @@ use crate::syntax::{Lang, highlight_line};
 use crate::term::{
     Event, Key, MouseBtn, MouseKind, RawTerminal, TermSize, drain_stdin, parse_events, take_resized,
 };
-use crate::theme::{Rgb, RowBuf, Style, Theme, icon_for, str_width, truncate};
+use crate::theme::{LineInput, Rgb, RowBuf, ScreenDiff, Style, Theme, icon_for, str_width, truncate};
+
+struct InputMouseState {
+    dragging: bool,
+    last_click: (usize, Instant, u8),
+}
+
+impl InputMouseState {
+    fn new() -> Self {
+        Self {
+            dragging: false,
+            last_click: (usize::MAX, Instant::now() - Duration::from_secs(10), 0),
+        }
+    }
+
+    fn down(&mut self, inp: &mut LineInput, rel_col: usize, shift: bool) {
+        let now = Instant::now();
+        let clicks = if self.last_click.0 == rel_col
+            && now.duration_since(self.last_click.1) < Duration::from_millis(450)
+        {
+            (self.last_click.2 % 3) + 1
+        } else {
+            1
+        };
+        self.last_click = (rel_col, now, clicks);
+        match clicks {
+            1 => {
+                inp.click(rel_col, shift);
+                self.dragging = true;
+            }
+            2 => {
+                inp.select_word_at(rel_col);
+                self.dragging = false;
+            }
+            _ => {
+                inp.select_all();
+                self.dragging = false;
+            }
+        }
+    }
+
+    fn drag(&mut self, inp: &mut LineInput, rel_col: usize) -> bool {
+        if self.dragging {
+            inp.drag(rel_col);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn up(&mut self) {
+        self.dragging = false;
+    }
+}
 
 fn spawn_self(root: &Path, args: &[&str]) {
     let bin = std::env::current_exe()
@@ -97,11 +150,15 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
 
     let files = list_project_files(&root);
     let git_status = GitStatus::load(&root, false);
-    let mut query = String::new();
+    let mut query = LineInput::default();
+    let mut imouse = InputMouseState::new();
+    let mut input_x0 = 3usize;
     let mut sel = 0usize;
     let mut top = 0usize;
     let mut hover_row: Option<usize> = None;
     let mut input_buf = Vec::new();
+    let mut screen = ScreenDiff::default();
+    let mut prev_cache: Option<(PathBuf, usize, usize, Vec<(usize, String, Lang)>)> = None;
 
     #[derive(Clone)]
     struct Item {
@@ -212,18 +269,19 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
         out
     };
 
-    let mut items = filter_items(&query);
+    let mut items = filter_items(query.as_str());
     let mut dirty = true;
 
     loop {
         if take_resized() {
             sz = TermSize::query(libc::STDIN_FILENO);
+            screen.invalidate();
             dirty = true;
         }
         if dirty {
             let cols = sz.cols;
             let rows = sz.rows;
-            let mut frame = String::with_capacity(cols * rows * 6);
+            let mut screen_rows: Vec<String> = Vec::with_capacity(rows);
             let list_w = (cols * 45 / 100).clamp(24, 60).min(cols);
             let prev_w = cols.saturating_sub(list_w + 1);
             let body_h = rows.saturating_sub(3);
@@ -237,30 +295,33 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
             // Row 0: Search input bar
             let mut rb = RowBuf::new(1, cols, theme.fg, theme.bar_bg);
             rb.push(" \u{f002} ", Style::new().fg(theme.accent).bg(theme.bar_bg).bold());
-            if query.is_empty() {
-                rb.push("▏", Style::new().fg(theme.accent).bg(theme.bar_bg));
-                rb.push(
-                    "Type a file name, ~/path, file:42, or > command…",
-                    Style::new().fg(theme.dim_fg).bg(theme.bar_bg),
-                );
-            } else {
-                rb.push(&query, Style::new().fg(theme.heading_fg).bg(theme.bar_bg).bold());
-                rb.push("▏", Style::new().fg(theme.accent).bg(theme.bar_bg));
-            }
+            input_x0 = rb.used;
             let count = format!("{} items ", items.len());
+            let max_in_w = cols.saturating_sub(input_x0 + count.len() + 1).max(4);
+            query.render(
+                &mut rb,
+                max_in_w,
+                true,
+                "Type a file name, ~/path, file:42, or > command…",
+                Style::new().fg(theme.heading_fg).bg(theme.bar_bg).bold(),
+                Style::new().fg(theme.dim_fg).bg(theme.bar_bg),
+                Style::new().fg(theme.accent_fg).bg(theme.accent).bold(),
+                Style::new().fg(theme.heading_fg).bg(theme.sel_bg).bold(),
+                Style::new().fg(theme.accent).bg(theme.bar_bg),
+            );
             if cols > rb.used + count.len() {
                 rb.push(&" ".repeat(cols - rb.used - count.len()), Style::new().bg(theme.bar_bg));
                 rb.push(&count, Style::new().fg(theme.dim_fg).bg(theme.bar_bg));
             }
-            frame.push_str(&rb.finish(theme.bar_bg));
+            screen_rows.push(rb.finish(theme.bar_bg));
 
             // Row 1: Separator
             let mut rb = RowBuf::new(2, cols, theme.border, theme.bg);
             rb.push(&"─".repeat(cols), Style::new().fg(theme.border).bg(theme.bg));
-            frame.push_str(&rb.finish(theme.bg));
+            screen_rows.push(rb.finish(theme.bg));
 
-            // Load preview lines for selected item
-            let (_, target_line, _) = parse_query(&query);
+            // Load preview lines for selected item (cached to avoid disk I/O while moving cursor)
+            let (_, target_line, _) = parse_query(query.as_str());
             let preview_lines: Vec<(usize, String, Lang)> = if prev_w >= 16 {
                 if let Some(it) = items.get(sel) {
                     if it.is_cmd {
@@ -269,16 +330,23 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                         vec![(0, format!("Folder: {} (Enter to browse)", it.label), Lang::Plain)]
                     } else {
                         let p = it.full_path.clone().unwrap_or_else(|| root.join(&it.label));
-                        let lang = Lang::from_path(&p);
                         let start_l = target_line.unwrap_or(1).saturating_sub(6);
-                        fs::read_to_string(&p)
-                            .unwrap_or_default()
-                            .lines()
-                            .enumerate()
-                            .skip(start_l)
-                            .take(body_h)
-                            .map(|(i, l)| (i + 1, l.to_string(), lang))
-                            .collect()
+                        let cache_hit = prev_cache
+                            .as_ref()
+                            .is_some_and(|(cp, cs, ch, _)| *cp == p && *cs == start_l && *ch == body_h);
+                        if !cache_hit {
+                            let lang = Lang::from_path(&p);
+                            let lines: Vec<(usize, String, Lang)> = fs::read_to_string(&p)
+                                .unwrap_or_default()
+                                .lines()
+                                .enumerate()
+                                .skip(start_l)
+                                .take(body_h)
+                                .map(|(i, l)| (i + 1, l.to_string(), lang))
+                                .collect();
+                            prev_cache = Some((p, start_l, body_h, lines));
+                        }
+                        prev_cache.as_ref().map(|c| c.3.clone()).unwrap_or_default()
                     }
                 } else {
                     Vec::new()
@@ -362,20 +430,23 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                         }
                     }
                 }
-                frame.push_str(&rb.finish(theme.bg));
+                screen_rows.push(rb.finish(theme.bg));
             }
 
             // Bottom hint row
             if rows >= 3 {
                 let mut rb = RowBuf::new(rows, cols, theme.dim_fg, theme.bar_bg);
                 rb.push(
-                    " Click or Enter to open · ↑/↓ move · Esc closes",
+                    " Click or Enter to open · ←/→ edit · ↑/↓ move · Esc closes",
                     Style::new().fg(theme.dim_fg).bg(theme.bar_bg),
                 );
-                frame.push_str(&rb.finish(theme.bar_bg));
+                screen_rows.push(rb.finish(theme.bar_bg));
             }
 
-            let _ = term.write_all(&frame);
+            let diff = screen.diff(cols, screen_rows);
+            if !diff.is_empty() {
+                let _ = term.write_all(&diff);
+            }
             dirty = false;
         }
 
@@ -395,18 +466,29 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                         dirty = false;
                     } else {
                         theme = Theme::from_terminal(tbg, tfg, None);
+                        screen.invalidate();
                     }
                 }
                 Event::ColorScheme { light } => {
                     tbg = None;
                     tfg = None;
                     theme = Theme::from_terminal(None, None, Some(light));
+                    screen.invalidate();
                     term.query_theme();
                 }
-                Event::Mouse { kind, row, .. } => {
+                Event::Mouse { kind, row, col, mods } => {
                     hover_row = Some(row);
                     match kind {
-                        MouseKind::Move | MouseKind::Up(_) => { dirty = false; }
+                        MouseKind::Move => { dirty = false; }
+                        MouseKind::Up(_) => {
+                            imouse.up();
+                            dirty = false;
+                        }
+                        MouseKind::Drag(MouseBtn::Left) => {
+                            if !imouse.drag(&mut query, col.saturating_sub(input_x0)) {
+                                dirty = false;
+                            }
+                        }
                         MouseKind::ScrollUp => sel = sel.saturating_sub(3),
                         MouseKind::ScrollDown => {
                             if !items.is_empty() {
@@ -414,12 +496,14 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                             }
                         }
                         MouseKind::Down(MouseBtn::Left) => {
-                            if row >= 2 && row + 1 < sz.rows {
+                            if row == 0 {
+                                imouse.down(&mut query, col.saturating_sub(input_x0), mods.shift);
+                            } else if row >= 2 && row + 1 < sz.rows {
                                 let idx = top + (row - 2);
                                 if let Some(it) = items.get(idx).cloned() {
                                     if it.is_dir {
-                                        query = it.label;
-                                        items = filter_items(&query);
+                                        query = LineInput::new(it.label);
+                                        items = filter_items(query.as_str());
                                         sel = 0;
                                         top = 0;
                                     } else {
@@ -427,7 +511,7 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                                         if it.is_cmd {
                                             spawn_self(&root, &[it.cmd_arg]);
                                         } else {
-                                            let (_, line, col) = parse_query(&query);
+                                            let (_, line, col) = parse_query(query.as_str());
                                             let target = it.full_path.unwrap_or_else(|| root.join(&it.label));
                                             let mut spec = target.display().to_string();
                                             if let Some(l) = line {
@@ -460,8 +544,8 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                     Key::Enter => {
                         if let Some(it) = items.get(sel).cloned() {
                             if it.is_dir {
-                                query = it.label;
-                                items = filter_items(&query);
+                                query = LineInput::new(it.label);
+                                items = filter_items(query.as_str());
                                 sel = 0;
                                 top = 0;
                             } else {
@@ -469,7 +553,7 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                                 if it.is_cmd {
                                     spawn_self(&root, &[it.cmd_arg]);
                                 } else {
-                                    let (_, line, col) = parse_query(&query);
+                                    let (_, line, col) = parse_query(query.as_str());
                                     let target = it.full_path.unwrap_or_else(|| root.join(&it.label));
                                     let mut spec = target.display().to_string();
                                     if let Some(l) = line {
@@ -484,31 +568,23 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                             }
                         }
                     }
-                    Key::Backspace => {
-                        query.pop();
-                        items = filter_items(&query);
-                        sel = 0;
-                        top = 0;
+                    _ => {
+                        let (handled, changed) = query.handle_key(k, mods);
+                        if !handled {
+                            dirty = false;
+                        } else if changed {
+                            items = filter_items(query.as_str());
+                            sel = 0;
+                            top = 0;
+                        }
                     }
-                    Key::Char('u') if mods.ctrl => {
-                        query.clear();
-                        items = filter_items(&query);
-                        sel = 0;
-                        top = 0;
-                    }
-                    Key::Char(ch) if !mods.ctrl && !mods.cmd && !mods.alt => {
-                        query.push(ch);
-                        items = filter_items(&query);
-                        sel = 0;
-                        top = 0;
-                    }
-                    _ => {}
                 },
                 Event::Paste(p) => {
-                    query.push_str(&p.replace('\n', ""));
-                    items = filter_items(&query);
-                    sel = 0;
-                    top = 0;
+                    if query.insert_str(&p.replace('\n', "")) {
+                        items = filter_items(query.as_str());
+                        sel = 0;
+                        top = 0;
+                    }
                 }
             }
         }
@@ -721,8 +797,10 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
     let mut match_case = false;
     let mut whole_word = false;
     let mut use_regex = false;
-    let mut query = initial_query;
-    let mut results = run_rg_search(&root, &query, &active_exts, match_case, whole_word, use_regex);
+    let mut query = LineInput::new(initial_query);
+    let mut imouse = InputMouseState::new();
+    let mut input_x0 = 11usize;
+    let mut results = run_rg_search(&root, query.as_str(), &active_exts, match_case, whole_word, use_regex);
     let mut sel = 0usize;
     let mut top = 0usize;
     let mut hover: Option<(usize, usize)> = None;
@@ -730,11 +808,13 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
     let mut input_buf = Vec::new();
     let mut dirty = true;
     let mut pending_search: Option<Instant> = None;
+    let mut screen = ScreenDiff::default();
+    let mut prev_cache: Option<(PathBuf, usize, usize, Vec<(usize, String, Lang)>)> = None;
 
     loop {
         if let Some(when) = pending_search {
             if Instant::now() >= when {
-                results = run_rg_search(&root, &query, &active_exts, match_case, whole_word, use_regex);
+                results = run_rg_search(&root, query.as_str(), &active_exts, match_case, whole_word, use_regex);
                 sel = 0;
                 top = 0;
                 pending_search = None;
@@ -743,33 +823,37 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
         }
         if take_resized() {
             sz = TermSize::query(libc::STDIN_FILENO);
+            screen.invalidate();
             dirty = true;
         }
         if dirty {
             btns.clear();
             let cols = sz.cols;
             let rows = sz.rows;
-            let mut frame = String::with_capacity(cols * rows * 6);
+            let mut screen_rows: Vec<String> = Vec::with_capacity(rows);
 
             // Row 0: Search input
             let mut rb = RowBuf::new(1, cols, theme.fg, theme.bar_bg);
             rb.push(" \u{f00e} Search: ", Style::new().fg(theme.accent).bg(theme.bar_bg).bold());
-            if query.is_empty() {
-                rb.push("▏", Style::new().fg(theme.accent).bg(theme.bar_bg));
-                rb.push(
-                    "Type text to search (add in:src/, not:tests/, or dir:~/other)…",
-                    Style::new().fg(theme.dim_fg).bg(theme.bar_bg),
-                );
-            } else {
-                rb.push(&query, Style::new().fg(theme.heading_fg).bg(theme.bar_bg).bold());
-                rb.push("▏", Style::new().fg(theme.accent).bg(theme.bar_bg));
-            }
+            input_x0 = rb.used;
             let cnt = format!("{} matches ", results.len());
+            let max_in_w = cols.saturating_sub(input_x0 + cnt.len() + 1).max(4);
+            query.render(
+                &mut rb,
+                max_in_w,
+                true,
+                "Type text to search (add in:src/, not:tests/, or dir:~/other)…",
+                Style::new().fg(theme.heading_fg).bg(theme.bar_bg).bold(),
+                Style::new().fg(theme.dim_fg).bg(theme.bar_bg),
+                Style::new().fg(theme.accent_fg).bg(theme.accent).bold(),
+                Style::new().fg(theme.heading_fg).bg(theme.sel_bg).bold(),
+                Style::new().fg(theme.accent).bg(theme.bar_bg),
+            );
             if cols > rb.used + cnt.len() {
                 rb.push(&" ".repeat(cols - rb.used - cnt.len()), Style::new().bg(theme.bar_bg));
                 rb.push(&cnt, Style::new().fg(theme.dim_fg).bg(theme.bar_bg));
             }
-            frame.push_str(&rb.finish(theme.bar_bg));
+            screen_rows.push(rb.finish(theme.bar_bg));
 
             // Row 1: Clickable extension pills
             let mut rb = RowBuf::new(2, cols, theme.fg, theme.bar_bg);
@@ -794,7 +878,7 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
             for ext in &top_exts {
                 add_pill(&mut rb, 1, &format!(".{ext}"), active_exts.contains(ext), SearchBtn::Ext(ext.clone()));
             }
-            frame.push_str(&rb.finish(theme.bar_bg));
+            screen_rows.push(rb.finish(theme.bar_bg));
 
             // Row 2: Clickable option pills (Case, Whole word, Regex)
             let mut rb = RowBuf::new(3, cols, theme.fg, theme.bar_bg);
@@ -802,14 +886,14 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
             add_pill(&mut rb, 2, "Aa Match case", match_case, SearchBtn::MatchCase);
             add_pill(&mut rb, 2, "ab Whole word", whole_word, SearchBtn::WholeWord);
             add_pill(&mut rb, 2, ".* Regex", use_regex, SearchBtn::Regex);
-            frame.push_str(&rb.finish(theme.bar_bg));
+            screen_rows.push(rb.finish(theme.bar_bg));
 
             // Row 3: Separator
             let mut rb = RowBuf::new(4, cols, theme.border, theme.bg);
             rb.push(&"─".repeat(cols), Style::new().fg(theme.border).bg(theme.bg));
-            frame.push_str(&rb.finish(theme.bg));
+            screen_rows.push(rb.finish(theme.bg));
 
-            // Split body: top preview (45%), bottom results list (55%)
+            // Split body: top preview (42%), bottom results list (58%)
             let body_h = rows.saturating_sub(5);
             let prev_h = if body_h >= 12 { body_h * 42 / 100 } else { 0 };
             let list_h = body_h.saturating_sub(if prev_h > 0 { prev_h + 1 } else { 0 });
@@ -820,21 +904,28 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
                 top = sel + 1 - list_h;
             }
 
-            // Preview area
+            // Preview area (cached so moving cursor / hovering does zero disk I/O)
             if prev_h > 0 {
                 let hit = results.get(sel);
                 let prev_lines: Vec<(usize, String, Lang)> = if let Some(h) = hit {
                     let p = &h.abs_path;
-                    let lang = Lang::from_path(p);
                     let start = h.line.saturating_sub(prev_h / 2 + 1);
-                    fs::read_to_string(p)
-                        .unwrap_or_default()
-                        .lines()
-                        .enumerate()
-                        .skip(start)
-                        .take(prev_h)
-                        .map(|(i, l)| (i + 1, l.to_string(), lang))
-                        .collect()
+                    let cache_hit = prev_cache
+                        .as_ref()
+                        .is_some_and(|(cp, cs, ch, _)| cp == p && *cs == start && *ch == prev_h);
+                    if !cache_hit {
+                        let lang = Lang::from_path(p);
+                        let lines: Vec<(usize, String, Lang)> = fs::read_to_string(p)
+                            .unwrap_or_default()
+                            .lines()
+                            .enumerate()
+                            .skip(start)
+                            .take(prev_h)
+                            .map(|(i, l)| (i + 1, l.to_string(), lang))
+                            .collect();
+                        prev_cache = Some((p.clone(), start, prev_h, lines));
+                    }
+                    prev_cache.as_ref().map(|c| c.3.clone()).unwrap_or_default()
                 } else {
                     Vec::new()
                 };
@@ -850,14 +941,14 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
                         for sp in highlight_line(line, *lang, &theme) {
                             rb.push(&sp.text, sp.style.bg(bg));
                         }
-                        frame.push_str(&rb.finish(bg));
+                        screen_rows.push(rb.finish(bg));
                     } else {
-                        frame.push_str(&rb.finish(theme.bg));
+                        screen_rows.push(rb.finish(theme.bg));
                     }
                 }
                 let mut rb = RowBuf::new(5 + prev_h, cols, theme.border, theme.bg);
                 rb.push(&"─".repeat(cols), Style::new().fg(theme.border).bg(theme.bg));
-                frame.push_str(&rb.finish(theme.bg));
+                screen_rows.push(rb.finish(theme.bg));
             }
 
             // Results list
@@ -883,19 +974,22 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
                     let rem = cols.saturating_sub(rb.used + 1);
                     rb.push(&truncate(&h.text, rem), Style::new().fg(theme.fg).bg(bg));
                 }
-                frame.push_str(&rb.finish(bg));
+                screen_rows.push(rb.finish(bg));
             }
 
             if rows >= 5 {
                 let mut rb = RowBuf::new(rows, cols, theme.dim_fg, theme.bar_bg);
                 rb.push(
-                    " Click pills above to filter · Enter or click match to jump · Esc closes",
+                    " Click or ←/→ to edit query · click pills to filter · Enter/click match to jump · Esc",
                     Style::new().fg(theme.dim_fg).bg(theme.bar_bg),
                 );
-                frame.push_str(&rb.finish(theme.bar_bg));
+                screen_rows.push(rb.finish(theme.bar_bg));
             }
 
-            let _ = term.write_all(&frame);
+            let diff = screen.diff(cols, screen_rows);
+            if !diff.is_empty() {
+                let _ = term.write_all(&diff);
+            }
             dirty = false;
         }
 
@@ -911,7 +1005,7 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
             if let Event::Mouse { kind: MouseKind::Move, row, col, .. } = ev {
                 let prev = hover;
                 hover = Some((row, col));
-                if prev.map(|(r, _)| r) != Some(row) || row <= 2 {
+                if prev.map(|(r, _)| r) != Some(row) || row == 1 || row == 2 {
                     dirty = true;
                 }
                 continue;
@@ -925,17 +1019,28 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
                         dirty = false;
                     } else {
                         theme = Theme::from_terminal(tbg, tfg, None);
+                        screen.invalidate();
                     }
                 }
                 Event::ColorScheme { light } => {
                     tbg = None;
                     tfg = None;
                     theme = Theme::from_terminal(None, None, Some(light));
+                    screen.invalidate();
                     term.query_theme();
                 }
-                Event::Mouse { kind, col, row, .. } => {
+                Event::Mouse { kind, col, row, mods } => {
                     hover = Some((row, col));
                     match kind {
+                        MouseKind::Up(_) => {
+                            imouse.up();
+                            dirty = false;
+                        }
+                        MouseKind::Drag(MouseBtn::Left) => {
+                            if !imouse.drag(&mut query, col.saturating_sub(input_x0)) {
+                                dirty = false;
+                            }
+                        }
                         MouseKind::ScrollUp => sel = sel.saturating_sub(3),
                         MouseKind::ScrollDown => {
                             if !results.is_empty() {
@@ -943,6 +1048,10 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
                             }
                         }
                         MouseKind::Down(MouseBtn::Left) => {
+                            if row == 0 {
+                                imouse.down(&mut query, col.saturating_sub(input_x0), mods.shift);
+                                continue;
+                            }
                             if let Some((_, _, _, b)) = btns
                                 .iter()
                                 .find(|(r, x0, x1, _)| *r == row && col >= *x0 && col < *x1)
@@ -959,7 +1068,7 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
                                     SearchBtn::WholeWord => whole_word = !whole_word,
                                     SearchBtn::Regex => use_regex = !use_regex,
                                 }
-                                results = run_rg_search(&root, &query, &active_exts, match_case, whole_word, use_regex);
+                                results = run_rg_search(&root, query.as_str(), &active_exts, match_case, whole_word, use_regex);
                                 sel = 0;
                                 top = 0;
                                 continue;
@@ -994,23 +1103,19 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
                             return Ok(());
                         }
                     }
-                    Key::Backspace => {
-                        query.pop();
-                        pending_search = Some(Instant::now() + Duration::from_millis(80));
+                    _ => {
+                        let (handled, changed) = query.handle_key(k, mods);
+                        if !handled {
+                            dirty = false;
+                        } else if changed {
+                            pending_search = Some(Instant::now() + Duration::from_millis(70));
+                        }
                     }
-                    Key::Char('u') if mods.ctrl => {
-                        query.clear();
-                        pending_search = Some(Instant::now() + Duration::from_millis(30));
-                    }
-                    Key::Char(ch) if !mods.ctrl && !mods.cmd && !mods.alt => {
-                        query.push(ch);
-                        pending_search = Some(Instant::now() + Duration::from_millis(80));
-                    }
-                    _ => {}
                 },
                 Event::Paste(p) => {
-                    query.push_str(&p.replace('\n', " "));
-                    pending_search = Some(Instant::now() + Duration::from_millis(50));
+                    if query.insert_str(&p) {
+                        pending_search = Some(Instant::now() + Duration::from_millis(40));
+                    }
                 }
             }
         }
@@ -1088,7 +1193,9 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
     let mut sel = 0usize;
     let mut top = 0usize;
     let mut diff_scroll = 0usize;
-    let mut commit_msg = String::new();
+    let mut commit_msg = LineInput::default();
+    let mut cmouse = InputMouseState::new();
+    let mut commit_x0 = 10usize;
     let mut typing_commit = false;
     let mut confirm_discard = false;
     let mut notice: Option<(String, Instant)> = None;
@@ -1340,25 +1447,28 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                 rb.push(" Commit: ", Style::new().fg(theme.accent).bg(theme.bar_bg).bold());
                 let msg_bg = if typing_commit { theme.tab_active_bg } else { theme.pill_bg };
                 let box_w = cols.saturating_sub(26).max(16);
-                let shown = if commit_msg.is_empty() && !typing_commit {
-                    "Click here (or press c) to write a commit message…"
-                } else {
-                    commit_msg.as_str()
-                };
-                let mut txt = truncate(shown, box_w.saturating_sub(2));
-                if typing_commit {
-                    txt.push('▏');
-                }
-                let padded = format!(" {txt}{} ", " ".repeat(box_w.saturating_sub(str_width(&txt) + 2)));
-                rb.push(
-                    &padded,
-                    Style::new()
-                        .fg(if commit_msg.is_empty() && !typing_commit { theme.dim_fg } else { theme.heading_fg })
-                        .bg(msg_bg),
+                let cstart = rb.used;
+                rb.push(" ", Style::new().bg(msg_bg));
+                commit_x0 = rb.used;
+                let inner_w = box_w.saturating_sub(2).max(4);
+                commit_msg.render(
+                    &mut rb,
+                    inner_w,
+                    typing_commit,
+                    "Click here (or press c) to write a commit message…",
+                    Style::new().fg(theme.heading_fg).bg(msg_bg),
+                    Style::new().fg(theme.dim_fg).bg(msg_bg),
+                    Style::new().fg(theme.accent_fg).bg(theme.accent).bold(),
+                    Style::new().fg(theme.heading_fg).bg(theme.sel_bg),
+                    Style::new().fg(theme.accent).bg(msg_bg),
                 );
+                let cend = cstart + box_w;
+                if rb.used < cend {
+                    rb.push(&" ".repeat(cend - rb.used), Style::new().bg(msg_bg));
+                }
                 let box_x1 = rb.used;
                 rb.push(" ", Style::new().bg(theme.bar_bg));
-                add_btn(&mut rb, rows - 1, "Commit", !commit_msg.trim().is_empty(), false, GitBtn::DoCommit);
+                add_btn(&mut rb, rows - 1, "Commit", !commit_msg.as_str().trim().is_empty(), false, GitBtn::DoCommit);
                 btns.push((rows - 1, box_x0, box_x1, GitBtn::CommitBox));
 
                 if let Some((ref m, exp)) = notice {
@@ -1474,9 +1584,18 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                     theme = Theme::from_terminal(None, None, Some(light));
                     term.query_theme();
                 }
-                Event::Mouse { kind, col, row, .. } => {
+                Event::Mouse { kind, col, row, mods } => {
                     hover = Some((row, col));
                     match kind {
+                        MouseKind::Up(_) => {
+                            cmouse.up();
+                            dirty = false;
+                        }
+                        MouseKind::Drag(MouseBtn::Left) if typing_commit => {
+                            if !cmouse.drag(&mut commit_msg, col.saturating_sub(commit_x0)) {
+                                dirty = false;
+                            }
+                        }
                         MouseKind::ScrollUp => {
                             if col >= list_w {
                                 diff_scroll = diff_scroll.saturating_sub(3);
@@ -1502,7 +1621,10 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                                 .cloned()
                             {
                                 match b {
-                                    GitBtn::CommitBox => typing_commit = true,
+                                    GitBtn::CommitBox => {
+                                        typing_commit = true;
+                                        cmouse.down(&mut commit_msg, col.saturating_sub(commit_x0), mods.shift);
+                                    }
                                     GitBtn::Lazygit => {
                                         drop(term);
                                         let _ = Command::new("lazygit").current_dir(&root).status();
@@ -1576,7 +1698,7 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                                         }
                                     }
                                     GitBtn::DoCommit => {
-                                        let msg = commit_msg.trim().to_string();
+                                        let msg = commit_msg.as_str().trim().to_string();
                                         if msg.is_empty() {
                                             typing_commit = true;
                                             notice = Some(("Write a commit message first".into(), Instant::now() + Duration::from_secs(3)));
@@ -1623,7 +1745,7 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                         match k {
                             Key::Esc => typing_commit = false,
                             Key::Enter => {
-                                let msg = commit_msg.trim().to_string();
+                                let msg = commit_msg.as_str().trim().to_string();
                                 if !msg.is_empty() {
                                     if !entries.iter().any(|e| e.staged) {
                                         let _ = run_git_status_msg(&root, &["add", "-A"]);
@@ -1642,9 +1764,9 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                                     }
                                 }
                             }
-                            Key::Backspace => { commit_msg.pop(); }
-                            Key::Char(ch) if !mods.ctrl && !mods.cmd && !mods.alt => commit_msg.push(ch),
-                            _ => {}
+                            _ => {
+                                let _ = commit_msg.handle_key(k, mods);
+                            }
                         }
                         continue;
                     }
@@ -1696,7 +1818,7 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                     }
                 }
                 Event::Paste(p) if typing_commit => {
-                    commit_msg.push_str(&p.replace('\n', " "));
+                    commit_msg.insert_str(&p);
                 }
                 _ => {}
             }
@@ -1716,14 +1838,19 @@ pub fn run_compare_modal(root: PathBuf, sidebar_block: Option<String>) -> std::i
     let mut sz = TermSize::query(libc::STDIN_FILENO);
 
     let all_refs = list_compare_refs(&root);
-    let mut query = String::new();
+    let mut query = LineInput::default();
+    let mut imouse = InputMouseState::new();
+    let mut input_x0 = 28usize;
     let mut sel = 0usize;
     let mut input_buf = Vec::new();
     let mut dirty = true;
+    let mut screen = ScreenDiff::default();
+    let mut stat_cache: HashMap<String, Vec<String>> = HashMap::new();
 
     loop {
         if take_resized() {
             sz = TermSize::query(libc::STDIN_FILENO);
+            screen.invalidate();
             dirty = true;
         }
         let filter_refs = |q: &str| -> Vec<&GitRefItem> {
@@ -1739,7 +1866,7 @@ pub fn run_compare_modal(root: PathBuf, sidebar_block: Option<String>) -> std::i
                 })
                 .collect()
         };
-        let mut filtered = filter_refs(&query);
+        let mut filtered = filter_refs(query.as_str());
         if sel >= filtered.len() {
             sel = filtered.len().saturating_sub(1);
         }
@@ -1747,29 +1874,40 @@ pub fn run_compare_modal(root: PathBuf, sidebar_block: Option<String>) -> std::i
         if dirty {
             let cols = sz.cols;
             let rows = sz.rows;
-            let mut frame = String::with_capacity(cols * rows * 5);
+            let mut screen_rows: Vec<String> = Vec::with_capacity(rows);
 
             let mut rb = RowBuf::new(1, cols, theme.fg, theme.bar_bg);
             rb.push(" \u{e725} Compare working tree vs: ", Style::new().fg(theme.accent).bg(theme.bar_bg).bold());
-            if query.is_empty() {
-                rb.push("▏", Style::new().fg(theme.accent).bg(theme.bar_bg));
-                rb.push("Type branch name, commit SHA, or commit message…", Style::new().fg(theme.dim_fg).bg(theme.bar_bg));
-            } else {
-                rb.push(&query, Style::new().fg(theme.heading_fg).bg(theme.bar_bg).bold());
-                rb.push("▏", Style::new().fg(theme.accent).bg(theme.bar_bg));
-            }
-            frame.push_str(&rb.finish(theme.bar_bg));
+            input_x0 = rb.used;
+            let max_in_w = cols.saturating_sub(input_x0 + 1).max(4);
+            query.render(
+                &mut rb,
+                max_in_w,
+                true,
+                "Type branch name, commit SHA, or commit message…",
+                Style::new().fg(theme.heading_fg).bg(theme.bar_bg).bold(),
+                Style::new().fg(theme.dim_fg).bg(theme.bar_bg),
+                Style::new().fg(theme.accent_fg).bg(theme.accent).bold(),
+                Style::new().fg(theme.heading_fg).bg(theme.sel_bg).bold(),
+                Style::new().fg(theme.accent).bg(theme.bar_bg),
+            );
+            screen_rows.push(rb.finish(theme.bar_bg));
 
             let mut rb = RowBuf::new(2, cols, theme.border, theme.bg);
             rb.push(&"─".repeat(cols), Style::new().fg(theme.border).bg(theme.bg));
-            frame.push_str(&rb.finish(theme.bg));
+            screen_rows.push(rb.finish(theme.bg));
 
             let list_w = (cols * 56 / 100).clamp(32, 78).min(cols);
             let body_h = rows.saturating_sub(3);
             let top = sel.saturating_sub(body_h / 2);
-            let stat_lines = filtered
+            let stat_lines: Vec<String> = filtered
                 .get(sel)
-                .map(|r| diff_stat(&root, &r.git_ref))
+                .map(|r| {
+                    stat_cache
+                        .entry(r.git_ref.clone())
+                        .or_insert_with(|| diff_stat(&root, &r.git_ref))
+                        .clone()
+                })
                 .unwrap_or_default();
 
             for i in 0..body_h {
@@ -1810,15 +1948,18 @@ pub fn run_compare_modal(root: PathBuf, sidebar_block: Option<String>) -> std::i
                         );
                     }
                 }
-                frame.push_str(&rb.finish(theme.bg));
+                screen_rows.push(rb.finish(theme.bg));
             }
 
             if rows >= 3 {
                 let mut rb = RowBuf::new(rows, cols, theme.dim_fg, theme.bar_bg);
                 rb.push(" Enter or click to compare Sidebar & Editor against this ref · Esc closes", Style::new().fg(theme.dim_fg).bg(theme.bar_bg));
-                frame.push_str(&rb.finish(theme.bar_bg));
+                screen_rows.push(rb.finish(theme.bar_bg));
             }
-            let _ = term.write_all(&frame);
+            let diff = screen.diff(cols, screen_rows);
+            if !diff.is_empty() {
+                let _ = term.write_all(&diff);
+            }
             dirty = false;
         }
 
@@ -1846,11 +1987,17 @@ pub fn run_compare_modal(root: PathBuf, sidebar_block: Option<String>) -> std::i
                 Event::ThemeColor { is_bg, rgb } => {
                     let prev = (tbg, tfg);
                     if is_bg { tbg = Some(rgb); } else { tfg = Some(rgb); }
-                    if (tbg, tfg) == prev { dirty = false; } else { theme = Theme::from_terminal(tbg, tfg, None); }
+                    if (tbg, tfg) == prev {
+                        dirty = false;
+                    } else {
+                        theme = Theme::from_terminal(tbg, tfg, None);
+                        screen.invalidate();
+                    }
                 }
                 Event::ColorScheme { light } => {
                     tbg = None; tfg = None;
                     theme = Theme::from_terminal(None, None, Some(light));
+                    screen.invalidate();
                     term.query_theme();
                 }
                 Event::Key(Key::Esc, _) => return Ok(()),
@@ -1859,28 +2006,44 @@ pub fn run_compare_modal(root: PathBuf, sidebar_block: Option<String>) -> std::i
                     if !filtered.is_empty() { sel = (sel + 1).min(filtered.len() - 1); }
                 }
                 Event::Key(Key::Up, _) => sel = sel.saturating_sub(1),
-                Event::Key(Key::Backspace, _) => {
-                    query.pop();
-                    sel = 0;
-                    filtered = filter_refs(&query);
-                }
                 Event::Key(Key::Enter, _) => {
                     if let Some(chosen) = filtered.get(sel) {
                         apply_choice(chosen);
                         return Ok(());
                     }
                 }
-                Event::Key(Key::Char(ch), mods) if !mods.ctrl && !mods.cmd && !mods.alt => {
-                    query.push(ch);
-                    sel = 0;
-                    filtered = filter_refs(&query);
+                Event::Key(k, mods) => {
+                    let (handled, changed) = query.handle_key(k, mods);
+                    if !handled {
+                        dirty = false;
+                    } else if changed {
+                        sel = 0;
+                        filtered = filter_refs(query.as_str());
+                    }
+                }
+                Event::Paste(p) => {
+                    if query.insert_str(&p) {
+                        sel = 0;
+                        filtered = filter_refs(query.as_str());
+                    }
+                }
+                Event::Mouse { kind: MouseKind::Up(_), .. } => {
+                    imouse.up();
+                    dirty = false;
+                }
+                Event::Mouse { kind: MouseKind::Drag(MouseBtn::Left), col, .. } => {
+                    if !imouse.drag(&mut query, col.saturating_sub(input_x0)) {
+                        dirty = false;
+                    }
                 }
                 Event::Mouse { kind: MouseKind::ScrollUp, .. } => sel = sel.saturating_sub(2),
                 Event::Mouse { kind: MouseKind::ScrollDown, .. } => {
                     if !filtered.is_empty() { sel = (sel + 2).min(filtered.len() - 1); }
                 }
-                Event::Mouse { kind: MouseKind::Down(MouseBtn::Left), row, .. } => {
-                    if row >= 2 && row + 1 < sz.rows {
+                Event::Mouse { kind: MouseKind::Down(MouseBtn::Left), row, col, mods } => {
+                    if row == 0 {
+                        imouse.down(&mut query, col.saturating_sub(input_x0), mods.shift);
+                    } else if row >= 2 && row + 1 < sz.rows {
                         let idx = top + (row - 2);
                         if let Some(chosen) = filtered.get(idx) {
                             apply_choice(chosen);
