@@ -13,6 +13,7 @@
 
 local M = {}
 M.bin = nil
+M.rex_bin = nil
 
 local TERMINAL = "com.superlogical.terminal"
 local SIDEBAR = "rb-files"
@@ -28,7 +29,32 @@ end
 
 local function full_path()
   local h = home()
-  return h .. "/.local/bin:" .. h .. "/.local/share/mise/shims:" .. h .. "/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:" .. (os.getenv("PATH") or "")
+  local mac_rex = h .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"
+  return h .. "/.local/bin:"
+    .. h .. "/.local/share/mise/shims:"
+    .. h .. "/.cargo/bin:"
+    .. mac_rex .. ":/Applications/Rex.app/Contents/MacOS:/opt/homebrew/bin:/usr/local/bin:"
+    .. (os.getenv("PATH") or "")
+end
+
+local function exec_env(ctx, opts)
+  local env = {
+    REX_BLOCK = (ctx and ctx.block_id) or "",
+    PATH = full_path(),
+    HOME = home(),
+  }
+  if ctx and ctx.session_id then
+    env.REX_SESSION = ctx.session_id
+  end
+  local tmp = os.getenv("TMPDIR")
+  if tmp and tmp ~= "" then
+    env.TMPDIR = tmp
+  end
+  local rbin = (opts and opts.rex_bin) or M.rex_bin
+  if rbin and rbin ~= "" then
+    env.REXBENCH_REX_BIN = rbin
+  end
+  return env
 end
 
 local function sess_args(ctx, tbl)
@@ -162,7 +188,12 @@ function M.setup(opts)
             command = cmd,
             cwd = cwd,
             shell = "none",
-            env = { PATH = full_path(), REXBENCH_ROOT = cwd },
+            env = (function()
+              local e = { PATH = full_path(), REXBENCH_ROOT = cwd }
+              local rbin = (opts and opts.rex_bin) or M.rex_bin
+              if rbin and rbin ~= "" then e.REXBENCH_REX_BIN = rbin end
+              return e
+            end)(),
             exit = { on_completion = true, quick_exit_threshold_ms = 0 },
           },
         },
@@ -190,7 +221,7 @@ function M.setup(opts)
   local function run_subcmd(subcmd, ctx)
     if not ctx.block_id then return false end
     rex.exec.start({ bin, subcmd }, {
-      env = { REX_BLOCK = ctx.block_id, PATH = full_path() },
+      env = exec_env(ctx, opts),
       stdout = false,
       stderr = false,
       detach = true,
@@ -202,7 +233,7 @@ function M.setup(opts)
     if not ctx.block_id then return false end
     local cwd = cwd_of(ctx.block_id)
     rex.exec.start({ bin, "toggle", cwd }, {
-      env = { REX_BLOCK = ctx.block_id, PATH = full_path() },
+      env = exec_env(ctx, opts),
       stdout = false,
       stderr = false,
       detach = true,
@@ -213,7 +244,7 @@ function M.setup(opts)
   local function reload_workbench(ctx)
     if not ctx.block_id then return false end
     rex.exec.start({ bin, "reload" }, {
-      env = { REX_BLOCK = ctx.block_id, PATH = full_path() },
+      env = exec_env(ctx, opts),
       stdout = false,
       stderr = false,
       detach = true,
@@ -272,7 +303,7 @@ function M.setup(opts)
     run = function(ctx)
       local cwd = ctx.block_id and cwd_of(ctx.block_id) or home()
       rex.exec.start({ bin, "new", cwd }, {
-        env = { REX_BLOCK = ctx.block_id or "", PATH = full_path() },
+        env = exec_env(ctx, opts),
         stdout = false,
         stderr = false,
         detach = true,

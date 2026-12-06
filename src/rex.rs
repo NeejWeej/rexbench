@@ -1,7 +1,8 @@
 //! Rex CLI & JSON API wrapper.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use serde_json::{Value, json};
 
@@ -36,8 +37,65 @@ pub struct BlockInfo {
     pub layer_state: String,
 }
 
+/// Resolve the `rex` CLI executable across `REXBENCH_REX_BIN`, `PATH`,
+/// macOS `Rex Server.app` / `Rex.app` bundles, and common Homebrew/user dirs.
+fn resolve_rex_bin() -> PathBuf {
+    if let Ok(explicit) = std::env::var("REXBENCH_REX_BIN") {
+        if !explicit.is_empty() {
+            let p = PathBuf::from(&explicit);
+            if p.is_file() {
+                return p;
+            }
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("rex");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            let h = Path::new(&home);
+            for rel in [
+                "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+                ".local/bin/rex",
+            ] {
+                let cand = h.join(rel);
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+    }
+    for sys in [
+        "/Applications/Rex.app/Contents/MacOS/rex",
+        "/Applications/Rex.app/Contents/Resources/bin/rex",
+        "/opt/homebrew/bin/rex",
+        "/usr/local/bin/rex",
+        "/usr/bin/rex",
+    ] {
+        let cand = Path::new(sys);
+        if cand.is_file() {
+            return cand.to_path_buf();
+        }
+    }
+    PathBuf::from("rex")
+}
+
+pub fn rex_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(resolve_rex_bin).as_path()
+}
+
+pub fn rex_cmd() -> Command {
+    Command::new(rex_bin())
+}
+
 fn run_rex_json(args: &[&str], stdin_data: Option<&str>) -> Option<Value> {
-    let mut cmd = Command::new("rex");
+    let mut cmd = rex_cmd();
     cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -167,7 +225,7 @@ pub fn window_exists(view: &Value, window_id: &str) -> bool {
 }
 
 pub fn focus_block(block_id: &str) {
-    let _ = Command::new("rex")
+    let _ = rex_cmd()
         .args(["focus", block_id])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -176,7 +234,7 @@ pub fn focus_block(block_id: &str) {
 }
 
 pub fn close_block(block_id: &str) {
-    let _ = Command::new("rex")
+    let _ = rex_cmd()
         .args(["block", "close", block_id])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -185,7 +243,7 @@ pub fn close_block(block_id: &str) {
 }
 
 pub fn rename_block(block_id: &str, label: &str) {
-    let _ = Command::new("rex")
+    let _ = rex_cmd()
         .args(["block", "rename", block_id, label])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -299,7 +299,7 @@ pub fn run_guard(session: String, window: String, root: PathBuf) {
     }
 
     loop {
-        let Ok(mut child) = Command::new("rex")
+        let Ok(mut child) = crate::rex::rex_cmd()
             .args(["events", "-s", &session, "--json"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

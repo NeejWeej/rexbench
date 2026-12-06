@@ -96,6 +96,11 @@ fn pane_env(root: &Path, origin: Option<&str>) -> Vec<(&'static str, String)> {
         ("PATH", path_env),
         ("REXBENCH_ROOT", root.display().to_string()),
     ];
+    if let Ok(rb) = std::env::var("REXBENCH_REX_BIN") {
+        if !rb.is_empty() {
+            env.push(("REXBENCH_REX_BIN", rb));
+        }
+    }
     if let Ok(st) = std::env::var("REXBENCH_STATE") {
         if !st.is_empty() {
             env.push(("REXBENCH_STATE", st));
