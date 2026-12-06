@@ -242,3 +242,29 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   `sh -n install.sh uninstall.sh`, and headless Rex E2E testing keyboard arrows
   and mouse click/drag-replace inside live `rb-search`. Untested: physical
   macOS client mouse drags.
+
+## Context-aware Rex shortcut delegation — stop shadowing native Rex & macOS keys (2026-12-06)
+
+- **Root cause fixed (`lua/rexbench.lua`)**: Per Rex's `client.keymap` spec,
+  keys bound via `rex.bind(key, fn)` (`client.key.forward`) permanently shadow
+  default Rex client bindings beneath them even when `fn` returns `false`. That
+  caused `Cmd+W`, `Cmd+D`, `Cmd+F`, and `Cmd+Shift+T` to stop triggering native
+  Rex actions (`client.close`, `pane.split.right`, `client.find.open`,
+  `session.undo_close`) in normal terminal panes outside `rb-editor`.
+- **Fix (`lua/rexbench.lua`, `README.md`)**:
+  - Audited all 19 Rexbench bindings against Rex macOS defaults and macOS
+    system shortcuts.
+  - Switched `cmd+w`, `shift+cmd+t`, `cmd+f`, and `cmd+d` to `rex.action`
+    bindings that forward to `rb-editor` when focused there and call
+    `rex.client.queue(...)` (`client.close`, `session.undo_close`,
+    `client.find.open`, `pane.split.right`) everywhere else.
+  - Removed global `cmd+h` (restores macOS Hide Rex; `Option+Cmd+F` and
+    `Ctrl+H` handle Find & Replace) and global `alt+z` (restores macOS
+    `Option+Z` text input in terminals; `Wrap` pill and terminal `Alt+Z` handle
+    word wrap).
+- **Verified**: `rex config check` (0 warnings), live `client.action` RPC call
+  on a non-editor terminal block confirming `client_actions: [{"action":
+  "client.close"}]` (and `pane.split.right`, `client.find.open`,
+  `session.undo_close`), plus `cargo test --offline --locked` (24/24) and
+  `sh -n install.sh uninstall.sh`. Untested: physical MacBook `Cmd+W` press in
+  the Rex Mac app until updated.
