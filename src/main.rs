@@ -44,8 +44,10 @@ Usage:
   rexbench unwrap              Close workbench panes and keep your running terminal full-screen
   rexbench toggle [DIR]        Toggle workbench wrap/unwrap in THIS tab (Cmd+Shift+B)
   rexbench reload              Restart sidebar & editor with the latest binary (keeps terminal!)
+  rexbench update              Download and install the latest prebuilt GitHub release
   rexbench new [DIR]           Open a brand-new workbench tab
   rexbench DIR                 Open a workbench tab for DIR
+  rexbench FILE[:L[:C]]        Open a file directly in this tab's editor (alias for `open`)
   rexbench open FILE[:L[:C]]   Open a file in this tab's editor
   rexbench palette             Quick Open files & commands (Cmd+Shift+O / Ctrl+P)
   rexbench grep [QUERY]        Search text across project (Cmd+Shift+F)
@@ -56,7 +58,8 @@ Usage:
   rexbench fix                 Bring back any closed panes in this tab
   rexbench def / back          Go to definition under cursor / go back
   rexbench help                Show the visual cheat sheet
-  rexbench whereami            Say whether this terminal is inside a Rexbench tab"
+  rexbench whereami            Say whether this terminal is inside a Rexbench tab
+  rexbench --version           Print installed version"
     );
 }
 
@@ -451,11 +454,93 @@ fn cmd_new(dir_arg: Option<&str>) {
     focus_block(&ed_id);
 }
 
+fn expand_tilde(spec: &str) -> String {
+    if spec == "~" || spec.starts_with("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return format!("{home}{}", &spec[1..]);
+            }
+        }
+    }
+    spec.to_string()
+}
+
+fn is_dir_target(spec: &str) -> bool {
+    Path::new(&expand_tilde(spec)).is_dir()
+}
+
+fn cmd_update(extra_args: &[String]) {
+    let repo = std::env::var("REXBENCH_REPO")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "NeejWeej/rexbench".to_string());
+    let url = format!("https://raw.githubusercontent.com/{repo}/main/install.sh");
+    eprintln!("rexbench: updating from v{} ({repo})...", env!("CARGO_PKG_VERSION"));
+
+    let script = Command::new("curl")
+        .args(["-fsSL", &url])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .or_else(|| {
+            Command::new("wget")
+                .args(["-qO-", &url])
+                .stdin(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+        });
+
+    let Some(out) = script else {
+        eprintln!("rexbench: failed to download installer from {url} (requires curl or wget)");
+        exit(1);
+    };
+
+    let mut sh_cmd = Command::new("sh");
+    sh_cmd
+        .arg("-s")
+        .arg("--")
+        .args(extra_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let Ok(mut child) = sh_cmd.spawn() else {
+        eprintln!("rexbench: failed to launch sh");
+        exit(1);
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(&out.stdout);
+    }
+    let status = match child.wait() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rexbench: installer error: {e}");
+            exit(1);
+        }
+    };
+    if !status.success() {
+        exit(status.code().unwrap_or(1));
+    }
+
+    if let Some(who) = whoami() {
+        if let Some(view) = session_view(&who.session_id) {
+            let blocks = window_blocks(&view, &who.window_id);
+            if blocks.iter().any(|b| is_rexbench_label(&b.label)) {
+                eprintln!("rexbench: tip — run 'rexbench reload' to refresh this workbench tab's panes.");
+            }
+        }
+    }
+}
+
 fn cmd_open(spec: &str) {
     let Some(who) = whoami() else {
         eprintln!("rexbench: run this inside a Rex terminal");
         exit(1);
     };
+    let spec = expand_tilde(spec);
+    let spec = spec.as_str();
     let root = resolve_root(&who.window_id).unwrap_or_else(|| PathBuf::from("."));
     let (file_part, line, col) = if Path::new(spec).exists() {
         (spec.to_string(), None, None)
@@ -742,7 +827,11 @@ fn main() {
 
     match cmd {
         "-h" | "--help" => usage(),
+        "-V" | "--version" | "version" => {
+            println!("rexbench {}", env!("CARGO_PKG_VERSION"));
+        }
         "whereami" => exit(cmd_whereami()),
+        "update" | "upgrade" => cmd_update(&args[1..]),
         "open" => {
             if let Some(spec) = args.get(1) {
                 cmd_open(spec);
@@ -870,6 +959,46 @@ fn main() {
         "reload" => cmd_reload(),
         "new" => cmd_new(args.get(1).map(|s| s.as_str())),
         "" => cmd_here(None),
-        dir => cmd_new(Some(dir)),
+        other if other.starts_with('-') => {
+            eprintln!("rexbench: unknown option: {other}");
+            usage();
+            exit(1);
+        }
+        other => {
+            if is_dir_target(other) {
+                let expanded = expand_tilde(other);
+                cmd_new(Some(&expanded));
+            } else {
+                cmd_open(other);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_expand_tilde_and_target_routing() {
+        let dir = std::env::temp_dir().join(format!("rexbench-cli-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config");
+        fs::write(&file, "Host example\n").unwrap();
+
+        assert!(is_dir_target(&dir.display().to_string()));
+        assert!(!is_dir_target(&file.display().to_string()));
+        assert!(!is_dir_target(&format!("{}:12", file.display())));
+
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                assert_eq!(expand_tilde("~/.ssh/config"), format!("{home}/.ssh/config"));
+                assert_eq!(expand_tilde("~"), home);
+            }
+        }
+        assert_eq!(expand_tilde("/etc/hosts"), "/etc/hosts");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

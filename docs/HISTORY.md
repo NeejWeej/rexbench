@@ -182,3 +182,17 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   headless Rex E2E in an isolated temp tab (`Cmd+W` -> welcome `↺ Reopen` click
   -> `Cmd+Shift+T` restoring cursor/line). Untested: physical macOS client
   `Cmd+Shift+T` keypresses.
+
+## Direct file argument (`rexbench FILE`), `rexbench update`, and `--version` (2026-12-06)
+
+- Routed positional file arguments (`rexbench ~/.ssh/config`, `rexbench file.rs:42`)
+  directly to `cmd_open` (while keeping `rexbench DIR` opening a workbench tab
+  and preserving external-file `Unlock Edit` safety), plus tilde expansion for
+  quoted `~/...` paths and clean error reporting for unknown `-` flags.
+- Added `rexbench update` / `rexbench upgrade` (downloads & runs the latest
+  prebuilt installer via `curl`/`wget`, forwarding extra flags like `--version`)
+  and `rexbench --version` / `-V`.
+- Verified: `cargo test --offline --locked` (23/23 passing, including
+  `test_expand_tilde_and_target_routing`), `cargo build --release --offline`,
+  `rexbench --version`, and `sh -n install.sh uninstall.sh`. Untested on macOS
+  physical hardware (validated via GitHub Actions CI).

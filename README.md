@@ -50,6 +50,12 @@ cd rexbench
 
 `install.sh` downloads the verified release binary for your OS/architecture (or builds from source as a fallback), installs `~/.local/bin/rexbench` and `~/.config/rex/rexbench-plugin.lua`, wires `require("rexbench").setup{}` into `~/.config/rex/init.lua` (with a backup), and runs `rex config reload`.
 
+To upgrade later:
+
+```sh
+rexbench update
+```
+
 To uninstall:
 
 ```sh
@@ -76,8 +82,9 @@ Almost everything is a clickable button in the sidebar or tab bar. Keyboard shor
 
 From any terminal inside Rex:
 - `rexbench [DIR]` — wrap the current tab or open a workbench tab
+- `rexbench FILE[:LINE[:COL]]` (or `rexbench open FILE`) — open any file (e.g. `rexbench ~/.ssh/config`) in an editor pane right above your terminal
+- `rexbench update` — download and install the latest prebuilt GitHub release
 - `rexbench reload` — restart sidebar/editor panes on a new binary without touching your terminal
-- `rexbench open FILE[:LINE[:COL]]` — open a file in this tab's editor
 - `rexbench compare` — open the branch/commit picker to compare working tree against any ref
 - `rexbench whereami` — tells scripts/agents whether they're inside a Rexbench tab
 
