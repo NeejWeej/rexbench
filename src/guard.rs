@@ -1,0 +1,331 @@
+//! Cross-platform per-tab background guard for full Rexbench workbench tabs.
+//! Zero `/proc` dependencies — works identically on Linux and macOS Rex servers.
+//!
+//! Responsibilities:
+//! - Remembers last-focused `rb-editor` pane for the tab.
+//! - Replaces a plain `shell` pane split off an `rb-editor` with a new `rb-editor`.
+//! - Closes duplicate `rb-files` panes brought back by Undo Close.
+//! - Heals accidentally closed `rb-files` or `rb-editor` panes after a brief grace window.
+//! - Notifies the sidebar when the terminal is closed so `[ + Term ]` lights up.
+//! - Exits cleanly when the tab or session is gone.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::ipc::{IpcMsg, pane_socket, save_focused_editor, send_msg};
+use crate::rex::{
+    LABEL_COMPARE, LABEL_EDITOR, LABEL_GIT, LABEL_HISTORY, LABEL_SEARCH, LABEL_SIDEBAR, LABEL_TERM,
+    active_window_id, close_block, focused_block_in_window, is_rexbench_label, list_sessions,
+    session_view, set_mac_sidebar_swipe, window_blocks, window_exists,
+};
+
+struct Guard {
+    session: String,
+    window: String,
+    root: PathBuf,
+    seen: Option<HashSet<String>>,
+    heal_after: Option<Instant>,
+    last_heal: Instant,
+    last_missing_term: Option<bool>,
+    anchor: Option<String>,
+    swipe_disabled: bool,
+    swipe_backoff_until: Option<Instant>,
+}
+
+impl Guard {
+    fn new(session: String, window: String, root: PathBuf) -> Self {
+        Self {
+            session,
+            window,
+            root,
+            seen: None,
+            heal_after: None,
+            last_heal: Instant::now() - Duration::from_secs(10),
+            last_missing_term: None,
+            anchor: None,
+            swipe_disabled: false,
+            swipe_backoff_until: None,
+        }
+    }
+
+    fn sync_sidebar_swipe(&mut self, want_off: bool) {
+        if want_off == self.swipe_disabled {
+            return;
+        }
+        if want_off {
+            if self
+                .swipe_backoff_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                return;
+            }
+            if set_mac_sidebar_swipe(&self.session, "off") {
+                self.swipe_disabled = true;
+            } else {
+                // Remote Control is off (or no Mac app client); back off silently for 60s.
+                self.swipe_backoff_until = Some(Instant::now() + Duration::from_secs(60));
+            }
+        } else {
+            let _ = set_mac_sidebar_swipe(&self.session, "swipe");
+            self.swipe_disabled = false;
+        }
+    }
+
+    fn restore_swipe_on_exit(&mut self) {
+        if self.swipe_disabled {
+            let _ = set_mac_sidebar_swipe(&self.session, "swipe");
+            self.swipe_disabled = false;
+        }
+    }
+
+    fn spawn_self(&self, args: &[&str], block_id: &str) {
+        let bin = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "rexbench".into());
+        let _ = Command::new(bin)
+            .args(args)
+            .env("REX_BLOCK", block_id)
+            .env("REXBENCH_ROOT", &self.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
+    /// Inspect the tab once. Returns `false` when the guard should exit.
+    fn check(&mut self) -> bool {
+        let Some(view) = session_view(&self.session) else {
+            if let Some(sessions) = list_sessions() {
+                if !sessions.contains(&self.session) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if !window_exists(&view, &self.window) {
+            self.restore_swipe_on_exit();
+            return false;
+        }
+        let blocks = window_blocks(&view, &self.window);
+        if !blocks.iter().any(|b| is_rexbench_label(&b.label)) {
+            self.restore_swipe_on_exit();
+            return false;
+        }
+
+        let labels: HashMap<String, String> = blocks
+            .iter()
+            .map(|b| (b.block_id.clone(), b.label.clone()))
+            .collect();
+
+        let mut in_scrollable_editor = false;
+        let is_active_tab = active_window_id(&view).as_deref() == Some(self.window.as_str());
+        if let Some(focused) = focused_block_in_window(&view, &self.window) {
+            let flabel = labels.get(&focused).map(|s| s.as_str());
+            if flabel == Some(LABEL_EDITOR) {
+                save_focused_editor(&self.window, &focused);
+            }
+            if is_active_tab
+                && matches!(
+                    flabel,
+                    Some(LABEL_EDITOR | LABEL_GIT | LABEL_HISTORY | LABEL_COMPARE | LABEL_SEARCH)
+                )
+            {
+                in_scrollable_editor = true;
+            }
+        }
+        self.sync_sidebar_swipe(in_scrollable_editor);
+
+        // Adopt any plain `shell` pane newly split off an editor pane
+        let pairs = tiled_leaves_with_siblings(&view, &self.window);
+        if self.seen.is_none() {
+            self.seen = Some(pairs.iter().map(|(b, _)| b.clone()).collect());
+        }
+        let mut to_adopt = Vec::new();
+        if let Some(ref mut seen) = self.seen {
+            for (blk, sibling) in pairs {
+                if seen.insert(blk.clone()) {
+                    let is_shell = labels.get(&blk).map(|s| s.as_str()) == Some("shell");
+                    let sib_editor = sibling
+                        .as_deref()
+                        .and_then(|s| labels.get(s))
+                        .map(|s| s.as_str())
+                        == Some(LABEL_EDITOR);
+                    if is_shell && sib_editor {
+                        to_adopt.push(blk);
+                    }
+                }
+            }
+        }
+        for blk in to_adopt {
+            self.spawn_self(&["_adopt", &blk], &blk);
+        }
+
+        // Close duplicate sidebars from Undo Close
+        let mut sidebars: Vec<String> = blocks
+            .iter()
+            .filter(|b| b.label == LABEL_SIDEBAR && b.placement == "placed")
+            .map(|b| b.block_id.clone())
+            .collect();
+        sidebars.sort();
+        for extra in sidebars.iter().skip(1) {
+            close_block(extra);
+        }
+
+        let has_sidebar = !sidebars.is_empty();
+        let has_editor = blocks
+            .iter()
+            .any(|b| b.label == LABEL_EDITOR && b.placement == "placed");
+        let has_term = blocks
+            .iter()
+            .any(|b| b.label == LABEL_TERM && b.placement == "placed");
+
+        let missing_term = !has_term;
+        if self.last_missing_term != Some(missing_term) {
+            self.last_missing_term = Some(missing_term);
+            if let Some(sb) = sidebars.first() {
+                let _ = send_msg(
+                    &pane_socket(sb),
+                    &IpcMsg::Notify {
+                        active_file: None,
+                        missing_term: Some(missing_term),
+                    },
+                );
+            }
+        }
+
+        if !has_sidebar || !has_editor {
+            if self.heal_after.is_none() {
+                self.heal_after = Some(Instant::now() + Duration::from_secs(1));
+            }
+        } else {
+            self.heal_after = None;
+        }
+
+        self.anchor = blocks.first().map(|b| b.block_id.clone());
+        true
+    }
+
+    fn maybe_heal(&mut self) {
+        let Some(due) = self.heal_after else {
+            return;
+        };
+        if Instant::now() < due || self.last_heal.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        self.heal_after = None;
+        if !self.check() || self.heal_after.is_none() {
+            return;
+        }
+        self.heal_after = None;
+        self.last_heal = Instant::now();
+        if let Some(ref anchor) = self.anchor {
+            self.spawn_self(&["_heal"], anchor);
+        }
+    }
+}
+
+fn tiled_leaves_with_siblings(view: &Value, window_id: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let Some(win) = view
+        .get("windows")
+        .and_then(|w| w.as_array())
+        .and_then(|arr| arr.iter().find(|w| w.get("window_id").and_then(|s| s.as_str()) == Some(window_id)))
+    else {
+        return out;
+    };
+    let Some(layout) = win
+        .get("layers")
+        .and_then(|l| l.as_array())
+        .and_then(|arr| arr.iter().find(|l| l.get("kind").and_then(|s| s.as_str()) == Some("tiled")))
+        .and_then(|l| l.get("layout"))
+    else {
+        return out;
+    };
+
+    fn walk(n: &Value, sibling: Option<&str>, out: &mut Vec<(String, Option<String>)>) {
+        if let Some(id) = n.get("block_id").and_then(|s| s.as_str()) {
+            out.push((id.to_string(), sibling.map(String::from)));
+            return;
+        }
+        if let Some(s) = n.get("split") {
+            let before = s.get("before");
+            let after = s.get("after");
+            let after_leaf = after.and_then(|a| a.get("block_id")).and_then(|x| x.as_str());
+            let before_leaf = before.and_then(|b| b.get("block_id")).and_then(|x| x.as_str());
+            if let Some(b) = before {
+                walk(b, after_leaf, out);
+            }
+            if let Some(a) = after {
+                walk(a, before_leaf, out);
+            }
+        }
+    }
+
+    walk(layout, None, &mut out);
+    out
+}
+
+pub fn run_guard(session: String, window: String, root: PathBuf) {
+    let mut guard = Guard::new(session.clone(), window, root);
+    if !guard.check() {
+        return;
+    }
+
+    loop {
+        let Ok(mut child) = Command::new("rex")
+            .args(["events", "-s", &session, "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            thread::sleep(Duration::from_secs(2));
+            if !guard.check() {
+                return;
+            }
+            continue;
+        };
+
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            return;
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line.contains("session_view_changed") && tx.send(true).is_err() {
+                    break;
+                }
+            }
+        });
+
+        loop {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(_) => {
+                    // Drain bursts
+                    while rx.try_recv().is_ok() {}
+                    if !guard.check() {
+                        let _ = child.kill();
+                        return;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    guard.maybe_heal();
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let _ = child.kill();
+        thread::sleep(Duration::from_secs(2));
+        if !guard.check() {
+            return;
+        }
+    }
+}

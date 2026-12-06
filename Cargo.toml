@@ -1,0 +1,32 @@
+[package]
+name = "rexbench"
+version = "2.0.0"
+edition = "2024"
+description = "A fast, beautiful, mouse-first VS Code/IntelliJ-style workbench for the Rex terminal"
+license = "MIT"
+
+[[bin]]
+name = "rexbench"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+pulldown-cmark = { version = "0.12", default-features = false }
+ropey = "1.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "2"
+unicode-width = "0.2"
+
+# Anti-bloat profiles: keep target/ tiny in dev and binary tiny in release.
+[profile.dev]
+debug = 0
+opt-level = 1
+split-debuginfo = "unpacked"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

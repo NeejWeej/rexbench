@@ -196,3 +196,277 @@ that tab as the user's. Tested: a plain Rex pane and a non-Rex shell both
 report "Not inside" (exit 1); the terminal of a temporary workbench tab
 reports its tab, project and `ide-term` pane (exit 0). `--help` now prints the
 whole header comment instead of a fixed line range.
+
+
+## Rexbench v2: Single-binary Rust rewrite + native Rex plugin (2026-12-06)
+
+After comparing v1 against `frex` and reviewing the visual and plumbing rough
+edges (stacked `buttons.py` + `yazi` sidebar, mismatched TUIs, fake `ctrl+e`
+keystroke IPC, ~150 MB RAM, 10+ external dependencies, Linux-only `/proc`
+guard), rebuilt Rexbench from scratch as a **single compiled Rust binary**
+(`rexbench`) plus a native Rex Lua plugin (`lua/rexbench.lua`), `install.sh`,
+`uninstall.sh`, and MIT `LICENSE`.
+
+What changed:
+- **Anti-bloat Rust core (`Cargo.toml`, 7 direct crates, 20 locked total)**:
+  `libc`, `serde`/`serde_json`, `ropey`, `similar`, `pulldown-cmark`,
+  `unicode-width`. No `tokio`, `clap`, `ratatui`, `tree-sitter`, or `image`
+  crate bloat. `[profile.dev] debug = 0` keeps `target/` at 155 MB total;
+  release binary (`opt-level = "s"`, `lto = "thin"`, `strip = true`,
+  `panic = "abort"`) is **1.6 MB**.
+- **Unified live light/dark UI (`src/term.rs`, `src/theme.rs`)**: queries Rex
+  colors via OSC 10/11 + CSI `?997`, uses synchronized output (`?2026h`), SGR
+  mouse with hover tracking, Kitty keyboard protocol, and OSC 52 remote
+  clipboard.
+- **Single sleek Sidebar (`src/sidebar.rs`)**: replaces both `buttons.py` and
+  `yazi` with a collapsible hierarchical tree, Nerd Font icons, IntelliJ-style
+  git colors, dirty-folder propagation, deleted-file ghosts, clickable `Find` /
+  `Search` / `Git` / `Split` and `All` / `Changed` / `vs main` PR-diff pills,
+  hover tooltips, editor active-file following, and terminal `cwd` following
+  (`pwd_changed` / `process_changed`).
+- **Unified Editor & Viewer (`src/editor.rs`, `src/syntax.rs`, `src/markdown.rs`,
+  `src/image.rs`, `src/history.rs`, `src/lsp.rs`)**: replaces `micro`, `glow`,
+  and `preview.py`. Ropey buffer, zero-dep 20-language syntax highlighter,
+  clickable tabs with `×` / `◀ Back` / `Preview` / `Diff` / `◫` pills, 1 s
+  autosave + plain-English `"✓ Saved HH:MM:SS"` / `"● NOT SAVED YET"` status,
+  live Myers git gutter, native `pulldown-cmark` Markdown preview, Kitty
+  graphics inline images, automatic File History snapshots, async background
+  Python `ruff`/`ty` diagnostics, and LSP JSON-RPC Go-to-Definition.
+- **Built-in floating modals (`src/modals.rs`)**: Quick Open & Commands,
+  Project Search (`rg` + pure-Rust fallback, clickable extension/case/word/regex
+  pills, `in:`/`not:`), built-in Git stage/unstage/discard/diff/commit (+
+  one-click `lazygit` launch if installed), File History restore, and Help.
+- **Both workflows & cross-platform guard (`lua/rexbench.lua`, `src/guard.rs`,
+  `src/ipc.rs`)**: `Cmd+Shift+E` toggles the sidebar in *any* Rex tab (e.g.
+  beside Claude Code) while `rexbench [DIR]` launches a full self-healing
+  workbench tab. All pane IPC runs over per-pane Unix domain sockets; `guard.rs`
+  has zero `/proc` dependencies.
+- Retired the v1 bash/Python/micro/yazi prototype files.
+
+Verification:
+- `cargo test --offline`: 14/14 unit tests pass in 0.08 s (fuzzy ranking,
+  `:line:col` parsing, Kitty/legacy keys, SGR mouse, OSC 10/11 + 997,
+  bracketed paste, base64, Unix-socket IPC, settings defaults, git gutter,
+  merge-base PR view, syntax highlighting, Markdown rendering, File History
+  snapshot/restore, rope editing/undo/indent/comment).
+- `sh -n install.sh uninstall.sh`: syntax-clean.
+- Live Rex E2E test in an isolated temporary tab (`REXBENCH_STATE=/tmp/...`,
+  user's tab untouched): verified full layout launch, Sidebar toolbar & tree,
+  live SGR mouse clicks on `Changed`/`All` filter pills, native Markdown
+  preview, `open FILE:LINE`, typing + 1 s autosave + File History snapshot,
+  Project Search modal, built-in Git modal, `rexbench whereami`, side-by-side
+  editor split, and automatic sidebar healing by `_guard`.
+- Measured resources: **1.6 MB** release binary, **155 MB** combined `target/`
+  (`install.sh --clean` removes it), **10.8 MB total live RSS** across all 3
+  processes (`_editor` 3.6 MB, `_sidebar` 3.7 MB, `_guard` 3.6 MB — down from
+  ~150 MB in v1).
+
+Untested:
+- Real macOS Rex client mouse clicks, real `Cmd+Shift+E/O/F/G` and `Cmd+S/Z`
+  key presses via `lua/rexbench.lua` (not yet installed into `~/.config/rex`
+  so the user can run `./install.sh` when ready), Kitty inline image rendering
+  in a visible client, macOS Rex server, and SSH hosts.
+
+
+## Keybindings on Mac 1.0, lag fixes, wrap-this-tab, and Markdown polish (2026-12-06)
+
+Addressed user trial feedback on v2:
+- **Mac `Cmd+Shift+E` (and `O`/`F`/`G`/resize) bindings**: Rex Mac App 1.0.0
+  forwards Lua callback bindings (`client.key.forward`) reliably, whereas
+  string bindings to custom server action names were not in the client's
+  action list. Updated `lua/rexbench.lua` to bind all global keys via Lua
+  callbacks passing explicit `session_id = ctx.session_id`, while keeping all
+  `rex.action` entries for the command palette / `rex do`. `install.sh` now
+  also removes obsolete v1 `rexbench-keys.lua`.
+- **Wrap current live terminal in-place (`rexbench` / `rexbench here` /
+  `Cmd+Shift+B`)**: renames the caller's live terminal pane (e.g. an active AI
+  chat session) to `rb-term` without interrupting it, splits `rb-editor` above
+  it and `rb-files` on the left of the tab, and starts `_guard`.
+- **Eliminated lag**:
+  - Stopped full-screen redraws on `MouseKind::Move` unless the hovered button
+    or sidebar row actually changed (0 redraws while moving mouse over code).
+  - Debounced live git gutter Myers diffs (180 ms after typing stops) instead
+    of running on every keystroke.
+  - Made `EditorApp::publish_active()` non-blocking on a detached thread,
+    cached the target editor block in `Sidebar` for <0.1 ms Unix-socket opens,
+    and skipped sidebar redraws when background git polling sees no changes.
+- **Markdown renderer (`src/markdown.rs`)**: flushed parent list items before
+  descending into nested lists (`•`/`◦`/`▪`), added proportionally sized
+  word-wrapped bordered tables (`┌─┬─┐`), bounded rounded code cards with
+  language headers, tightened inline code spacing, and deduplicated blank
+  lines.
+
+Verification:
+- `cargo test --offline` (14/14 pass, including nested-list & bounded-table
+  Markdown tests), `cargo build --release --offline`, `./install.sh`
+  (reloaded Rex config cleanly at generation 7; `rex keymap` confirmed all 15
+  bindings as `client.key.forward`).
+- Live temporary Rex tab verified `rexbench here` kept the original terminal
+  block intact as `rb-term` with `rb-editor` + `rb-files` around it, and
+  `rex capture` verified `README.md` rendered cleanly.
+- Untested: real Mac client `Cmd+Shift+E` / `Cmd+Shift+B` press after reload.
+
+
+## Row-diff rendering, remote-link speed, calm Zed/Linear palette, and Markdown card fix (2026-12-06)
+
+Addressed visual screenshot feedback and residual lag over remote Rex:
+- **Speed (`src/theme.rs`, `src/term.rs`, `src/editor.rs`, `src/sidebar.rs`, `src/modals.rs`)**:
+  - Added `ScreenDiff` row-level screen diffing so typing, cursor moves, and
+    hover only transmit changed rows (~300 bytes instead of ~40 KB per frame).
+  - Added minimal SGR diff emission (`write_sgr_diff`) + ASCII fast paths in
+    `RowBuf` and `draw_edit_body`.
+  - Added non-blocking `drain_stdin` input coalescing so trackpad scroll bursts
+    and key repeats coalesce into a single draw.
+  - Disabled `1003h` any-event mouse tracking in `editor` and `modals` (keeps
+    click/drag/double-click/wheel while cutting 120 Hz mouse-move traffic over
+    remote Rex to zero).
+  - Stopped emitting Kitty graphics delete-all (`a=d,d=a`) on every non-image
+    frame; now emitted once when leaving an image tab.
+- **Visual polish (`src/theme.rs`, `src/sidebar.rs`, `src/editor.rs`, `src/markdown.rs`)**:
+  - Replaced harsh neon blue accent with a calm Zed/Tokyo-Night-muted slate
+    palette (`#7AA2F7` dark / `#2563EB` light), recessed sidebar surface,
+    subtle `guide_fg` tree indent guides, and borderless tab bar where the
+    active tab melts into the editor canvas with a `▎` left accent bar.
+  - Replaced boxed `╭─╮│╰─╯` Markdown code frames (which double-boxed and
+    clipped ASCII diagrams) with clean left-accented tinted `code_bg` blocks
+    and calm H1/H2 heading typography; cleaned up `README.md`'s ASCII diagram.
+
+Verification:
+- `cargo test --offline`, `cargo build --release --offline`, `./install.sh`,
+  and live temporary Rex tab `README.md` capture check.
+
+
+## Live Rex theme sync for dark↔dark, light↔light, and light↔dark switches (2026-12-06)
+
+Fixed live theme tracking when switching themes in Rex:
+- Re-query `OSC 10` / `OSC 11` every 1.5 s in `sidebar.rs` and `editor.rs`
+  (Rex only pushes CSI `?997` on light↔dark polarity flips, not when switching
+  between two dark or two light themes).
+- Skip redraws when `(term_bg, term_fg)` is unchanged so polling costs zero
+  redraws; clear stale `(term_bg, term_fg)` and invalidate `ScreenDiff` when
+  switching themes.
+- Keyed `Doc::md_cache` on `(width, theme.bg, theme.fg)` instead of
+  `(width, theme.light)` so rendered Markdown previews re-tint immediately on
+  any theme switch.
+- Added a 15 ms trailing-ESC grace poll in `drain_stdin` so split `OSC 10/11`
+  replies are never torn into a stray Esc + text.
+- Verified with `cargo test --offline` (14/14 pass), `cargo build --release --offline`,
+  and `./install.sh`. Live Rex theme picker switching in the Mac app is ready
+  for user verification after reopening panes.
+
+
+## Smooth trackpad/wheel scrolling without cursor snap-back (2026-12-06)
+
+Fixed severe scrolling jank in editor and sidebar:
+- Root cause: `draw_edit_body` unconditionally clamped `doc.scroll_y` back to
+  `doc.row` on every frame, so wheel/trackpad scrolling past the cursor snapped
+  immediately back to the cursor line.
+- Added `follow_cursor` on `Doc` (and `follow_sel` on `Sidebar`): mouse-wheel /
+  trackpad scrolling detaches the viewport freely from the cursor and clamps
+  cleanly at top/EOF; keyboard movement, typing, find, and clicks re-attach.
+- Coalesced vertical & horizontal scroll bursts in `editor.rs` with a smooth
+  trackpad curve (1 line on gentle ticks, 2x capped acceleration on fast
+  flicks) and wired horizontal trackpad swipes (`ScrollLeft`/`ScrollRight`) to
+  `doc.scroll_x`.
+- Verified with unit tests (`cargo test --offline`, including scroll-detach +
+  EOF clamp assertions), release build, and `./install.sh`.
+
+
+## `Cmd+Shift+B` wrap/unwrap toggle + `rexbench reload` (2026-12-06)
+
+Made `Cmd+Shift+B` a two-way toggle (`rexbench toggle`) and added
+`rexbench unwrap` + `rexbench reload`:
+- Pressing `Cmd+Shift+B` in a plain tab wraps the tab around your running
+  terminal (`rb-term`). Pressing `Cmd+Shift+B` again stops `_guard`, closes
+  `rb-files` / `rb-editor` / modals (autosaving dirty tabs), renames `rb-term`
+  back to `shell`, and leaves your running chat/shell untouched full-screen.
+- `rexbench reload` restarts just `rb-files`, `rb-editor`, and `_guard` with
+  the latest binary without touching `rb-term`.
+- Verified in a live temporary Rex tab across full wrap -> reload -> unwrap ->
+  re-wrap confirming the original terminal block ID survives untouched.
+
+
+## Scroll parser hardening, live ioctl size check & clickable scrollbar (2026-12-06)
+
+Fixed edge cases where scrolling could get stuck partway up/down:
+- `src/term.rs`: `parse_events_opts(..., kitty_kbd=true)` keeps trailing `\x1b`
+  bytes buffered instead of tearing split SGR scroll/OSC sequences into `Esc` +
+  raw characters; added DCS/PM/SOS handling, upper bounds on incomplete
+  CSI/OSC sequences so `input_buf` can never wedge, and ignored wheel release
+  (`m`) events.
+- `src/editor.rs` & `src/sidebar.rs`: check `TermSize::query` every loop so a
+  missed `SIGWINCH` can never stale-clamp `max_scroll`; preserve `follow_cursor`
+  across `Doc::reload`; only poll `OSC 10/11` when idle (>= 500 ms after last
+  input, every 3 s) so theme replies never interleave with active scrolling;
+  added click & drag support on the right-edge scrollbar.
+- Verified with `cargo test --offline` (15/15 pass, including split-ESC scroll
+  test), `cargo build --release --offline`, and `./install.sh`.
+
+
+## Hardware GPU scroll regions, async git open, and GitLens-style Compare to Any Commit/Branch (2026-12-06)
+
+Two major upgrades:
+- **Blazing-fast rendering & zero-stall file opens**:
+  - `ScreenDiff::scroll_region` (`DECSTBM` `\x1b[top;bot r` + `\x1b[n S/T` +
+    `\x1b[r`) shifts Ghostty/Rex's GPU buffer in 14 bytes on vertical scroll so
+    only the newly exposed lines travel over the wire (~300 bytes instead of
+    ~12 KB per scroll tick).
+  - Replaced trailing-space padding in `RowBuf::pad` with 3-byte BCE (`\x1b[K`),
+    coalesced synchronized frames (`?2026h/l`) into a single `write_all` call,
+    added per-line syntax highlight caching (`syn_cache`) in `editor.rs`,
+    disabled `1003h` mouse-move spam in `sidebar.rs`, and moved git HEAD/diff
+    fetching off `Doc::open` onto a background worker thread so file clicks
+    render in < 1 ms.
+- **GitLens-style Compare to Any Branch or Commit**:
+  - `src/git.rs`: added `list_compare_refs` (HEAD, local/remote branches,
+    recent 80 commits), `diff_stat`, and `GitStatus::load_against` for
+    arbitrary commit SHAs or branches.
+  - `src/sidebar.rs`: added `[ ▾ ]` picker pill (`B` shortcut) beside `vs main`
+    and `IpcMsg::SetCompareRef` support — updates tree colors, dirty folders,
+    editor live git gutter, and editor `Diff` pill against the chosen commit or
+    branch.
+  - `src/modals.rs`: added standalone Compare modal (`rexbench compare`, also
+    in Quick Open) with live `git diff --stat` preview, plus an inline
+    searchable branch/commit picker directly inside the Git modal (`Compare… ▾`
+    or `b`).
+- Fixed fast-typing + Enter race in `run_compare_modal` (re-filters live on
+  keystrokes within the same read batch and matches full/short commit SHAs).
+- Verified with `cargo test --offline` (16/16 pass in 0.11 s, including DECSTBM
+  scroll region and arbitrary-commit diff tests), `cargo build --release --offline`
+  (1.7 MB binary, 0 warnings), `sh -n install.sh uninstall.sh`, `./install.sh`,
+  and a live temporary Rex tab E2E test (`REXBENCH_STATE=/tmp/...`, user tab
+  untouched) verifying forward/reverse DECSTBM scrolling, `rexbench compare`
+  modal -> sidebar IPC `vs <sha>` update, built-in Git modal inline `b`
+  branch/commit picker, and live RSS (**11.4 MB total** across `_editor` 4.1 MB,
+  `_sidebar` 3.7 MB, `_guard` 3.6 MB).
+- Untested: real macOS Rex client trackpad momentum scrolling / real Cmd key
+  presses, macOS Rex server, and SSH hosts.
+
+
+## Bottom horizontal scrollbar & auto-disabling Rex sidebar swipe in editor (2026-12-06)
+
+Addressed accidental Rex sidebar opens during horizontal scrolling in wide files:
+- **Bottom horizontal scrollbar (`src/editor.rs`)**:
+  - Added cached `Doc.max_line_w` and dynamic bottom scrollbar (`◂ ──━━━── ▸`)
+    directly above the status bar in Edit and Diff modes whenever lines overflow
+    horizontally.
+  - Supports click-to-jump, smooth drag scrubbing (accent-highlighted thumb),
+    `◂`/`▸` step arrows, `Shift + vertical wheel`, vertical wheel over the
+    bottom scrollbar row, and clamped horizontal SGR wheel events (`66`/`67`),
+    plus horizontal scroll support in `draw_diff_body` and the ASCII edit fast
+    path.
+  - Keeps DECSTBM scroll regions bounded above the horizontal scrollbar row.
+- **Auto-disable Rex sidebar swipe while editing (`src/rex.rs`, `src/guard.rs`)**:
+  - Verified `rex.on` inside `init.lua` is not active yet in Rex 1.0.x (`rex config check`
+    warns it's a no-op), so implemented the focus listener inside Rust `_guard`
+    (which already streams `session_view_changed`).
+  - Calls `client.perform` on connected macOS Rex app clients with
+    `client.setting.interface.window.sidebar_swipe = "off"` whenever focus is in
+    `rb-editor` (or scrollable modals `rb-git`, `rb-history`, `rb-compare`,
+    `rb-search`), restoring `"swipe"` automatically when leaving the editor or
+    exiting the workbench. Requires **Rex Settings → General → Remote Control**;
+    backs off silently for 60 s when Remote Control is disabled.
+- Verified with `cargo test --offline`, `cargo build --release --offline`,
+  `rex config check`, `./install.sh`, and a live temporary Rex tab E2E test.
+- Untested: real macOS trackpad swipe gesture feel on physical MacBook
+  hardware, macOS Rex server, and SSH hosts.

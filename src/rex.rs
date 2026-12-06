@@ -1,0 +1,486 @@
+//! Rex CLI & JSON API wrapper.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use serde_json::{Value, json};
+
+pub const LABEL_SIDEBAR: &str = "rb-files";
+pub const LABEL_EDITOR: &str = "rb-editor";
+pub const LABEL_TERM: &str = "rb-term";
+pub const LABEL_PALETTE: &str = "rb-palette";
+pub const LABEL_SEARCH: &str = "rb-search";
+pub const LABEL_GIT: &str = "rb-git";
+pub const LABEL_COMPARE: &str = "rb-compare";
+pub const LABEL_HISTORY: &str = "rb-history";
+pub const LABEL_HELP: &str = "rb-help";
+
+pub fn is_rexbench_label(label: &str) -> bool {
+    label.starts_with("rb-") || label.starts_with("ide-")
+}
+
+#[derive(Debug, Clone)]
+pub struct WhoAmI {
+    pub session_id: String,
+    pub window_id: String,
+    pub block_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockInfo {
+    pub block_id: String,
+    pub label: String,
+    pub placement: String,
+    pub layer_kind: String,
+    pub layer_id: String,
+    pub layer_state: String,
+}
+
+fn run_rex_json(args: &[&str], stdin_data: Option<&str>) -> Option<Value> {
+    let mut cmd = Command::new("rex");
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().ok()?;
+    if let Some(data) = stdin_data {
+        use std::io::Write;
+        if let Some(mut s) = child.stdin.take() {
+            let _ = s.write_all(data.as_bytes());
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+pub fn whoami() -> Option<WhoAmI> {
+    let v = run_rex_json(&["whoami", "--json"], None)?;
+    let session_id = v.get("session_id")?.as_str()?.to_string();
+    let window_id = v.get("window_id")?.as_str()?.to_string();
+    let block_id = v.get("block_id")?.as_str()?.to_string();
+    if session_id.is_empty() || window_id.is_empty() {
+        return None;
+    }
+    Some(WhoAmI {
+        session_id,
+        window_id,
+        block_id,
+    })
+}
+
+pub fn session_view(session_id: &str) -> Option<Value> {
+    let payload = json!({ "session_id": session_id }).to_string();
+    run_rex_json(&["api", "call", "session.view", &payload], None)
+}
+
+pub fn list_sessions() -> Option<Vec<String>> {
+    let v = run_rex_json(&["ls", "--json"], None)?;
+    let arr = v.get("sessions")?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|s| s.get("session_id").and_then(|x| x.as_str()).map(String::from))
+            .collect(),
+    )
+}
+
+pub fn window_blocks(view: &Value, window_id: &str) -> Vec<BlockInfo> {
+    let mut out = Vec::new();
+    let Some(wins) = view.get("windows").and_then(|w| w.as_array()) else {
+        return out;
+    };
+    for win in wins {
+        if win.get("window_id").and_then(|s| s.as_str()) != Some(window_id) {
+            continue;
+        }
+        let Some(layers) = win.get("layers").and_then(|l| l.as_array()) else {
+            continue;
+        };
+        for layer in layers {
+            let layer_kind = layer
+                .get("kind")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let layer_id = layer
+                .get("layer_id")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let layer_state = layer
+                .get("state")
+                .and_then(|s| s.as_str())
+                .unwrap_or("normal")
+                .to_string();
+            let Some(blocks) = layer.get("blocks").and_then(|b| b.as_array()) else {
+                continue;
+            };
+            for b in blocks {
+                if let Some(bid) = b.get("block_id").and_then(|s| s.as_str()) {
+                    out.push(BlockInfo {
+                        block_id: bid.to_string(),
+                        label: b
+                            .get("label")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        placement: b
+                            .get("placement")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("placed")
+                            .to_string(),
+                        layer_kind: layer_kind.clone(),
+                        layer_id: layer_id.clone(),
+                        layer_state: layer_state.clone(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn focused_block_in_window(view: &Value, window_id: &str) -> Option<String> {
+    view.get("windows")?
+        .as_array()?
+        .iter()
+        .find(|w| w.get("window_id").and_then(|s| s.as_str()) == Some(window_id))?
+        .get("focused_block_id")?
+        .as_str()
+        .map(String::from)
+}
+
+pub fn window_exists(view: &Value, window_id: &str) -> bool {
+    view.get("windows")
+        .and_then(|w| w.as_array())
+        .map(|wins| {
+            wins.iter()
+                .any(|w| w.get("window_id").and_then(|s| s.as_str()) == Some(window_id))
+        })
+        .unwrap_or(false)
+}
+
+pub fn focus_block(block_id: &str) {
+    let _ = Command::new("rex")
+        .args(["focus", block_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+pub fn close_block(block_id: &str) {
+    let _ = Command::new("rex")
+        .args(["block", "close", block_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+pub fn rename_block(block_id: &str, label: &str) {
+    let _ = Command::new("rex")
+        .args(["block", "rename", block_id, label])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Create a new Rex tab running `cmd` with `label`. Returns `(window_id, block_id)`.
+pub fn new_window(title: &str, cwd: &Path, env: &[(&str, String)], cmd: &[String]) -> Option<(String, String)> {
+    let mut args = vec![
+        "window".to_string(),
+        "new".to_string(),
+        title.to_string(),
+        "-c".to_string(),
+        cwd.display().to_string(),
+        "--json".to_string(),
+    ];
+    for (k, v) in env {
+        args.push("--env".to_string());
+        args.push(format!("{k}={v}"));
+    }
+    if !cmd.is_empty() {
+        args.push("--".to_string());
+        args.extend(cmd.iter().cloned());
+    }
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let v = run_rex_json(&refs, None)?;
+    let win = v.get("window_id")?.as_str()?.to_string();
+    let blk = v.get("block_ids")?.as_array()?.first()?.as_str()?.to_string();
+    Some((win, blk))
+}
+
+/// Split an anchor block or split ID using `session.new_split`.
+#[allow(clippy::too_many_arguments)]
+pub fn new_split(
+    session_id: &str,
+    anchor_id: &str,
+    direction: &str, // "horizontal" | "vertical"
+    side: &str,      // "before" | "after"
+    ratio: f64,
+    label: &str,
+    cwd: &Path,
+    env: &[(&str, String)],
+    cmd: Option<&[String]>,
+    focus: bool,
+) -> Option<String> {
+    let mut env_obj = serde_json::Map::new();
+    for (k, v) in env {
+        env_obj.insert((*k).to_string(), Value::String(v.clone()));
+    }
+    let mut opts = serde_json::Map::new();
+    opts.insert("cwd".into(), Value::String(cwd.display().to_string()));
+    opts.insert("env".into(), Value::Object(env_obj));
+    if let Some(c) = cmd {
+        opts.insert(
+            "command".into(),
+            Value::Array(c.iter().map(|s| Value::String(s.clone())).collect()),
+        );
+        opts.insert("shell".into(), Value::String("none".into()));
+        opts.insert(
+            "exit".into(),
+            json!({ "on_completion": true, "quick_exit_threshold_ms": 0 }),
+        );
+    }
+    let payload = json!({
+        "session_id": session_id,
+        "anchor_id": anchor_id,
+        "direction": direction,
+        "side": side,
+        "ratio": ratio,
+        "focus": focus,
+        "layout": {
+            "block": {
+                "flavor": "com.superlogical.terminal.shell",
+                "label": label,
+                "options": Value::Object(opts),
+            }
+        }
+    })
+    .to_string();
+
+    let v = run_rex_json(&["api", "call", "session.new_split", "-"], Some(&payload))?;
+    v.get("block_ids")?
+        .as_array()?
+        .first()?
+        .as_str()
+        .map(String::from)
+}
+
+/// Open a floating layer (`session.new_layer`) in the current tab.
+pub fn new_float(
+    session_id: &str,
+    window_id: &str,
+    label: &str,
+    bounds: [f64; 4],
+    cwd: &Path,
+    env: &[(&str, String)],
+    cmd: &[String],
+) -> bool {
+    let mut env_obj = serde_json::Map::new();
+    for (k, v) in env {
+        env_obj.insert((*k).to_string(), Value::String(v.clone()));
+    }
+    let payload = json!({
+        "session_id": session_id,
+        "window_id": window_id,
+        "bounds": bounds,
+        "focus": true,
+        "layout": {
+            "block": {
+                "flavor": "com.superlogical.terminal.shell",
+                "label": label,
+                "options": {
+                    "command": cmd,
+                    "cwd": cwd.display().to_string(),
+                    "shell": "none",
+                    "env": Value::Object(env_obj),
+                    "exit": { "on_completion": true, "quick_exit_threshold_ms": 0 }
+                }
+            }
+        }
+    })
+    .to_string();
+    run_rex_json(&["api", "call", "session.new_layer", "-"], Some(&payload)).is_some()
+}
+
+pub fn set_layer_state(session_id: &str, layer_id: &str, state: &str) {
+    let focus = state == "normal";
+    let payload = json!({
+        "session_id": session_id,
+        "layer_id": layer_id,
+        "state": state,
+        "focus": focus,
+    })
+    .to_string();
+    let _ = run_rex_json(&["api", "call", "session.set_layer_state", &payload], None);
+}
+
+pub fn toggle_float(
+    session_id: &str,
+    window_id: &str,
+    label: &str,
+    bounds: [f64; 4],
+    cwd: &Path,
+    env: &[(&str, String)],
+    cmd: &[String],
+) {
+    if let Some(view) = session_view(session_id) {
+        let blocks = window_blocks(&view, window_id);
+        if let Some(b) = blocks
+            .iter()
+            .find(|b| b.layer_kind == "floating" && b.label == label)
+        {
+            if b.layer_state == "minimized" {
+                set_layer_state(session_id, &b.layer_id, "normal");
+            } else {
+                set_layer_state(session_id, &b.layer_id, "minimized");
+            }
+            return;
+        }
+    }
+    new_float(session_id, window_id, label, bounds, cwd, env, cmd);
+}
+
+/// Find the smallest split (or block) in the tab's tiled layout holding every editor block,
+/// so a terminal can be placed spanning beneath all side-by-side editors.
+pub fn editor_area_anchor(view: &Value, window_id: &str) -> Option<String> {
+    let blocks = window_blocks(view, window_id);
+    let editors: std::collections::HashSet<&str> = blocks
+        .iter()
+        .filter(|b| b.label == LABEL_EDITOR)
+        .map(|b| b.block_id.as_str())
+        .collect();
+    if editors.is_empty() {
+        return None;
+    }
+    let win = view
+        .get("windows")?
+        .as_array()?
+        .iter()
+        .find(|w| w.get("window_id").and_then(|s| s.as_str()) == Some(window_id))?;
+    let tiled = win
+        .get("layers")?
+        .as_array()?
+        .iter()
+        .find(|l| l.get("kind").and_then(|s| s.as_str()) == Some("tiled"))?;
+    let layout = tiled.get("layout")?;
+
+    fn leaves<'a>(n: &'a Value, out: &mut std::collections::HashSet<&'a str>) {
+        if let Some(id) = n.get("block_id").and_then(|s| s.as_str()) {
+            out.insert(id);
+        } else if let Some(s) = n.get("split") {
+            if let Some(b) = s.get("before") {
+                leaves(b, out);
+            }
+            if let Some(a) = s.get("after") {
+                leaves(a, out);
+            }
+        }
+    }
+
+    fn find(n: &Value, want: &std::collections::HashSet<&str>) -> Option<String> {
+        if let Some(s) = n.get("split") {
+            for part_key in ["before", "after"] {
+                if let Some(part) = s.get(part_key) {
+                    let mut ls = std::collections::HashSet::new();
+                    leaves(part, &mut ls);
+                    if want.is_subset(&ls) {
+                        return find(part, want);
+                    }
+                }
+            }
+            return s.get("split_id").and_then(|x| x.as_str()).map(String::from);
+        }
+        n.get("block_id").and_then(|x| x.as_str()).map(String::from)
+    }
+
+    find(layout, &editors)
+}
+
+/// Find the root anchor (split_id or block_id) of a window's tiled layout.
+pub fn layout_root_anchor(view: &Value, window_id: &str) -> Option<String> {
+    let win = view
+        .get("windows")?
+        .as_array()?
+        .iter()
+        .find(|w| w.get("window_id").and_then(|s| s.as_str()) == Some(window_id))?;
+    let tiled = win
+        .get("layers")?
+        .as_array()?
+        .iter()
+        .find(|l| l.get("kind").and_then(|s| s.as_str()) == Some("tiled"))?;
+    let l = tiled.get("layout")?;
+    l.get("split")
+        .and_then(|s| s.get("split_id"))
+        .and_then(|x| x.as_str())
+        .or_else(|| l.get("block_id").and_then(|x| x.as_str()))
+        .map(String::from)
+}
+
+/// Query a terminal block's current working directory via Rex's Lua API.
+pub fn terminal_cwd(block_id: &str) -> Option<String> {
+    let code = r#"local r = rex.block.call("com.superlogical.terminal", "process", {block_id = rex.args.b}) if r and r.foreground and r.foreground.cwd then return r.foreground.cwd end if r and r.ancestors and r.ancestors[1] then return r.ancestors[1].cwd end return nil"#;
+    let arg = format!("b={block_id}");
+    let v = run_rex_json(&["do", "-e", code, &arg, "--json"], None)?;
+    v.as_str().map(String::from).filter(|s| !s.is_empty())
+}
+
+pub fn active_window_id(view: &Value) -> Option<String> {
+    view.get("active_window_id")
+        .and_then(|s| s.as_str())
+        .map(String::from)
+}
+
+/// Set Rex Mac App's `client.setting.interface.window.sidebar_swipe` (`"swipe"`, `"option_swipe"`,
+/// or `"off"`) for connected macOS Rex app clients viewing `session_id`.
+/// Requires Remote Control enabled in Rex Settings → General; returns `false` silently otherwise.
+pub fn set_mac_sidebar_swipe(session_id: &str, value: &str) -> bool {
+    let Some(list) = run_rex_json(&["api", "call", "client.list", "{}"], None) else {
+        return false;
+    };
+    let Some(clients) = list.get("clients").and_then(|c| c.as_array()) else {
+        return false;
+    };
+    let mut updated = false;
+    for c in clients {
+        if c.get("connection_state").and_then(|s| s.as_str()) != Some("connected") {
+            continue;
+        }
+        let info = c.get("info");
+        let is_mac_app = info.and_then(|i| i.get("kind")).and_then(|s| s.as_str()) == Some("app")
+            && info.and_then(|i| i.get("platform")).and_then(|s| s.as_str()) == Some("macos");
+        if !is_mac_app {
+            continue;
+        }
+        let attached = c
+            .get("session_ids")
+            .and_then(|a| a.as_array())
+            .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some(session_id)));
+        if !attached {
+            continue;
+        }
+        let Some(cid) = c.get("client_id").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let payload = json!({
+            "client_id": cid,
+            "action": "client.setting.interface.window.sidebar_swipe",
+            "args": { "value": value },
+            "timeout_ms": 800,
+        })
+        .to_string();
+        if run_rex_json(&["api", "call", "client.perform", "-"], Some(&payload)).is_some() {
+            updated = true;
+        }
+    }
+    updated
+}

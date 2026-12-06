@@ -1,0 +1,637 @@
+//! Git status, dirty-folder propagation, `vs main` merge-base PR diff mode,
+//! in-memory line diff marks (`similar`), and interactive stage/unstage/discard/commit.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use similar::{ChangeTag, TextDiff};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitKind {
+    Added,
+    Modified,
+    Renamed,
+    Untracked,
+    Ignored,
+    Conflict,
+    Deleted,
+    DirtyDir,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GitStatus {
+    pub is_repo: bool,
+    pub branch: String,
+    pub base_branch: Option<String>,
+    pub merge_base: Option<String>,
+    pub base_error: Option<String>,
+    /// Relative path (from `view_root`) -> `(kind, xy_code)`
+    pub files: HashMap<String, (GitKind, String)>,
+    /// Directory paths reported directly by git (untracked/ignored dirs)
+    pub dirs: HashMap<String, (GitKind, String)>,
+    /// Parent directories containing at least one non-ignored change
+    pub dirty_dirs: HashSet<String>,
+}
+
+impl GitStatus {
+    pub fn load(root: &Path, branch_mode: bool) -> Self {
+        Self::load_against(root, None, branch_mode)
+    }
+
+    /// Load git status comparing the working tree against:
+    /// - `compare_ref = Some(ref)` (any branch, tag, or commit SHA — GitLens style!)
+    /// - `compare_ref = None, branch_mode = true` (PR view vs merge-base with main/master)
+    /// - `compare_ref = None, branch_mode = false` (uncommitted changes vs HEAD)
+    pub fn load_against(root: &Path, compare_ref: Option<&str>, branch_mode: bool) -> Self {
+        let Some(out) = run_git(
+            root,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--ignored",
+                "--untracked-files=normal",
+            ],
+        ) else {
+            return Self::default();
+        };
+
+        let prefix = run_git(root, &["rev-parse", "--show-prefix"])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        let mut entries: HashMap<String, String> = HashMap::new();
+        let fields: Vec<&str> = out.split('\0').collect();
+        let mut i = 0;
+        while i < fields.len() {
+            let entry = fields[i];
+            i += 1;
+            if entry.len() < 4 {
+                continue;
+            }
+            let xy = &entry[..2];
+            let path = &entry[3..];
+            if xy.starts_with('R') || xy.starts_with('C') {
+                i += 1; // skip rename source
+            }
+            entries.insert(path.to_string(), xy.to_string());
+        }
+
+        let mut base_branch = None;
+        let mut merge_base = None;
+        let mut base_error = None;
+
+        if let Some(target_ref) = compare_ref.filter(|r| !r.is_empty() && *r != "HEAD") {
+            match ref_changes(root, target_ref) {
+                Ok(changed) => {
+                    let mut merged = changed;
+                    for (p, xy) in entries {
+                        if xy == "??" || xy == "!!" || is_conflict(&xy) {
+                            merged.insert(p, xy);
+                        }
+                    }
+                    entries = merged;
+                    base_branch = Some(target_ref.to_string());
+                    merge_base = Some(target_ref.to_string());
+                }
+                Err(e) => base_error = Some(e),
+            }
+        } else if branch_mode {
+            match find_base_ref(root) {
+                Ok(base) => match branch_changes(root, &base) {
+                    Ok((changed, mb)) => {
+                        let mut merged = changed;
+                        for (p, xy) in entries {
+                            if xy == "??" || xy == "!!" || is_conflict(&xy) {
+                                merged.insert(p, xy);
+                            }
+                        }
+                        entries = merged;
+                        base_branch = Some(base);
+                        merge_base = Some(mb);
+                    }
+                    Err(e) => base_error = Some(e),
+                },
+                Err(e) => base_error = Some(e),
+            }
+        }
+
+        let mut files = HashMap::new();
+        let mut dirs = HashMap::new();
+        let mut dirty_dirs = HashSet::new();
+
+        for (raw_path, xy) in entries {
+            let Some(rel) = raw_path.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rel.is_empty() {
+                continue;
+            }
+            let kind = classify(&xy);
+            if let Some(d) = rel.strip_suffix('/') {
+                dirs.insert(d.to_string(), (kind, xy));
+                if kind != GitKind::Ignored {
+                    mark_ancestors(d, &mut dirty_dirs);
+                }
+            } else {
+                files.insert(rel.to_string(), (kind, xy));
+                if kind != GitKind::Ignored {
+                    mark_ancestors(rel, &mut dirty_dirs);
+                }
+            }
+        }
+
+        let mut branch = run_git(root, &["branch", "--show-current"])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if branch.is_empty() {
+            let sha = run_git(root, &["rev-parse", "--short", "HEAD"])
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| "no commits".into());
+            branch = format!("({sha})");
+        }
+
+        Self {
+            is_repo: true,
+            branch,
+            base_branch,
+            merge_base,
+            base_error,
+            files,
+            dirs,
+            dirty_dirs,
+        }
+    }
+
+    pub fn of(&self, rel: &str, is_dir: bool) -> Option<(GitKind, &str)> {
+        if let Some((k, xy)) = self.files.get(rel) {
+            return Some((*k, xy.as_str()));
+        }
+        let mut probe = rel;
+        loop {
+            if let Some((k, xy)) = self.dirs.get(probe) {
+                return Some((*k, if probe == rel { xy.as_str() } else { "" }));
+            }
+            match probe.rsplit_once('/') {
+                Some((parent, _)) => probe = parent,
+                None => break,
+            }
+        }
+        if is_dir && self.dirty_dirs.contains(rel) {
+            return Some((GitKind::DirtyDir, ""));
+        }
+        None
+    }
+
+    pub fn summary_counts(&self) -> (usize, usize) {
+        let mut modified = 0;
+        let mut untracked = 0;
+        for (k, _) in self.files.values().chain(self.dirs.values()) {
+            match k {
+                GitKind::Untracked => untracked += 1,
+                GitKind::Ignored => {}
+                _ => modified += 1,
+            }
+        }
+        (modified, untracked)
+    }
+}
+
+fn mark_ancestors(rel: &str, dirty: &mut HashSet<String>) {
+    let mut cur = rel;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        if !dirty.insert(parent.to_string()) {
+            break;
+        }
+        cur = parent;
+    }
+}
+
+fn is_conflict(xy: &str) -> bool {
+    matches!(xy, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")
+}
+
+fn classify(xy: &str) -> GitKind {
+    if xy == "??" {
+        return GitKind::Untracked;
+    }
+    if xy == "!!" {
+        return GitKind::Ignored;
+    }
+    if is_conflict(xy) {
+        return GitKind::Conflict;
+    }
+    let bytes = xy.as_bytes();
+    if bytes.contains(&b'A') {
+        return GitKind::Added;
+    }
+    if bytes.contains(&b'D') {
+        return GitKind::Deleted;
+    }
+    if bytes.first().is_some_and(|&c| c == b'R' || c == b'C') {
+        return GitKind::Renamed;
+    }
+    GitKind::Modified
+}
+
+pub fn run_git(root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn run_git_status_msg(root: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to run git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            "git command failed".to_string()
+        } else {
+            err
+        })
+    }
+}
+
+pub fn toplevel(path: &Path) -> Option<PathBuf> {
+    run_git(path, &["rev-parse", "--show-toplevel"])
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_dir())
+}
+
+fn ref_exists(root: &Path, r: &str) -> bool {
+    !r.is_empty() && run_git(root, &["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")]).is_some()
+}
+
+pub fn find_base_ref(root: &Path) -> Result<String, String> {
+    if let Some(cfg) = run_git(root, &["config", "--get", "rexbench.base"])
+        .or_else(|| run_git(root, &["config", "--get", "frex.base"]))
+    {
+        let chosen = cfg.trim();
+        if !chosen.is_empty() {
+            return if ref_exists(root, chosen) {
+                Ok(chosen.to_string())
+            } else {
+                Err(format!("rexbench.base: no branch '{chosen}'"))
+            };
+        }
+    }
+    let origin_head = run_git(root, &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    for candidate in [
+        origin_head.as_str(),
+        "main",
+        "master",
+        "origin/main",
+        "origin/master",
+    ] {
+        if ref_exists(root, candidate) {
+            return Ok(candidate.to_string());
+        }
+    }
+    Err("no main/master branch (set with git config rexbench.base)".into())
+}
+
+fn ref_changes(root: &Path, git_ref: &str) -> Result<HashMap<String, String>, String> {
+    if !ref_exists(root, git_ref) {
+        return Err(format!("unknown git ref '{git_ref}'"));
+    }
+    let out = run_git(
+        root,
+        &["diff", "--name-status", "-z", "-M", "--no-ext-diff", git_ref, "--"],
+    )
+    .ok_or_else(|| format!("can't diff against {git_ref}"))?;
+
+    let mut files = HashMap::new();
+    let fields: Vec<&str> = out.split('\0').collect();
+    let mut i = 0;
+    while i + 1 < fields.len() {
+        let code = fields[i].chars().next().unwrap_or('M');
+        i += 1;
+        if code == 'R' || code == 'C' {
+            i += 1;
+        }
+        if i < fields.len() {
+            let path = fields[i];
+            i += 1;
+            let xy = match code {
+                'A' | 'C' => "A ",
+                'D' => "D ",
+                'R' => "R ",
+                _ => "M ",
+            };
+            files.insert(path.to_string(), xy.to_string());
+        }
+    }
+    Ok(files)
+}
+
+#[derive(Debug, Clone)]
+pub struct GitRefItem {
+    pub git_ref: String,
+    pub label: String,
+    pub kind: &'static str, // "head" | "branch" | "commit"
+    pub subject: String,
+    pub when: String,
+    pub author: String,
+}
+
+/// List HEAD, local/remote branches, and recent commits for GitLens-style comparison.
+pub fn list_compare_refs(root: &Path) -> Vec<GitRefItem> {
+    let mut out = vec![GitRefItem {
+        git_ref: "HEAD".into(),
+        label: "HEAD".into(),
+        kind: "head",
+        subject: "Uncommitted working tree changes (default)".into(),
+        when: "now".into(),
+        author: String::new(),
+    }];
+
+    // Branches (most recently updated first)
+    if let Some(raw) = run_git(
+        root,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:short)\t%(committerdate:relative)\t%(authorname)\t%(subject)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    ) {
+        let mut seen = HashSet::new();
+        for line in raw.lines().take(50) {
+            let mut parts = line.splitn(4, '\t');
+            if let (Some(name), Some(when), Some(author), Some(subj)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                if name.ends_with("/HEAD") || !seen.insert(name.to_string()) {
+                    continue;
+                }
+                out.push(GitRefItem {
+                    git_ref: name.to_string(),
+                    label: name.to_string(),
+                    kind: "branch",
+                    subject: subj.to_string(),
+                    when: when.to_string(),
+                    author: author.to_string(),
+                });
+            }
+        }
+    }
+
+    // Recent 80 commits
+    if let Some(raw) = run_git(root, &["log", "-n", "80", "--format=%h\t%cr\t%an\t%s"]) {
+        for line in raw.lines() {
+            let mut parts = line.splitn(4, '\t');
+            if let (Some(sha), Some(when), Some(author), Some(subj)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                out.push(GitRefItem {
+                    git_ref: sha.to_string(),
+                    label: sha.to_string(),
+                    kind: "commit",
+                    subject: subj.to_string(),
+                    when: when.to_string(),
+                    author: author.to_string(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+/// Preview stat summary (`git diff --stat <ref> --`) for the Compare picker.
+pub fn diff_stat(root: &Path, git_ref: &str) -> Vec<String> {
+    let args: Vec<&str> = if git_ref == "HEAD" {
+        vec!["diff", "--stat", "HEAD", "--"]
+    } else {
+        vec!["diff", "--stat", git_ref, "--"]
+    };
+    let mut lines = Vec::new();
+    if git_ref != "HEAD" {
+        if let Some(hdr) = run_git(root, &["show", "-s", "--format=%h · %an · %cr%n%s", git_ref]) {
+            for l in hdr.lines() {
+                lines.push(l.to_string());
+            }
+            lines.push(String::new());
+        }
+    }
+    if let Some(stat) = run_git(root, &args) {
+        if stat.trim().is_empty() {
+            lines.push("(Working tree matches this ref — no file differences)".into());
+        } else {
+            for l in stat.lines() {
+                lines.push(l.to_string());
+            }
+        }
+    }
+    lines
+}
+
+fn branch_changes(root: &Path, base: &str) -> Result<(HashMap<String, String>, String), String> {
+    let mb = run_git(root, &["merge-base", "HEAD", base])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("no common history with {base}"))?;
+
+    let out = run_git(
+        root,
+        &["diff", "--name-status", "-z", "-M", "--no-ext-diff", &mb, "--"],
+    )
+    .ok_or_else(|| format!("can't diff against {base}"))?;
+
+    let mut files = HashMap::new();
+    let fields: Vec<&str> = out.split('\0').collect();
+    let mut i = 0;
+    while i + 1 < fields.len() {
+        let code = fields[i].chars().next().unwrap_or('M');
+        i += 1;
+        if code == 'R' || code == 'C' {
+            i += 1;
+        }
+        if i < fields.len() {
+            let path = fields[i];
+            i += 1;
+            let xy = match code {
+                'A' | 'C' => "A ",
+                'D' => "D ",
+                'R' => "R ",
+                _ => "M ",
+            };
+            files.insert(path.to_string(), xy.to_string());
+        }
+    }
+    Ok((files, mb))
+}
+
+/// Fetch file content at `git_ref` (default `"HEAD"`), or `None` if new/untracked.
+pub fn file_at_ref(repo_root: &Path, file_path: &Path, git_ref: &str) -> Option<String> {
+    let rel = file_path.strip_prefix(repo_root).ok()?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    run_git(repo_root, &["show", &format!("{git_ref}:{rel_str}")])
+}
+
+/// Compute unified diff text for a file against HEAD, staged, or merge-base.
+pub fn file_diff(root: &Path, rel_path: &str, base_ref: Option<&str>, staged: bool) -> String {
+    if let Some(mb) = base_ref {
+        if let Some(d) = run_git(root, &["diff", "--no-ext-diff", "-M", mb, "--", rel_path]) {
+            if !d.is_empty() {
+                return d;
+            }
+        }
+    }
+    let args: Vec<&str> = if staged {
+        vec!["diff", "--cached", "--no-ext-diff", "--", rel_path]
+    } else {
+        vec!["diff", "--no-ext-diff", "--", rel_path]
+    };
+    if let Some(d) = run_git(root, &args) {
+        if !d.is_empty() {
+            return d;
+        }
+    }
+    // Untracked file: diff against /dev/null
+    if let Ok(out) = Command::new("git")
+        .args(["diff", "--no-index", "--no-ext-diff", "--", "/dev/null", rel_path])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).into_owned();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    String::new()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GutterMark {
+    Added,
+    Modified,
+    DeletedBelow,
+}
+
+/// Compute live editor gutter marks (0-based line -> mark) by diffing `base_text` vs `current_text`.
+pub fn compute_gutter_marks(base_text: &str, current_text: &str) -> HashMap<usize, GutterMark> {
+    let mut marks = HashMap::new();
+    let diff = TextDiff::from_lines(base_text, current_text);
+    for op in diff.ops() {
+        let old = op.old_range();
+        let new = op.new_range();
+        match op.tag() {
+            similar::DiffTag::Equal => {}
+            similar::DiffTag::Insert => {
+                for l in new {
+                    marks.insert(l, GutterMark::Added);
+                }
+            }
+            similar::DiffTag::Replace => {
+                for l in new {
+                    marks.insert(l, GutterMark::Modified);
+                }
+            }
+            similar::DiffTag::Delete => {
+                if !old.is_empty() {
+                    let target = new.start.saturating_sub(1);
+                    marks.entry(target).or_insert(GutterMark::DeletedBelow);
+                }
+            }
+        }
+    }
+    marks
+}
+
+/// Format a clean unified diff between two in-memory strings (used for File History).
+pub fn diff_strings(old_text: &str, new_text: &str) -> Vec<(ChangeTag, String)> {
+    let diff = TextDiff::from_lines(old_text, new_text);
+    let mut out = Vec::new();
+    for group in diff.grouped_ops(3) {
+        for op in group {
+            for change in diff.iter_changes(&op) {
+                out.push((
+                    change.tag(),
+                    change.value().trim_end_matches(['\r', '\n']).to_string(),
+                ));
+            }
+        }
+        out.push((ChangeTag::Equal, "───".to_string()));
+    }
+    if out.last().is_some_and(|(t, s)| *t == ChangeTag::Equal && s == "───") {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gutter_marks() {
+        let base = "a\nb\nc\nd\n";
+        let cur = "a\nB\nc\nd\ne\n";
+        let m = compute_gutter_marks(base, cur);
+        assert_eq!(m.get(&1), Some(&GutterMark::Modified));
+        assert_eq!(m.get(&4), Some(&GutterMark::Added));
+        assert_eq!(m.get(&0), None);
+    }
+
+    #[test]
+    fn test_branch_pr_view() {
+        let dir = std::env::temp_dir().join(format!("rexbench-git-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let g = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        g(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("src/a.py"), "x\n").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-qm", "init"]);
+        g(&["checkout", "-q", "-b", "feat"]);
+        std::fs::write(dir.join("src/new.py"), "y\n").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-qm", "feat"]);
+        std::fs::write(dir.join("src/a.py"), "x\nwip\n").unwrap();
+
+        let st = GitStatus::load(&dir, true);
+        assert_eq!(st.base_branch.as_deref(), Some("main"));
+        assert!(st.files.contains_key("src/a.py"));
+        assert!(st.files.contains_key("src/new.py"));
+        assert!(st.dirty_dirs.contains("src"));
+
+        // Verify GitLens-style arbitrary commit/branch comparison & ref listing
+        let st_prev = GitStatus::load_against(&dir, Some("HEAD~1"), false);
+        assert_eq!(st_prev.base_branch.as_deref(), Some("HEAD~1"));
+        assert!(st_prev.files.contains_key("src/new.py"));
+        let refs = list_compare_refs(&dir);
+        assert!(refs.iter().any(|r| r.kind == "branch" && r.label == "main"));
+        assert!(refs.iter().any(|r| r.kind == "commit" && r.subject == "init"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,118 +1,99 @@
 # Rexbench
 
-*A VS Code-style workbench in [Rex](https://superlogical.com). Not affiliated with Superlogical.*
+*A fast, mouse-first, VS Code/IntelliJ-style workbench and plugin for [Rex](https://superlogical.com). Not affiliated with Superlogical.*
 
-A small VS Code-style workbench built from Rex panes and terminal tools you
-probably already have. It's for people who want a file tree, tabs, split
-editors, search, git and a terminal for their AI CLI, without learning a modal
-editor or remembering many shortcuts. Almost everything is a clickable button.
+One **1.7 MB compiled Rust binary** + a native Rex Lua plugin (`lua/rexbench.lua`). No `yazi`, `micro`, `fzf`, `glow`, `jq`, or Python venvs required — just Rex and `git` (plus optional `rg`, `lazygit`, and LSP servers like `ty`/`rust-analyzer`).
 
-```
-┌ buttons ─┬ editor (micro) ─────────────┐
-│ ▾ TOOLS  │                             │
-│ ▾ VIEW   │                             │
-├ files ───┤                             │
-│ (yazi)   ├ terminal ───────────────────┤
-│          │ $ claude                    │
-└──────────┴─────────────────────────────┘
+Works **both ways**:
+- **Wrap your current tab in-place**: press **Cmd+Shift+B** (or run `rexbench` / `rexbench here`) right inside your active terminal/agent tab — your live terminal moves cleanly into the bottom `rb-term` slot with the Sidebar on the left and Editor above it, without restarting your chat!
+- **On-demand sidebar in any Rex tab**: press **Cmd+Shift+E** to toggle just the git-colored project tree; click a file to open the editor above your terminal.
+- **Fresh workbench tab**: run `rexbench ~/my-project` (or `rexbench new`) to open a dedicated self-healing workbench tab (`Files | Editor / Terminal`).
+
+```text
+┌ Files ──────────────────┬ Editor ────────────────────────────────┐
+│ Find  Search  Git   ◫   │ main.rs ×  README.md ● ×   [◀ Back] [◫]│
+│ All   Changed   vs main ├────────────────────────────────────────┤
+│ project  main  ~3 ?1    │  1 │ fn main() {                       │
+│ ▾ src                   │  2 │▌    println!("fast & clean");     │
+│   ▾ ui                  │  3 │ }                                 │
+│     sidebar.rs       M  │                                        │
+│     editor.rs        ?  │  ✓ Saved 14:03:22 · src › main.rs      │
+│   app.py                ├ Terminal ──────────────────────────────┤
+│ History  Term   ◉   ?   │ $ claude                               │
+└─────────────────────────┴────────────────────────────────────────┘
 ```
 
 ## What it does
 
-- **Files**: click to open; the tree follows the file you're editing (toggle);
-  drag the column divider to resize.
-- **Editor**: micro, with tabs, side-by-side panes, autosave and a plain
-  "✓ Saved / ● NOT SAVED YET" status; **File history** keeps earlier versions
-  and can put one back.
-- **Search**: Ctrl-P for files, Cmd/Ctrl-Shift-F for text in the project, with
-  clickable file-type, case, word and regex filters and `in:`/`not:` paths.
-- **Git**: lazygit as a pop-up; open a changed file at the changed line.
-- **Python**: ruff and ty lint markers; go to definition (ty language server)
-  with right-click, Ctrl-click or F12, and a lit-up **◀ Back** button.
-- **Markdown**: live preview to the side.
-- **Hard to break**: closed panes come back (the terminal on request), and
-  "Bring back closed panes" restores only what's missing.
+- **Unified live theme (light & dark)**: reads Rex's exact background/foreground via OSC 10/11 and reacts live to Rex light/dark switches (`CSI ?997`). Every pane shares the same cohesive UI.
+- **Single sleek Sidebar**: collapsible hierarchical tree with Nerd Font icons, IntelliJ-style git status colors, dirty-folder propagation, deleted-file ghosts, clickable `All` / `Changed` / `vs main` / `▾` (**GitLens-style compare against any branch or commit**, also `B`), hover tooltips, active-file following, and terminal `cd` following.
+- **Unified Editor & Viewer**:
+  - Ropey-backed editing with fast built-in syntax highlighting (20+ languages), autosave (1 s), plain-English `"✓ Saved HH:MM:SS"` / `"● NOT SAVED YET"` status, live git gutter, click/drag/double-click/triple-click selection, and real Mac `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` / `Cmd+F` / `Cmd+W` via Kitty keyboard protocol.
+  - Native rendered **Markdown** (`pulldown-cmark` headings, checkboxes, tables, highlighted code blocks) + inline **Kitty graphics images** in the exact same tabbed pane.
+  - Unlimited **side-by-side editor splits** + one-click tab pop-out (`◫`).
+  - Automatic **File History** snapshots with visual diff-and-restore.
+  - **Go to definition** (`F12`, right-click, `Cmd/Ctrl+Click`) via LSP (`ty`, `rust-analyzer`, `gopls`, `typescript-language-server`) with a lit clickable `◀ Back` pill, plus background Python `ruff`/`ty` diagnostics.
+- **Built-in floating modals**:
+  - **Quick Open & Commands (`Cmd+Shift+O` / `Ctrl+P`)**: fuzzy file finder (`file.rs:42`), `> commands`, live preview.
+  - **Project Search (`Cmd+Shift+F`)**: powered by `rg` (with pure-Rust fallback), clickable file-extension, Match case, Whole word, and Regex pills, plus `in:`/`not:` path globs.
+  - **Built-in Git (`Cmd+Shift+G`)**: stage, unstage, discard (with confirmation), inspect live diffs, compare against **any branch or commit** (`Compare… ▾` / `b`), commit inline — plus a one-click `lazygit ↗` button if installed.
+  - **File History** & **Help (`?` / `F1`)**.
+- **Hard to break & tiny footprint**: ~3.6 MB RSS per pane (~11 MB whole workbench), Unix-socket IPC, cross-platform self-healing guard (no `/proc`).
 
-## Requirements
+## Install
 
-Rex 1.0 (server and app), micro 2.0.15, yazi 26, fzf ≥ 0.74, fd, ripgrep, jq,
-python3. Optional: lazygit, bat, glow, ruff, ty (or uv to fetch them).
-
-Tested only with a Rex server on Linux and the Rex Mac app. Untested: a Rex
-server on macOS (closed-pane cleanup uses `/proc`), SSH hosts, other people's
-setups. There are no automated tests yet.
-
-## Set up (once)
+Requires Rex, `git`, and Rust (`cargo`) to build from source. Optional: `rg`, `lazygit`, `ty`/`ruff` (or `rust-analyzer`).
 
 ```sh
-# Put the command on your PATH
-ln -s ~/src/rexbench/rexbench ~/.local/bin/rexbench
+./install.sh
 ```
 
-Optional: Cmd-Shift-F / Ctrl-Shift-F for search, like VS Code.
+Want to reclaim the `target/` build directory right after installing the 1.6 MB binary?
 
 ```sh
-cp ~/src/rexbench/rex/rexbench-keys.lua ~/.config/rex/
-echo 'pcall(require, "rexbench-keys")' >> ~/.config/rex/init.lua
-rex config reload
+./install.sh --clean
 ```
 
-State (file history, settings) lives in `~/.local/state/rexbench`.
+`install.sh` builds `target/release/rexbench`, copies it to `~/.local/bin/rexbench`, writes `~/.config/rex/rexbench.lua`, adds `require("rexbench").setup{}` to `~/.config/rex/init.lua` (with a backup), and runs `rex config reload`.
 
-## Use it
+To uninstall:
 
-1. In any terminal inside Rex, run `rexbench` followed by a project folder:
+```sh
+./uninstall.sh          # remove binary & Rex plugin loader
+./uninstall.sh --purge  # also delete ~/.local/state/rexbench
+```
 
-   ```sh
-   rexbench ~/src/my-project
-   ```
+## Shortcuts & Commands
 
-   A new Rex tab opens with buttons, a file tree, an editor and a terminal.
-   Without a folder, it uses the current one.
-2. Click things. **Help** (top left, or F1 in the editor) explains every
-   button.
-3. Use the terminal pane at the bottom for anything: `git`, tests, or an AI
-   CLI such as `claude`. `ide open FILE:LINE` opens a file in the editor
-   from there.
-4. Done? Close the tab. Your files are saved as you type.
+Almost everything is a clickable button in the sidebar or tab bar. Keyboard shortcuts (work anywhere once installed):
 
-Something closed or looks wrong? Click **Bring back closed panes**. Running
-`rexbench` again inside a workbench tab repairs that tab instead of opening a
-new one.
+| Shortcut | Action |
+|---|---|
+| `Cmd+Shift+E` | Open, focus, or hide the file tree in **any** Rex tab |
+| `Cmd+Shift+B` | Toggle full workbench on/off in **this** tab (keeps your live terminal intact) |
+| `Cmd+Shift+O` / `Ctrl+P` | Quick Open file (`name:42`) or `> command` |
+| `Cmd+Shift+F` / `Ctrl+Shift+F` | Search text across the project |
+| `Cmd+Shift+G` / `Ctrl+G` | Built-in Git changes, diff & commit |
+| `Ctrl+Cmd+←` / `Ctrl+Cmd+→` | Make sidebar narrower / wider |
+| `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` | Save / Undo / Redo inside Rexbench editors |
+| `Cmd+F` / `Cmd+W` / `Cmd+/` / `Cmd+D` | Find / Close tab / Comment / Duplicate |
+| `F12` / Right-click / `Cmd+Click` | Go to definition (`Ctrl+B` or `◀ Back` returns) |
 
-## Work on Rexbench itself
+From any terminal inside Rex:
+- `rexbench [DIR]` — open a full workbench tab (or repair the current one)
+- `rexbench open FILE[:LINE[:COL]]` — open a file in this tab's editor
+- `rexbench compare` — open the GitLens-style branch/commit picker to compare working tree against any ref
+- `rexbench whereami` — tells AI agents whether they're inside a Rexbench tab
 
-Rexbench is a good place to work on Rexbench:
+## Development & Tests
 
-1. Open it on its own folder:
+```sh
+cargo test --offline
+cargo build --release --offline
+```
 
-   ```sh
-   rexbench ~/src/rexbench
-   ```
+See [docs/HISTORY.md](docs/HISTORY.md) for architecture decisions and verification notes, and [AGENTS.md](AGENTS.md) for working rules when developing Rexbench from inside Rexbench.
 
-2. In that tab's terminal pane, start a new AI session (for example
-   `claude`). It runs in `~/src/rexbench`, so it reads
-   [AGENTS.md](AGENTS.md) with the working rules (for example: test in a
-   temporary tab, never restart your panes without checking for unsaved
-   work) and to run `rexbench whereami` first, which tells it that it is
-   inside your workbench and which tab is yours.
-3. Ask for changes, try them, and commit as usual.
+## License
 
-Things to know:
-
-- **Changes reach new panes, not running ones.** A change shows up when a
-  pane restarts or in a new workbench tab. To pick it up everywhere, close
-  the tab and run `rexbench` again (files are autosaved).
-- **You're editing the tool you're sitting in.** If a change breaks the
-  workbench, any plain Rex terminal still works: fix or revert there (for
-  example `git -C ~/src/rexbench stash`) and reopen with `rexbench`.
-- Each change gets a short entry in [docs/HISTORY.md](docs/HISTORY.md).
-
-## Status
-
-Experimental and private. Before publishing: an install script, a dependency
-check, screenshots, a license for Rexbench's own code, and testing on a second
-machine. `micro/plug/lsp` is a vendored, patched copy of
-[micro-plugin-lsp](https://github.com/AndCake/micro-plugin-lsp) (MIT, see its
-LICENSE and VENDORED.md). See [docs/HISTORY.md](docs/HISTORY.md) for how it was
-built and what was verified.
+[MIT](LICENSE)
