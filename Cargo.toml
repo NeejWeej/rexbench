@@ -1,6 +1,6 @@
 [package]
 name = "rexbench"
-version = "2.1.1"
+version = "2.1.2"
 edition = "2024"
 description = "A fast, beautiful, mouse-first VS Code/IntelliJ-style workbench for the Rex terminal"
 license = "MIT"

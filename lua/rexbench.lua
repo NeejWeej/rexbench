@@ -28,7 +28,7 @@ end
 
 local function full_path()
   local h = home()
-  return h .. "/.local/bin:" .. h .. "/.local/share/mise/shims:" .. h .. "/.cargo/bin:" .. (os.getenv("PATH") or "")
+  return h .. "/.local/bin:" .. h .. "/.local/share/mise/shims:" .. h .. "/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:" .. (os.getenv("PATH") or "")
 end
 
 local function sess_args(ctx, tbl)

@@ -160,7 +160,7 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   macOS & Linux arm64 runners and live prebuilt download once a tagged release
   publishes tarballs.
 
-## Reopen closed editor tabs (`Cmd+Shift+T` & `↺ Reopen` pill) (2026-12-06)
+## v2.1.2: Reopen closed tabs (`Cmd+Shift+T` & `↺ Reopen`) + macOS Homebrew PATH (2026-12-06)
 
 - Added a 25-entry LIFO `closed_tabs` history stack to `src/editor.rs` capturing
   closed tab path, cursor row/col, scroll offset, and view mode (`Edit`, `Diff`,
@@ -172,6 +172,10 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   on narrow panes) and prominently on the empty welcome screen (`↺ Reopen <file>`)
   when the last tab is closed, plus status hint and `Help` modal / `README.md`
   shortcut entry.
+- Added `/opt/homebrew/bin:/usr/local/bin` to `full_path()` in
+  `lua/rexbench.lua` so macOS GUI-launched Rex servers find Homebrew binaries
+  (`rex`, `git`, `rg`, `lazygit`, LSPs) cleanly, and bumped `Cargo.toml` to
+  `2.1.2`.
 - Verified: `cargo test --offline --locked` (22/22 passing, including
   `test_reopen_closed_tab_restores_cursor_and_scroll`),
   `cargo build --release --offline`, `sh -n install.sh uninstall.sh`, and
