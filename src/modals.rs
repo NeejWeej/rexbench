@@ -2151,6 +2151,7 @@ pub fn run_help_modal() -> std::io::Result<()> {
         ("Alt+Z / Wrap pill", "Toggle soft word wrap in the editor"),
         ("Click git gutter mark (▎/▁)", "Inline Git Hunk Peek with one-click ↺ Revert hunk & Copy old"),
         ("Cmd+W / Ctrl+W", "Close current tab (or click × / middle-click tab)"),
+        ("Cmd+Shift+T / Ctrl+Shift+T", "Reopen closed tab (or click ↺ Reopen pill)"),
         ("Cmd+/ / Ctrl+/", "Comment or uncomment line(s)"),
         ("Cmd+D / Ctrl+D", "Duplicate current line or selection"),
         ("F12 / Right-click / Cmd+Click", "Go to definition (click ◀ Back or Ctrl+B to return)"),

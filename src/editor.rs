@@ -69,10 +69,20 @@ struct BackSpot {
     col: usize,
 }
 
+#[derive(Debug, Clone)]
+struct ClosedTab {
+    path: PathBuf,
+    row: usize,
+    col: usize,
+    scroll_y: usize,
+    mode: DocMode,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TabHit {
     SelectTab(usize),
     CloseTab(usize),
+    ReopenTab,
     GoBack,
     ToggleWrap,
     TogglePreview,
@@ -1033,6 +1043,7 @@ struct EditorApp {
     docs: Vec<Doc>,
     active: usize,
     back_stack: Vec<BackSpot>,
+    closed_tabs: Vec<ClosedTab>,
     settings: Settings,
     theme: Theme,
     term_bg: Option<Rgb>,
@@ -1137,6 +1148,7 @@ impl EditorApp {
             docs: Vec::new(),
             active: 0,
             back_stack: Vec::new(),
+            closed_tabs: Vec::new(),
             settings: load_settings(),
             theme: Theme::from_terminal(None, None, None),
             term_bg: None,
@@ -1362,17 +1374,76 @@ impl EditorApp {
     }
 
     fn close_tab(&mut self, idx: usize) {
+        self.close_tab_inner(idx, true);
+    }
+
+    fn close_tab_inner(&mut self, idx: usize, record_closed: bool) {
         if idx >= self.docs.len() {
             return;
         }
         if self.docs[idx].dirty {
             let _ = self.docs[idx].save(false);
         }
-        self.docs.remove(idx);
+        let doc = self.docs.remove(idx);
+        if record_closed {
+            let fname = doc
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("tab")
+                .to_string();
+            self.closed_tabs.retain(|t| t.path != doc.path);
+            self.closed_tabs.push(ClosedTab {
+                path: doc.path,
+                row: doc.row,
+                col: doc.col,
+                scroll_y: doc.scroll_y,
+                mode: doc.mode,
+            });
+            if self.closed_tabs.len() > 25 {
+                self.closed_tabs.remove(0);
+            }
+            self.set_msg(format!(
+                "Closed {fname} · click ↺ Reopen or press Cmd+Shift+T to undo"
+            ));
+        }
         if self.active >= self.docs.len() {
             self.active = self.docs.len().saturating_sub(1);
         }
         self.publish_active();
+    }
+
+    fn reopen_closed_tab(&mut self) {
+        while let Some(tab) = self.closed_tabs.pop() {
+            if !tab.path.is_file() {
+                continue;
+            }
+            let mode_str = match tab.mode {
+                DocMode::Edit => Some("edit"),
+                DocMode::Diff => Some("diff"),
+                DocMode::MarkdownPreview => Some("preview"),
+                _ => None,
+            };
+            self.open_file(
+                &tab.path,
+                Some(tab.row + 1),
+                Some(tab.col + 1),
+                mode_str,
+                None,
+            );
+            if let Some(doc) = self.cur_mut() {
+                doc.scroll_y = tab.scroll_y.min(doc.line_count().saturating_sub(1));
+                doc.follow_cursor = true;
+            }
+            let fname = tab
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("tab");
+            self.set_msg(format!("Reopened {fname}"));
+            return;
+        }
+        self.set_msg("No recently closed tabs");
     }
 
     fn pop_out_current(&mut self) {
@@ -1385,7 +1456,7 @@ impl EditorApp {
             let _ = doc.save(false);
         }
         let spec = format!("{}:{}:{}", doc.path.display(), doc.row + 1, doc.col + 1);
-        self.close_tab(self.active);
+        self.close_tab_inner(self.active, false);
         self.spawn_cli(&["split", &spec]);
     }
 
@@ -1813,6 +1884,10 @@ impl EditorApp {
             let mut rb = RowBuf::new(1, cols, t.fg, t.bar_bg);
 
             let mut right_pills: Vec<(String, TabHit, bool)> = Vec::new();
+            if !self.closed_tabs.is_empty() {
+                let lbl = if cols >= 64 { " ↺ Reopen " } else { " ↺ " };
+                right_pills.push((lbl.into(), TabHit::ReopenTab, false));
+            }
             if let Some(spot) = self.back_stack.last() {
                 let fname = spot
                     .path
@@ -2050,18 +2125,30 @@ impl EditorApp {
                 rb.push(&" ".repeat(pad), Style::new().bg(t.bg));
                 rb.push(sub, Style::new().fg(t.dim_fg).bg(t.bg));
             } else if r == mid + 1 {
-                let pills = [
-                    (" Open file ", TabHit::WelcomeFind),
-                    (" Search text ", TabHit::WelcomeSearch),
-                    (" Git ", TabHit::WelcomeGit),
-                    (" Help ", TabHit::WelcomeHelp),
-                ];
-                let total_w: usize = pills.iter().map(|(s, _)| str_width(s) + 2).sum();
+                let mut pills: Vec<(String, TabHit, bool)> = Vec::new();
+                if let Some(last) = self.closed_tabs.last() {
+                    let fname = last
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("tab");
+                    pills.push((format!(" ↺ Reopen {fname} "), TabHit::ReopenTab, true));
+                }
+                pills.push((" Open file ".into(), TabHit::WelcomeFind, false));
+                pills.push((" Search text ".into(), TabHit::WelcomeSearch, false));
+                pills.push((" Git ".into(), TabHit::WelcomeGit, false));
+                pills.push((" Help ".into(), TabHit::WelcomeHelp, false));
+                let total_w: usize = pills.iter().map(|(s, _, _)| str_width(s) + 2).sum();
                 let pad = cols.saturating_sub(total_w) / 2;
                 rb.push(&" ".repeat(pad), Style::new().bg(t.bg));
-                for (lbl, act) in pills {
+                for (lbl, act, accent) in pills {
                     let x0 = rb.used;
-                    rb.push(lbl, Style::new().fg(t.fg).bg(t.pill_bg));
+                    let st = if accent {
+                        Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                    } else {
+                        Style::new().fg(t.fg).bg(t.pill_bg)
+                    };
+                    rb.push(&lbl, st);
                     let x1 = rb.used;
                     self.hits.push(HitBox {
                         row: screen_row,
@@ -3346,6 +3433,7 @@ impl EditorApp {
                 }
             }
             TabHit::CloseTab(i) => self.close_tab(i),
+            TabHit::ReopenTab => self.reopen_closed_tab(),
             TabHit::GoBack => self.go_back(),
             TabHit::ToggleWrap => {
                 self.settings.soft_wrap = !self.settings.soft_wrap;
@@ -3569,6 +3657,10 @@ impl EditorApp {
                     if !self.docs.is_empty() {
                         self.close_tab(self.active);
                     }
+                    return true;
+                }
+                Key::Char('t') | Key::Char('T') if mods.shift => {
+                    self.reopen_closed_tab();
                     return true;
                 }
                 Key::Char('p') => {
@@ -4200,6 +4292,54 @@ mod tests {
         assert!(ext_doc.external && ext_doc.read_only);
         assert!(!hdoc.external && !hdoc.read_only);
         let _ = fs::remove_dir_all(&ext_dir);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reopen_closed_tab_restores_cursor_and_scroll() {
+        let dir = std::env::temp_dir().join(format!("rexbench-reopen-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("one.rs");
+        let f2 = dir.join("two.rs");
+        let body: String = (1..=80).map(|i| format!("let line_{i} = {i};\n")).collect();
+        fs::write(&f1, &body).unwrap();
+        fs::write(&f2, &body).unwrap();
+
+        let (_tx, rx) = mpsc::channel::<IpcMsg>();
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, -1);
+        app.open_file(&f1, Some(30), Some(5), Some("edit"), None);
+        app.cur_mut().unwrap().scroll_y = 22;
+        app.open_file(&f2, Some(12), Some(3), Some("edit"), None);
+        app.cur_mut().unwrap().scroll_y = 6;
+
+        // Close f2, then close f1 (leaving welcome screen)
+        app.close_tab(1);
+        assert_eq!(app.docs.len(), 1);
+        assert_eq!(app.closed_tabs.len(), 1);
+        app.close_tab(0);
+        assert!(app.docs.is_empty());
+        assert_eq!(app.closed_tabs.len(), 2);
+
+        // Reopen LIFO: f1 comes back first at line 30, col 5, scroll 22
+        app.reopen_closed_tab();
+        assert_eq!(app.docs.len(), 1);
+        let d1 = app.cur().unwrap();
+        assert!(d1.path.ends_with("one.rs"));
+        assert_eq!(d1.row, 29);
+        assert_eq!(d1.col, 4);
+        assert_eq!(d1.scroll_y, 22);
+
+        // Reopen again: f2 comes back at line 12, col 3, scroll 6
+        app.reopen_closed_tab();
+        assert_eq!(app.docs.len(), 2);
+        let d2 = app.cur().unwrap();
+        assert!(d2.path.ends_with("two.rs"));
+        assert_eq!(d2.row, 11);
+        assert_eq!(d2.col, 2);
+        assert_eq!(d2.scroll_y, 6);
+        assert!(app.closed_tabs.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
