@@ -5,7 +5,7 @@
 -- Workflows:
 --   - Cmd+Shift+E : Toggle File Tree in ANY Rex tab (follows your terminal's directory)
 --   - Cmd+Shift+B : Wrap THIS current tab around your running terminal as a full workbench
---                   (keeps your live chat / Claude / agy session in the bottom terminal slot!)
+--                   (keeps your running terminal session in the bottom slot!)
 --   - Cmd+Shift+O : Quick Open file or > command
 --   - Cmd+Shift+F : Project-wide text search
 --   - Cmd+Shift+G : Built-in Git diff, stage & commit

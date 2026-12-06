@@ -902,7 +902,7 @@ impl Doc {
             self.disk_conflict = true;
             return true;
         }
-        // Reload unmodified file seamlessly (e.g. edited by Claude Code!)
+        // Reload unmodified file seamlessly when modified externally on disk
         self.reload(root);
         true
     }

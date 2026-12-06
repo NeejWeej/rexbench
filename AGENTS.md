@@ -40,13 +40,17 @@ Test changes in a separate temporary tab using a temporary `REXBENCH_STATE`.
   and `~/.local/state/rexbench` state helpers.
 - `src/rex.rs`: Rex CLI/API wrapper (`session.view`, `new_split`, `new_layer`,
   `set_layer_state`, `terminal_cwd`). Labels panes `rb-*`.
-- `src/sidebar.rs`: single sleek `rb-files` pane (clickable toolbar + All/Changed/
-  `vs main` pills + collapsible git-colored tree + terminal/editor following).
+- `src/sidebar.rs`: workspace-scoped `rb-files` accordion pane (`CHANGED`,
+  `FILES` with compact single-child folders, `COMMITS`, Workspace Trust banner,
+  vertical/horizontal scrollbars, inline file ops, plain-English footer).
 - `src/editor.rs`: unified `rb-editor` pane (`ropey` buffer, tabs with `×`/Back/
-  Preview/Diff/Split pills, autosave, live git gutter, Markdown preview, Kitty
-  inline images, async Python diagnostics, LSP go-to-definition).
-- `src/modals.rs`: floating modals (Quick Open, Project Search with clickable
-  filters, built-in Git stage/diff/commit + `lazygit`, File History, Help).
+  Wrap/Preview/Diff/Split/Trust/Unlock pills, autosave, Find & Replace, live
+  git gutter with hunk peek/revert, Markdown preview, Kitty inline images,
+  async diagnostics, background-warmed LSP + symbol fallback).
+- `src/modals.rs`: floating modals (Quick Open with external path browsing,
+  Project Search with `in:`/`not:`/`dir:` & clickable filters, built-in Git
+  stage/diff/commit + branch/commit compare + `lazygit`, Compare ref picker,
+  File History, Help).
 - `src/guard.rs`: cross-platform per-tab guard (no `/proc`; tracks focus,
   adopts split shells, heals closed sidebar/editor, deduplicates Undo Close).
 - `src/git.rs`, `src/syntax.rs`, `src/fuzzy.rs`, `src/markdown.rs`,

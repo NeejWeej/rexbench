@@ -281,9 +281,7 @@ fn ref_exists(root: &Path, r: &str) -> bool {
 }
 
 pub fn find_base_ref(root: &Path) -> Result<String, String> {
-    if let Some(cfg) = run_git(root, &["config", "--get", "rexbench.base"])
-        .or_else(|| run_git(root, &["config", "--get", "frex.base"]))
-    {
+    if let Some(cfg) = run_git(root, &["config", "--get", "rexbench.base"]) {
         let chosen = cfg.trim();
         if !chosen.is_empty() {
             return if ref_exists(root, chosen) {
