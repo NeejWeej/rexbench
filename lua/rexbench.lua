@@ -117,8 +117,8 @@ local function resize_sidebar(ctx, delta, opts)
       for _, layer in ipairs(w.layers or {}) do
         local s = layer.kind == "tiled" and sidebar_split(layer.layout, sb)
         if s then
-          local ratio = math.max(opts.min_width or 0.12,
-                        math.min(opts.max_width or 0.55, (s.ratio or 0.24) + delta))
+          local ratio = math.max(opts.min_width or 0.14,
+                        math.min(opts.max_width or 0.55, (s.ratio or 0.27) + delta))
           rex.session.resize_pane(sess_args(ctx, {
             direction = "horizontal",
             before_block_id = sb,
@@ -152,7 +152,7 @@ function M.setup(opts)
       anchor_id = layout_root(ctx, win, focused.block_id),
       direction = "horizontal",
       side = "before",
-      ratio = opts.width or 0.24,
+      ratio = opts.width or 0.27,
       focus = true,
       layout = {
         block = {

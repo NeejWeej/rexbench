@@ -25,6 +25,7 @@ pub struct GitStatus {
     pub branch: String,
     pub base_branch: Option<String>,
     pub merge_base: Option<String>,
+    #[allow(dead_code)]
     pub base_error: Option<String>,
     /// Relative path (from `view_root`) -> `(kind, xy_code)`
     pub files: HashMap<String, (GitKind, String)>,
@@ -184,6 +185,7 @@ impl GitStatus {
         None
     }
 
+    #[allow(dead_code)]
     pub fn summary_counts(&self) -> (usize, usize) {
         let mut modified = 0;
         let mut untracked = 0;
@@ -479,6 +481,35 @@ fn branch_changes(root: &Path, base: &str) -> Result<(HashMap<String, String>, S
         }
     }
     Ok((files, mb))
+}
+
+/// Fast list of recent commits for the sidebar's collapsible Commits section.
+pub fn recent_commits(dir: &Path, limit: usize) -> Vec<GitRefItem> {
+    let Some(root) = toplevel(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let lim = format!("-n{limit}");
+    if let Some(log) = run_git(&root, &["log", &lim, "--format=%h\t%s\t%an\t%ar"]) {
+        for line in log.lines() {
+            let mut parts = line.splitn(4, '\t');
+            let Some(sha) = parts.next().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let subj = parts.next().unwrap_or("");
+            let author = parts.next().unwrap_or("");
+            let age = parts.next().unwrap_or("");
+            out.push(GitRefItem {
+                kind: "commit",
+                git_ref: sha.to_string(),
+                label: sha.to_string(),
+                subject: subj.to_string(),
+                author: author.to_string(),
+                when: age.to_string(),
+            });
+        }
+    }
+    out
 }
 
 /// Fetch file content at `git_ref` (default `"HEAD"`), or `None` if new/untracked.

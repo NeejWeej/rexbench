@@ -504,3 +504,20 @@ Added the full daily-driver editing & file-management polish set:
   `./install.sh`, `rex config check`, and live temporary Rex tab E2E test
   verifying Find & Replace, Word Wrap, Hunk Peek/Revert, and Sidebar create/rename/delete.
 - Untested: real macOS client Cmd+H / Alt+Z keypresses, macOS Rex server, and SSH hosts.
+
+
+## Accordion Sidebar redesign, V/H sidebar scrolling & plain-English footer (2026-12-06)
+
+Redesigned the left sidebar to eliminate cramped pill rows, cryptic icons, and wasted vertical space:
+- **Collapsible Accordion Sections (`src/sidebar.rs`, `src/git.rs`, `src/ipc.rs`)**:
+  - Replaced the cramped 2-row filter strip with a clean 1-row top action bar (`Find`, `Search`, `Git`, `Split`) and 4 collapsible sections in one unified scrollable view:
+    1. **`CHANGED (N)`**: GitLens-style flat changed-files list (`M sidebar.rs  src/`) with clickable `Compare ▾` / `×` pills right in the section header (auto-expands when dirty or comparing).
+    2. **`FILES · <repo>`**: compact single-child folder folding (`a/b/c` on 1 line), tighter 1-cell indent guides, and clickable `↑ Up` parent button.
+    3. **`OTHER FOLDERS`**: automatically surfaces nearby sibling folders plus user-pinned folders (`+ Pin`, persisted in `Settings.pinned_folders`).
+    4. **`COMMITS`**: recent 20 commits fetched in the background; clicking any commit immediately compares working tree against it and expands `CHANGED`.
+- **Full vertical & horizontal scrolling in the sidebar**:
+  - Upgraded to batched vertical wheel scrolling (`parse_events_opts(..., true)`), clickable/draggable right-edge vertical scrollbar (`┃`), and full horizontal scrolling (`scroll_x` via sideways swipe, `Shift+wheel`, and clickable/draggable bottom horizontal scrollbar `◂ ──━━━── ▸`).
+- **Idiot-proof plain-English footer & wider default (`0.27`)**:
+  - Replaced cryptic `▸_ Term` and `◉` dot with plain-English **`+ New` · `History` · `+ Shell` (or `Restore Shell`) · `Help`**, and bumped default sidebar width from `0.23` to `0.27` (`src/main.rs`, `lua/rexbench.lua`).
+- Verification: `cargo test --offline` (19/19 pass, including compact folder folding test), `cargo build --release --offline`, `./install.sh`, `rex config check`, and a live temporary Rex tab E2E test verifying accordion sections, `COMMITS` click-to-compare, `OTHER FOLDERS` sibling hopping, vertical + horizontal sidebar scrolling, and plain-English footer.
+- Untested: real macOS client trackpad feel, macOS Rex server, and SSH hosts.

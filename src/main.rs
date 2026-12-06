@@ -225,7 +225,7 @@ fn ensure_layout(
             &root_anchor,
             "horizontal",
             "before",
-            0.23,
+            0.27,
             LABEL_SIDEBAR,
             root,
             &env,
@@ -421,7 +421,7 @@ fn cmd_new(dir_arg: Option<&str>) {
         exit(1);
     }
 
-    // If already inside a workbench tab, repair it instead of opening a duplicate tab.
+    // If already inside a workbench tab and invoked without `new`, repair it.
     if let Some(view) = session_view(&who.session_id) {
         let blocks = window_blocks(&view, &who.window_id);
         if blocks.iter().any(|b| is_rexbench_label(&b.label)) {

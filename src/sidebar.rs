@@ -1,6 +1,14 @@
-//! Single sleek Sidebar pane: clickable top/bottom action pills + IntelliJ/VS Code
-//! collapsible git-colored project tree with Nerd Font icons, `Changed` & `vs main`
-//! modes, mouse hover tooltips, and live terminal/editor following.
+//! Sleek, uncramped VS Code + GitLens-style Accordion Sidebar:
+//! - Clean 1-row top action bar (`Find`, `Search`, `Git`, `Split`)
+//! - Collapsible accordion sections in one smoothly scrollable view:
+//!   1. `CHANGED` (GitLens-style flat changed files + `Compare ▾` any commit/branch)
+//!   2. `FILES` (compact single-child folder folding, 1-cell indent, `↑ Up` parent button)
+//!   3. `OTHER FOLDERS` (pinned folders + sibling directories + `+ Pin` prompt)
+//!   4. `COMMITS` (recent commits — click any commit to compare against it!)
+//! - Full vertical & horizontal scrolling (batched wheel, Shift+wheel, clickable/draggable
+//!   right vertical scrollbar & bottom horizontal scrollbar)
+//! - Plain-English footer (`+ New`, `History`, `+ Shell` / `Restore Shell`, `Help`)
+//! - Safe inline file operations (`+File`, `+Dir`, `Rename`, `Del` with History backup).
 
 use std::collections::HashSet;
 use std::fs;
@@ -12,7 +20,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::git::{GitKind, GitStatus, toplevel};
+use crate::git::{GitKind, GitRefItem, GitStatus, recent_commits, toplevel};
 use crate::history::save_snapshot;
 use crate::ipc::{
     IpcMsg, Settings, load_focused_editor, load_settings, pane_socket, save_settings,
@@ -22,7 +30,8 @@ use crate::rex::{
     LABEL_EDITOR, LABEL_TERM, focus_block, new_split, session_view, whoami, window_blocks,
 };
 use crate::term::{
-    Event, Key, MouseBtn, MouseKind, RawTerminal, TermSize, drain_stdin, parse_events, take_resized,
+    Event, Key, MouseBtn, MouseKind, RawTerminal, TermSize, drain_stdin, parse_events_opts,
+    take_resized,
 };
 use crate::theme::{Rgb, RowBuf, ScreenDiff, Style, Theme, icon_for, str_width, truncate};
 
@@ -39,19 +48,92 @@ pub struct TreeRow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionId {
+    Changed,
+    Files,
+    Folders,
+    Commits,
+}
+
+#[derive(Debug, Clone)]
+enum SidebarRow {
+    Header {
+        section: SectionId,
+        title: String,
+        expanded: bool,
+        right_pill: Option<(String, BtnAction, bool)>,
+        reset_pill: Option<BtnAction>,
+    },
+    ChangedFile {
+        path: PathBuf,
+        rel: String,
+        name: String,
+        parent_dir: String,
+        kind: GitKind,
+        xy: String,
+        deleted: bool,
+    },
+    Tree(TreeRow),
+    FolderEntry {
+        path: PathBuf,
+        name: String,
+        pinned: bool,
+        is_current: bool,
+    },
+    CommitEntry {
+        item: GitRefItem,
+        active: bool,
+    },
+    Hint(String),
+}
+
+impl SidebarRow {
+    fn key(&self) -> String {
+        match self {
+            Self::Header { section, .. } => format!("hdr:{section:?}"),
+            Self::ChangedFile { rel, .. } => format!("chg:{rel}"),
+            Self::Tree(t) => format!("tree:{}", t.rel),
+            Self::FolderEntry { path, .. } => format!("dir:{}", path.display()),
+            Self::CommitEntry { item, .. } => format!("cmt:{}", item.git_ref),
+            Self::Hint(s) => format!("hint:{s}"),
+        }
+    }
+
+    fn file_path(&self) -> Option<(&Path, bool, bool)> {
+        match self {
+            Self::ChangedFile { path, deleted, .. } => Some((path.as_path(), false, *deleted)),
+            Self::Tree(t) => Some((t.path.as_path(), t.is_dir, t.deleted)),
+            _ => None,
+        }
+    }
+
+    fn display_width(&self) -> usize {
+        match self {
+            Self::Header { title, .. } => str_width(title) + 14,
+            Self::ChangedFile { name, parent_dir, .. } => {
+                6 + str_width(name) + if parent_dir.is_empty() { 0 } else { 2 + str_width(parent_dir) } + 2
+            }
+            Self::Tree(t) => 1 + t.depth + 2 + 2 + str_width(&t.name) + 4,
+            Self::FolderEntry { name, .. } => 6 + str_width(name) + 2,
+            Self::CommitEntry { item, .. } => 12 + str_width(&item.subject) + str_width(&item.when) + 4,
+            Self::Hint(s) => str_width(s) + 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BtnAction {
     Find,
     Search,
     Git,
     Split,
-    FilterAll,
-    FilterChanged,
-    FilterBranch,
     ComparePick,
+    CompareReset,
+    GoParent,
+    PinFolderPrompt,
     NewMenu,
     History,
     Terminal,
-    Follow,
     Help,
     // Inline context-menu / file-operation actions
     CtxDiff,
@@ -60,6 +142,7 @@ enum BtnAction {
     CtxRename,
     CtxDelete,
     CtxConfirmDelete,
+    CtxUnpin,
     CtxCancel,
 }
 
@@ -69,31 +152,32 @@ enum FileOp {
     NewFile { dir: PathBuf, input: String },
     NewDir { dir: PathBuf, input: String },
     Rename { target: PathBuf, input: String },
+    PinFolder { input: String },
     ConfirmDelete { target: PathBuf, is_dir: bool },
 }
 
 impl BtnAction {
     fn tooltip(self) -> &'static str {
         match self {
-            Self::Find => "Open file or command (Cmd+Shift+O / Ctrl+P)",
+            Self::Find => "Quick Open file or > command (Cmd+Shift+O)",
             Self::Search => "Search text across project (Cmd+Shift+F)",
-            Self::Git => "Git changes, diffs & commit (Cmd+Shift+G)",
-            Self::Split => "Open a second editor side by side",
-            Self::FilterAll => "Show all project files",
-            Self::FilterChanged => "Show only modified/untracked files",
-            Self::FilterBranch => "Compare branch against main (PR view)",
+            Self::Git => "Git stage, diff & commit (Cmd+Shift+G)",
+            Self::Split => "Open a second editor pane side by side",
             Self::ComparePick => "Compare working tree against any commit or branch (B)",
-            Self::NewMenu => "New file / folder, rename, or delete (right-click item, or a / A / R / D)",
-            Self::History => "Earlier saved versions of current file",
-            Self::Terminal => "Open or bring back terminal pane",
-            Self::Follow => "Toggle tree following active editor file",
+            Self::CompareReset => "Reset comparison back to HEAD",
+            Self::GoParent => "Browse parent folder (↑)",
+            Self::PinFolderPrompt => "Pin any folder path into Other Folders",
+            Self::NewMenu => "Create file/folder, rename, or delete (right-click item, or a/A/R/D)",
+            Self::History => "Restore earlier saved versions of current file",
+            Self::Terminal => "Open a new terminal shell (or restore closed shell)",
             Self::Help => "Show mouse & keyboard cheat sheet (?)",
             Self::CtxDiff => "Open git diff for selected file",
             Self::CtxNewFile => "Create a new file in this folder (a)",
             Self::CtxNewDir => "Create a new folder here (A)",
             Self::CtxRename => "Rename selected file or folder (R / F2)",
             Self::CtxDelete => "Delete selected file or folder (D)",
-            Self::CtxConfirmDelete => "Confirm permanent delete (files saved to History first)",
+            Self::CtxConfirmDelete => "Confirm delete (files saved to File History first)",
+            Self::CtxUnpin => "Remove folder from pinned Other Folders",
             Self::CtxCancel => "Cancel (Esc)",
         }
     }
@@ -111,15 +195,26 @@ struct Sidebar {
     root: PathBuf,
     expanded: HashSet<String>,
     status: GitStatus,
-    rows: Vec<TreeRow>,
+    commits: Vec<GitRefItem>,
+    rows: Vec<SidebarRow>,
     sel: usize,
     top: usize,
+    scroll_x: usize,
+    max_row_w: usize,
     follow_sel: bool,
-    hover_row: Option<usize>,
-    hover_col: Option<usize>,
-    changes_only: bool,
+    // Accordion section states
+    sec_changed_open: Option<bool>, // None => auto (open if changes > 0 or comparing)
+    sec_files_open: bool,
+    sec_folders_open: bool,
+    sec_commits_open: bool,
+    // Compare state
     branch_mode: bool,
     compare_ref: Option<String>,
+    // UI state
+    hover_row: Option<usize>,
+    hover_col: Option<usize>,
+    dragging_vscroll: bool,
+    dragging_hscroll: bool,
     settings: Settings,
     active_file: Option<PathBuf>,
     missing_term: bool,
@@ -137,7 +232,7 @@ struct Sidebar {
     status_msg: Option<(String, Instant)>,
     last_git_poll: Instant,
     git_tx: Sender<(PathBuf, Option<String>, bool)>,
-    git_rx: Receiver<(PathBuf, Option<String>, bool, GitStatus)>,
+    git_rx: Receiver<(PathBuf, Option<String>, bool, GitStatus, Vec<GitRefItem>)>,
     cwd_rx: Receiver<PathBuf>,
     ipc_rx: Receiver<IpcMsg>,
 }
@@ -160,19 +255,24 @@ impl Sidebar {
         let session_id = who.as_ref().map(|w| w.session_id.clone()).unwrap_or_default();
         let window_id = who.as_ref().map(|w| w.window_id.clone()).unwrap_or_default();
 
-        // Background git status worker
+        // Background git status + recent commits worker
         let (git_req_tx, git_req_rx) = mpsc::channel::<(PathBuf, Option<String>, bool)>();
-        let (git_res_tx, git_res_rx) = mpsc::channel::<(PathBuf, Option<String>, bool, GitStatus)>();
+        let (git_res_tx, git_res_rx) =
+            mpsc::channel::<(PathBuf, Option<String>, bool, GitStatus, Vec<GitRefItem>)>();
         thread::spawn(move || {
             while let Ok((mut r, mut cref, mut bm)) = git_req_rx.recv() {
-                // Coalesce rapid requests
                 while let Ok((nr, ncref, nbm)) = git_req_rx.try_recv() {
                     r = nr;
                     cref = ncref;
                     bm = nbm;
                 }
                 let st = GitStatus::load_against(&r, cref.as_deref(), bm);
-                if git_res_tx.send((r, cref, bm, st)).is_err() {
+                let cmts = if st.is_repo {
+                    recent_commits(&r, 20)
+                } else {
+                    Vec::new()
+                };
+                if git_res_tx.send((r, cref, bm, st, cmts)).is_err() {
                     break;
                 }
                 wake_pipe(wake_fd);
@@ -189,20 +289,29 @@ impl Sidebar {
 
         let mut expanded = HashSet::new();
         expanded.insert(String::new());
+        let has_pins = !settings.pinned_folders.is_empty();
 
         let mut sb = Self {
             root,
             expanded,
             status: GitStatus::default(),
+            commits: Vec::new(),
             rows: Vec::new(),
             sel: 0,
             top: 0,
+            scroll_x: 0,
+            max_row_w: 0,
             follow_sel: true,
-            hover_row: None,
-            hover_col: None,
-            changes_only: false,
+            sec_changed_open: None,
+            sec_files_open: true,
+            sec_folders_open: has_pins,
+            sec_commits_open: false,
             branch_mode: false,
             compare_ref: None,
+            hover_row: None,
+            hover_col: None,
+            dragging_vscroll: false,
+            dragging_hscroll: false,
             settings,
             active_file: None,
             missing_term: false,
@@ -247,19 +356,157 @@ impl Sidebar {
         self.root = canon;
         self.expanded.clear();
         self.expanded.insert(String::new());
+        self.compare_ref = None;
+        self.branch_mode = false;
         self.sel = 0;
         self.top = 0;
+        self.scroll_x = 0;
         self.rebuild_rows();
         self.request_git_refresh();
     }
 
+    fn is_changed_open(&self) -> bool {
+        if let Some(v) = self.sec_changed_open {
+            return v;
+        }
+        !self.status.files.is_empty() || self.compare_ref.is_some() || self.branch_mode
+    }
+
     fn rebuild_rows(&mut self) {
-        let prev_rel = self.rows.get(self.sel).map(|r| r.rel.clone());
+        let prev_key = self.rows.get(self.sel).map(|r| r.key());
         let mut out = Vec::new();
-        self.collect_dir("", 0, &mut out);
+
+        // 1. CHANGED FILES section (GitLens-style flat list!)
+        if self.status.is_repo || self.compare_ref.is_some() || self.branch_mode {
+            let changed_count = self.status.files.len();
+            let comparing = self.compare_ref.is_some() || self.branch_mode;
+            let open = self.is_changed_open();
+            let title = if let Some(ref r) = self.compare_ref {
+                format!("CHANGED vs {} ({changed_count})", truncate(r, 10))
+            } else if self.branch_mode {
+                let b = self.status.base_branch.as_deref().unwrap_or("main");
+                format!("CHANGED vs {} ({changed_count})", truncate(b, 10))
+            } else {
+                format!("CHANGED ({changed_count})")
+            };
+            let right_lbl = if comparing {
+                "Pick ▾".to_string()
+            } else {
+                "Compare ▾".to_string()
+            };
+            out.push(SidebarRow::Header {
+                section: SectionId::Changed,
+                title,
+                expanded: open,
+                right_pill: Some((right_lbl, BtnAction::ComparePick, comparing)),
+                reset_pill: if comparing {
+                    Some(BtnAction::CompareReset)
+                } else {
+                    None
+                },
+            });
+            if open {
+                if self.status.files.is_empty() {
+                    out.push(SidebarRow::Hint("  Working tree clean".into()));
+                } else {
+                    for (rel, (kind, xy)) in &self.status.files {
+                        let (parent_dir, name) = match rel.rsplit_once('/') {
+                            Some((p, n)) => (p.to_string(), n.to_string()),
+                            None => (String::new(), rel.clone()),
+                        };
+                        out.push(SidebarRow::ChangedFile {
+                            path: self.root.join(rel),
+                            rel: rel.clone(),
+                            name,
+                            parent_dir,
+                            kind: *kind,
+                            xy: xy.trim().to_string(),
+                            deleted: *kind == GitKind::Deleted,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. FILES section (Project Explorer with compact single-child folders)
+        let root_name = self
+            .root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("/");
+        let files_title = if self.status.is_repo && !self.status.branch.is_empty() {
+            format!("FILES · {} ({})", truncate(root_name, 14), truncate(&self.status.branch, 10))
+        } else {
+            format!("FILES · {}", truncate(root_name, 20))
+        };
+        out.push(SidebarRow::Header {
+            section: SectionId::Files,
+            title: files_title,
+            expanded: self.sec_files_open,
+            right_pill: self
+                .root
+                .parent()
+                .map(|_| ("↑ Up".to_string(), BtnAction::GoParent, false)),
+            reset_pill: None,
+        });
+        if self.sec_files_open {
+            let mut tree = Vec::new();
+            self.collect_dir("", 0, &mut tree);
+            if tree.is_empty() {
+                out.push(SidebarRow::Hint("  (empty folder)".into()));
+            } else {
+                for t in tree {
+                    out.push(SidebarRow::Tree(t));
+                }
+            }
+        }
+
+        // 3. OTHER FOLDERS section (pinned workspaces + nearby sibling folders)
+        let folders = self.collect_other_folders();
+        out.push(SidebarRow::Header {
+            section: SectionId::Folders,
+            title: format!("OTHER FOLDERS ({})", folders.len()),
+            expanded: self.sec_folders_open,
+            right_pill: Some(("+ Pin".to_string(), BtnAction::PinFolderPrompt, false)),
+            reset_pill: None,
+        });
+        if self.sec_folders_open {
+            if folders.is_empty() {
+                out.push(SidebarRow::Hint("  Click + Pin to add a folder".into()));
+            } else {
+                out.extend(folders);
+            }
+        }
+
+        // 4. COMMITS section (mini GitLens commit list — click any commit to compare!)
+        if self.status.is_repo {
+            out.push(SidebarRow::Header {
+                section: SectionId::Commits,
+                title: format!("COMMITS ({})", self.commits.len()),
+                expanded: self.sec_commits_open,
+                right_pill: Some(("All ▾".to_string(), BtnAction::ComparePick, false)),
+                reset_pill: None,
+            });
+            if self.sec_commits_open {
+                if self.commits.is_empty() {
+                    out.push(SidebarRow::Hint("  No commits yet".into()));
+                } else {
+                    for c in &self.commits {
+                        let active = self.compare_ref.as_deref() == Some(c.git_ref.as_str());
+                        out.push(SidebarRow::CommitEntry {
+                            item: c.clone(),
+                            active,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.max_row_w = out.iter().map(|r| r.display_width()).max().unwrap_or(0);
         self.rows = out;
-        if let Some(rel) = prev_rel {
-            if let Some(pos) = self.rows.iter().position(|r| r.rel == rel) {
+
+        if let Some(k) = prev_key {
+            if let Some(pos) = self.rows.iter().position(|r| r.key() == k) {
                 self.sel = pos;
             }
         }
@@ -268,21 +515,121 @@ impl Sidebar {
         }
     }
 
+    fn collect_other_folders(&self) -> Vec<SidebarRow> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for p in &self.settings.pinned_folders {
+            let pb = PathBuf::from(p);
+            if pb.is_dir() {
+                let canon = fs::canonicalize(&pb).unwrap_or(pb);
+                if seen.insert(canon.clone()) {
+                    let name = canon
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("/")
+                        .to_string();
+                    out.push(SidebarRow::FolderEntry {
+                        is_current: canon == self.root,
+                        path: canon,
+                        name,
+                        pinned: true,
+                    });
+                }
+            }
+        }
+        // Also surface nearby sibling folders in parent directory for 1-click hopping!
+        if let Some(parent) = self.root.parent() {
+            let mut siblings = Vec::new();
+            if let Ok(rd) = fs::read_dir(parent) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        let p = fs::canonicalize(e.path()).unwrap_or_else(|_| e.path());
+                        if p != self.root && seen.insert(p.clone()) {
+                            siblings.push((name, p));
+                        }
+                    }
+                }
+            }
+            siblings.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+            for (name, p) in siblings.into_iter().take(15) {
+                out.push(SidebarRow::FolderEntry {
+                    path: p,
+                    name,
+                    pinned: false,
+                    is_current: false,
+                });
+            }
+        }
+        out
+    }
+
     fn visible(&self, rel: &str, is_dir: bool) -> bool {
         let kind = self.status.of(rel, is_dir).map(|(k, _)| k);
         if kind == Some(GitKind::Ignored) && !self.settings.show_ignored {
             return false;
         }
-        if self.changes_only {
-            return !matches!(kind, None | Some(GitKind::Ignored));
-        }
         true
     }
 
+    /// Collect directory entries with VS Code/IntelliJ-style compact single-child folder folding
+    /// (e.g. `src/ui/components` on 1 row instead of wasting 3 indent levels).
     fn collect_dir(&self, rel: &str, depth: usize, out: &mut Vec<TreeRow>) {
         if depth > 16 || out.len() > 4000 {
             return;
         }
+        let entries = self.read_dir_entries(rel);
+        for (name, is_dir, deleted) in entries {
+            let mut child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let mut display_name = name;
+            if !self.visible(&child_rel, is_dir) {
+                continue;
+            }
+            // Compact single-child directory chain (up to 4 levels deep)
+            if is_dir && !deleted {
+                for _ in 0..4 {
+                    let sub = self.read_dir_entries(&child_rel);
+                    let visible_sub: Vec<_> = sub
+                        .into_iter()
+                        .filter(|(n, d, _)| {
+                            let r = format!("{child_rel}/{n}");
+                            self.visible(&r, *d)
+                        })
+                        .collect();
+                    if visible_sub.len() == 1 && visible_sub[0].1 && !visible_sub[0].2 {
+                        let next_name = &visible_sub[0].0;
+                        display_name.push('/');
+                        display_name.push_str(next_name);
+                        child_rel.push('/');
+                        child_rel.push_str(next_name);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let path = self.root.join(&child_rel);
+            out.push(TreeRow {
+                path,
+                rel: child_rel.clone(),
+                name: display_name,
+                depth,
+                is_dir,
+                deleted,
+            });
+            if is_dir && self.expanded.contains(&child_rel) {
+                self.collect_dir(&child_rel, depth + 1, out);
+            }
+        }
+    }
+
+    fn read_dir_entries(&self, rel: &str) -> Vec<(String, bool, bool)> {
         let full = if rel.is_empty() {
             self.root.clone()
         } else {
@@ -303,7 +650,6 @@ impl Sidebar {
             }
         }
 
-        // Deleted uncommitted files (still shown as grey ghosts in git repos)
         let prefix = if rel.is_empty() {
             String::new()
         } else {
@@ -326,29 +672,7 @@ impl Sidebar {
             b.1.cmp(&a.1)
                 .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
         });
-
-        for (name, is_dir, deleted) in entries {
-            let child_rel = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
-            };
-            if !self.visible(&child_rel, is_dir) {
-                continue;
-            }
-            let path = self.root.join(&child_rel);
-            out.push(TreeRow {
-                path,
-                rel: child_rel.clone(),
-                name,
-                depth,
-                is_dir,
-                deleted,
-            });
-            if is_dir && self.expanded.contains(&child_rel) {
-                self.collect_dir(&child_rel, depth + 1, out);
-            }
-        }
+        entries
     }
 
     fn reveal_path(&mut self, file: &Path) {
@@ -360,7 +684,6 @@ impl Sidebar {
             return;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        // Expand all ancestor directories
         let mut cur = String::new();
         let parts: Vec<&str> = rel_str.split('/').collect();
         for p in parts.iter().take(parts.len().saturating_sub(1)) {
@@ -371,26 +694,74 @@ impl Sidebar {
             self.expanded.insert(cur.clone());
         }
         self.rebuild_rows();
-        if let Some(idx) = self.rows.iter().position(|r| r.rel == rel_str) {
+        if let Some(idx) = self.rows.iter().position(|r| match r {
+            SidebarRow::Tree(t) => t.rel == rel_str,
+            _ => false,
+        }) {
             self.sel = idx;
             self.follow_sel = true;
         }
     }
 
-    fn open_row(&mut self, idx: usize, diff_mode: bool, focus_editor: bool) {
+    fn toggle_section(&mut self, section: SectionId) {
+        match section {
+            SectionId::Changed => {
+                let cur = self.is_changed_open();
+                self.sec_changed_open = Some(!cur);
+            }
+            SectionId::Files => self.sec_files_open = !self.sec_files_open,
+            SectionId::Folders => self.sec_folders_open = !self.sec_folders_open,
+            SectionId::Commits => self.sec_commits_open = !self.sec_commits_open,
+        }
+        self.rebuild_rows();
+    }
+
+    fn activate_row(&mut self, idx: usize, diff_mode: bool, focus_editor: bool) {
         let Some(row) = self.rows.get(idx).cloned() else {
             return;
         };
-        if row.is_dir {
-            if self.expanded.contains(&row.rel) {
-                self.expanded.remove(&row.rel);
-            } else {
-                self.expanded.insert(row.rel);
+        match row {
+            SidebarRow::Header { section, .. } => self.toggle_section(section),
+            SidebarRow::Tree(t) => {
+                if t.is_dir {
+                    if self.expanded.contains(&t.rel) {
+                        self.expanded.remove(&t.rel);
+                    } else {
+                        self.expanded.insert(t.rel);
+                    }
+                    self.rebuild_rows();
+                } else {
+                    self.open_file_in_editor(&t.path, diff_mode, focus_editor);
+                }
             }
-            self.rebuild_rows();
-            return;
+            SidebarRow::ChangedFile { path, .. } => {
+                self.open_file_in_editor(&path, diff_mode, focus_editor);
+            }
+            SidebarRow::FolderEntry { path, .. } => {
+                self.set_root(path);
+                self.sec_files_open = true;
+                self.rebuild_rows();
+            }
+            SidebarRow::CommitEntry { item, active } => {
+                if active {
+                    self.compare_ref = None;
+                    self.branch_mode = false;
+                    self.set_msg("Comparing against HEAD");
+                } else {
+                    self.compare_ref = Some(item.git_ref.clone());
+                    self.branch_mode = false;
+                    self.sec_changed_open = Some(true);
+                    self.set_msg(format!("Comparing vs {} ({})", item.label, truncate(&item.subject, 24)));
+                }
+                self.request_git_refresh();
+                self.rebuild_rows();
+            }
+            SidebarRow::Hint(_) => {}
         }
-        self.active_file = Some(row.path.clone());
+    }
+
+    fn open_file_in_editor(&mut self, path: &Path, diff_mode: bool, focus_editor: bool) {
+        self.active_file = Some(path.to_path_buf());
         let mode = if diff_mode {
             Some("diff".to_string())
         } else {
@@ -404,7 +775,7 @@ impl Sidebar {
             None
         };
         let msg = IpcMsg::Open {
-            path: row.path.display().to_string(),
+            path: path.display().to_string(),
             line: None,
             col: None,
             mode,
@@ -417,7 +788,6 @@ impl Sidebar {
     }
 
     fn send_to_editor(&mut self, msg: IpcMsg, focus: bool) -> Result<(), String> {
-        // Fast path: try the last-focused or cached editor socket directly (< 0.1ms, no `rex` fork!)
         let fast_target = load_focused_editor(&self.window_id)
             .or_else(|| self.cached_editor.clone());
         if let Some(ref blk) = fast_target {
@@ -461,8 +831,6 @@ impl Sidebar {
             return Ok(editors[0].to_string());
         }
 
-        // No editor yet in this tab (e.g. attached via Cmd+Shift+E next to Claude Code):
-        // Spawn an editor pane above the terminal (or to the right of the sidebar).
         let self_bin = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "rexbench".into());
@@ -495,7 +863,7 @@ impl Sidebar {
                 anchor,
                 "vertical",
                 "before",
-                0.65,
+                0.70,
                 LABEL_EDITOR,
                 &self.root,
                 &env,
@@ -508,7 +876,7 @@ impl Sidebar {
                 &self.rex_block,
                 "horizontal",
                 "after",
-                0.76,
+                0.27,
                 LABEL_EDITOR,
                 &self.root,
                 &env,
@@ -548,41 +916,23 @@ impl Sidebar {
                 }
             }
             BtnAction::Help => self.spawn_cli(&["help"]),
-            BtnAction::Follow => {
-                self.settings.follow_file = !self.settings.follow_file;
-                save_settings(&self.settings);
-                self.set_msg(if self.settings.follow_file {
-                    "Tree follows active file: ON"
-                } else {
-                    "Tree follows active file: OFF"
+            BtnAction::ComparePick => self.spawn_cli(&["compare"]),
+            BtnAction::CompareReset => {
+                self.compare_ref = None;
+                self.branch_mode = false;
+                self.request_git_refresh();
+                self.set_msg("Comparing against HEAD");
+            }
+            BtnAction::GoParent => {
+                if let Some(p) = self.root.parent().map(|p| p.to_path_buf()) {
+                    self.set_root(p);
+                }
+            }
+            BtnAction::PinFolderPrompt => {
+                self.file_op = Some(FileOp::PinFolder {
+                    input: String::new(),
                 });
             }
-            BtnAction::FilterAll => {
-                self.changes_only = false;
-                self.branch_mode = false;
-                self.compare_ref = None;
-                self.rebuild_rows();
-                self.request_git_refresh();
-            }
-            BtnAction::FilterChanged => {
-                self.changes_only = true;
-                self.branch_mode = false;
-                self.compare_ref = None;
-                self.rebuild_rows();
-                self.request_git_refresh();
-            }
-            BtnAction::FilterBranch => {
-                if self.compare_ref.is_some() {
-                    self.compare_ref = None;
-                    self.branch_mode = false;
-                    self.changes_only = false;
-                } else {
-                    self.branch_mode = !self.branch_mode;
-                    self.changes_only = self.branch_mode;
-                }
-                self.request_git_refresh();
-            }
-            BtnAction::ComparePick => self.spawn_cli(&["compare"]),
             BtnAction::NewMenu => {
                 if self.file_op.is_some() {
                     self.file_op = None;
@@ -596,24 +946,36 @@ impl Sidebar {
                     _ => self.sel,
                 };
                 self.file_op = None;
-                self.open_row(idx, true, true);
+                self.activate_row(idx, true, true);
             }
             BtnAction::CtxNewFile => self.start_new_file(),
             BtnAction::CtxNewDir => self.start_new_dir(),
             BtnAction::CtxRename => self.start_rename(),
             BtnAction::CtxDelete => self.start_delete(),
             BtnAction::CtxConfirmDelete => self.commit_file_op(),
+            BtnAction::CtxUnpin => {
+                if let Some(SidebarRow::FolderEntry { path, pinned: true, .. }) = self.rows.get(self.sel).cloned() {
+                    let s = path.display().to_string();
+                    self.settings.pinned_folders.retain(|x| x != &s);
+                    save_settings(&self.settings);
+                    self.file_op = None;
+                    self.rebuild_rows();
+                    self.set_msg("Unpinned folder");
+                }
+            }
             BtnAction::CtxCancel => self.file_op = None,
         }
     }
 
     fn target_dir_for_sel(&self) -> PathBuf {
         if let Some(row) = self.rows.get(self.sel) {
-            if row.is_dir {
-                return row.path.clone();
-            }
-            if let Some(p) = row.path.parent() {
-                return p.to_path_buf();
+            if let Some((path, is_dir, _)) = row.file_path() {
+                if is_dir {
+                    return path.to_path_buf();
+                }
+                if let Some(p) = path.parent() {
+                    return p.to_path_buf();
+                }
             }
         }
         self.root.clone()
@@ -636,36 +998,60 @@ impl Sidebar {
     }
 
     fn start_rename(&mut self) {
-        let Some(row) = self.rows.get(self.sel).cloned() else {
+        let Some((path, _, deleted)) = self
+            .rows
+            .get(self.sel)
+            .and_then(|r| r.file_path())
+            .map(|(p, d, del)| (p.to_path_buf(), d, del))
+        else {
+            self.set_msg("Select a file or folder to rename");
+            self.file_op = None;
             return;
         };
-        if row.deleted {
+        if deleted {
             self.set_msg("Cannot rename a deleted file");
             self.file_op = None;
             return;
         }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
         self.file_op = Some(FileOp::Rename {
-            target: row.path,
-            input: row.name,
+            target: path,
+            input: name,
         });
     }
 
     fn start_delete(&mut self) {
-        let Some(row) = self.rows.get(self.sel).cloned() else {
+        if let Some(SidebarRow::FolderEntry { pinned: true, .. }) = self.rows.get(self.sel) {
+            self.trigger_action(BtnAction::CtxUnpin);
+            return;
+        }
+        let Some((path, is_dir, deleted)) = self
+            .rows
+            .get(self.sel)
+            .and_then(|r| r.file_path())
+            .map(|(p, d, del)| (p.to_path_buf(), d, del))
+        else {
+            self.set_msg("Select a file or folder to delete");
+            self.file_op = None;
             return;
         };
-        if row.deleted {
+        if deleted {
             self.set_msg("Already deleted on disk");
             self.file_op = None;
             return;
         }
         self.file_op = Some(FileOp::ConfirmDelete {
-            target: row.path,
-            is_dir: row.is_dir,
+            target: path,
+            is_dir,
         });
     }
 
     fn select_path_in_tree(&mut self, abs: &Path) {
+        self.sec_files_open = true;
         if let Ok(rel) = abs.strip_prefix(&self.root) {
             let rel_s = rel.to_string_lossy().replace('\\', "/");
             let parts: Vec<&str> = rel_s.split('/').collect();
@@ -678,7 +1064,10 @@ impl Sidebar {
                 self.expanded.insert(acc.clone());
             }
             self.rebuild_rows();
-            if let Some(idx) = self.rows.iter().position(|r| r.rel == rel_s) {
+            if let Some(idx) = self.rows.iter().position(|r| match r {
+                SidebarRow::Tree(t) => t.rel == rel_s,
+                _ => false,
+            }) {
                 self.sel = idx;
                 self.follow_sel = true;
             }
@@ -703,9 +1092,7 @@ impl Sidebar {
                     self.select_path_in_tree(&created);
                     self.request_git_refresh();
                     self.set_msg(format!("Created {name}"));
-                    if let Some(idx) = self.rows.iter().position(|r| r.path == created) {
-                        self.open_row(idx, false, true);
-                    }
+                    self.open_file_in_editor(&created, false, true);
                 }
                 Err(e) => self.set_msg(e),
             },
@@ -735,6 +1122,23 @@ impl Sidebar {
                 }
                 Err(e) => self.set_msg(e),
             },
+            FileOp::PinFolder { input } => {
+                let expanded = expand_tilde(input.trim());
+                let pb = PathBuf::from(&expanded);
+                if pb.is_dir() {
+                    let canon = fs::canonicalize(&pb).unwrap_or(pb);
+                    let s = canon.display().to_string();
+                    if !self.settings.pinned_folders.contains(&s) {
+                        self.settings.pinned_folders.push(s);
+                        save_settings(&self.settings);
+                    }
+                    self.sec_folders_open = true;
+                    self.set_root(canon);
+                    self.set_msg("Pinned folder");
+                } else {
+                    self.set_msg(format!("Folder not found: {}", input.trim()));
+                }
+            }
             FileOp::ConfirmDelete { target, is_dir } => {
                 if !is_dir {
                     let _ = save_snapshot(&target, None);
@@ -754,7 +1158,7 @@ impl Sidebar {
                         self.set_msg(if is_dir {
                             format!("Deleted {name}/")
                         } else {
-                            format!("Deleted {name} (snapshot saved)")
+                            format!("Deleted {name} (saved to History)")
                         });
                     }
                     Err(e) => self.set_msg(e),
@@ -782,6 +1186,29 @@ impl Sidebar {
             .map(|h| h.action)
     }
 
+    fn hscroll_layout(&self, sz: TermSize) -> Option<(usize, usize, usize, usize, usize)> {
+        if sz.rows < 6 || sz.cols < 12 || self.file_op.is_some() {
+            return None;
+        }
+        let view_w = sz.cols.saturating_sub(2).max(1);
+        let max_x = self.max_row_w.saturating_sub(view_w);
+        if max_x == 0 && self.scroll_x == 0 {
+            return None;
+        }
+        let hrow = sz.rows - 3;
+        let track_x0 = 2usize;
+        let track_x1 = sz.cols.saturating_sub(2).max(track_x0 + 1);
+        Some((hrow, track_x0, track_x1, view_w, max_x.max(self.scroll_x)))
+    }
+
+    fn body_bounds(&self, sz: TermSize) -> (usize, usize) {
+        let start = 2usize;
+        let extra_op = if self.file_op.is_some() { 1 } else { 0 };
+        let extra_h = if self.hscroll_layout(sz).is_some() { 1 } else { 0 };
+        let footer = 2 + extra_op + extra_h;
+        (start, sz.rows.saturating_sub(start + footer))
+    }
+
     fn draw(&mut self, term: &RawTerminal, sz: TermSize) {
         let cols = sz.cols;
         let rows = sz.rows;
@@ -792,7 +1219,6 @@ impl Sidebar {
         let hover_col = self.hover_col;
         let mut new_hits = Vec::new();
 
-        // Helper to render sleek, airy clickable pills onto a RowBuf
         let draw_pills = |row_idx: usize,
                           items: &[(&str, BtnAction, bool, bool)],
                           bar_bg: Rgb,
@@ -806,6 +1232,9 @@ impl Sidebar {
                 }
                 let x0 = rb.used;
                 let pill_text = format!(" {label} ");
+                if x0 + str_width(&pill_text) > cols {
+                    break;
+                }
                 let hovered = hover_row == Some(row_idx)
                     && hover_col.is_some_and(|c| c >= x0 && c < x0 + str_width(&pill_text));
                 let st = if active {
@@ -820,25 +1249,20 @@ impl Sidebar {
                 rb.push(&pill_text, st);
                 let x1 = rb.used;
                 if x1 > x0 {
-                    hits.push(HitBox {
-                        row: row_idx,
-                        x0,
-                        x1,
-                        action,
-                    });
+                    hits.push(HitBox { row: row_idx, x0, x1, action });
                 }
             }
             rb.finish(bar_bg)
         };
 
-        // Row 0: Primary action pills (crisp monochrome Nerd Font glyphs, no noisy emojis)
-        let compact = cols < 33;
+        // Row 0: Clean, roomy 1-row top action bar
+        let compact = cols < 36;
         let top_items: Vec<(&str, BtnAction, bool, bool)> = if compact {
             vec![
                 ("Find", BtnAction::Find, false, false),
                 ("Search", BtnAction::Search, false, false),
                 ("Git", BtnAction::Git, false, false),
-                ("◫", BtnAction::Split, false, false),
+                ("Split", BtnAction::Split, false, false),
             ]
         } else {
             vec![
@@ -852,56 +1276,7 @@ impl Sidebar {
             screen_rows.push(draw_pills(0, &top_items, t.bar_bg, &mut new_hits));
         }
 
-        // Row 1: Segmented filter strip (All · Changed · vs <ref> · ▾ Pick commit/branch)
-        let comparing = self.branch_mode || self.compare_ref.is_some();
-        let branch_label = if let Some(ref r) = self.compare_ref {
-            format!("vs {}", truncate(r, 9))
-        } else if let Some(ref b) = self.status.base_branch {
-            format!("vs {}", truncate(b, 9))
-        } else {
-            "vs main".to_string()
-        };
-        let filter_items = [
-            ("All", BtnAction::FilterAll, !self.changes_only && !comparing, false),
-            ("Changed", BtnAction::FilterChanged, self.changes_only && !comparing, false),
-            (branch_label.as_str(), BtnAction::FilterBranch, comparing, false),
-            ("▾", BtnAction::ComparePick, false, false),
-        ];
-        if rows >= 2 {
-            screen_rows.push(draw_pills(1, &filter_items, t.bar_bg, &mut new_hits));
-        }
-
-        // Row 2: Project folder + branch + quiet change counts
-        if rows >= 3 {
-            let mut rb = RowBuf::new(3, cols, t.fg, bg);
-            let root_name = self
-                .root
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("/");
-            rb.push(" ", Style::new().bg(bg));
-            rb.push(
-                &truncate(root_name, cols.saturating_sub(14)),
-                Style::new().fg(t.heading_fg).bg(bg).bold(),
-            );
-            if self.status.is_repo && !self.status.branch.is_empty() {
-                rb.push("  ", Style::new().bg(bg));
-                rb.push(
-                    &format!("\u{e725} {}", self.status.branch),
-                    Style::new().fg(t.dim_fg).bg(bg),
-                );
-                let (m, u) = self.status.summary_counts();
-                if m > 0 {
-                    rb.push(&format!(" ~{m}"), Style::new().fg(t.git_modified).bg(bg));
-                }
-                if u > 0 {
-                    rb.push(&format!(" ?{u}"), Style::new().fg(t.git_untracked).bg(bg));
-                }
-            }
-            screen_rows.push(rb.finish(bg));
-        }
-
-        // Row 3: Subtle hairline separator (or hover tooltip / notice)
+        // Row 1: Quiet hairline (or hover tooltip / plain-English status toast)
         let tip = self
             .hovered_action()
             .map(|a| a.tooltip().to_string())
@@ -911,8 +1286,8 @@ impl Sidebar {
                     .filter(|(_, exp)| Instant::now() < *exp)
                     .map(|(m, _)| m.clone())
             });
-        if rows >= 4 {
-            let mut rb = RowBuf::new(4, cols, t.dim_fg, bg);
+        if rows >= 2 {
+            let mut rb = RowBuf::new(2, cols, t.dim_fg, bg);
             if let Some(msg) = tip {
                 rb.push(
                     &format!(" {}", truncate(&msg, cols.saturating_sub(2))),
@@ -924,127 +1299,359 @@ impl Sidebar {
             screen_rows.push(rb.finish(bg));
         }
 
-        // Tree viewport: rows 4 .. rows - footer_rows
-        let tree_start = 4usize;
-        let has_op_bar = self.file_op.is_some();
-        let footer_rows = 2usize + if has_op_bar { 1 } else { 0 };
-        let tree_h = rows.saturating_sub(tree_start + footer_rows);
+        // Accordion viewport
+        let hscroll = self.hscroll_layout(sz);
+        let (body_start, body_h) = self.body_bounds(sz);
+        let total_rows = self.rows.len();
 
         if self.follow_sel {
             if self.sel < self.top {
                 self.top = self.sel;
-            } else if tree_h > 0 && self.sel >= self.top + tree_h {
-                self.top = self.sel + 1 - tree_h;
+            } else if body_h > 0 && self.sel >= self.top + body_h {
+                self.top = self.sel + 1 - body_h;
             }
         } else {
-            let max_top = self.rows.len().saturating_sub(tree_h);
+            let max_top = total_rows.saturating_sub(body_h);
             if self.top > max_top {
                 self.top = max_top;
             }
         }
 
-        for i in 0..tree_h {
-            let screen_row = tree_start + i;
+        let content_cols = cols.saturating_sub(1).max(1);
+        let max_sx = self.max_row_w.saturating_sub(content_cols.saturating_sub(1).max(1));
+        if self.scroll_x > max_sx {
+            self.scroll_x = max_sx;
+        }
+
+        let thumb_h = if total_rows <= body_h {
+            0
+        } else {
+            ((body_h * body_h) / total_rows).clamp(1, body_h)
+        };
+        let thumb_y = if total_rows <= body_h || body_h <= thumb_h {
+            0
+        } else {
+            (self.top * (body_h - thumb_h)) / (total_rows - body_h).max(1)
+        };
+
+        for i in 0..body_h {
+            let screen_row = body_start + i;
             let idx = self.top + i;
             let mut rb = RowBuf::new(screen_row + 1, cols, t.fg, bg);
+            let mut row_bg = bg;
 
             if let Some(item) = self.rows.get(idx) {
                 let is_sel = idx == self.sel;
-                let is_active = self.active_file.as_ref() == Some(&item.path);
                 let is_hover = self.hover_row == Some(screen_row);
-                let row_bg = if is_sel {
-                    t.row_sel_bg
-                } else if is_hover {
-                    t.hover_bg
-                } else {
-                    bg
-                };
 
-                // Subtle active-file accent bar
-                if is_active {
-                    rb.push("▎", Style::new().fg(t.accent).bg(row_bg));
-                } else {
-                    rb.push(" ", Style::new().bg(row_bg));
-                }
-
-                // Barely-there indent guides
-                for _ in 0..item.depth {
-                    rb.push("│ ", Style::new().fg(t.guide_fg).bg(row_bg));
-                }
-
-                // Disclosure chevron
-                if item.is_dir {
-                    let open = self.expanded.contains(&item.rel);
-                    rb.push(
-                        if open { "▾ " } else { "▸ " },
-                        Style::new().fg(t.dim_fg).bg(row_bg),
-                    );
-                } else {
-                    rb.push("  ", Style::new().bg(row_bg));
-                }
-
-                // Nerd Font icon
-                let open = item.is_dir && self.expanded.contains(&item.rel);
-                let (glyph, icon_rgb) = icon_for(&item.name, item.is_dir, open, t.light);
-                rb.push(glyph, Style::new().fg(icon_rgb).bg(row_bg));
-                rb.push(" ", Style::new().bg(row_bg));
-
-                // Git status & filename color
-                let git_info = self.status.of(&item.rel, item.is_dir);
-                let mut name_st = Style::new().bg(row_bg);
-                let mut badge = "";
-                if let Some((kind, xy)) = git_info {
-                    name_st = name_st.fg(self.git_color(kind));
-                    if kind == GitKind::Conflict {
-                        name_st = name_st.bold();
+                match item {
+                    SidebarRow::Header {
+                        title,
+                        expanded,
+                        right_pill,
+                        reset_pill,
+                        ..
+                    } => {
+                        row_bg = if is_sel { t.row_sel_bg } else { t.bar_bg };
+                        let mut right_w = 0usize;
+                        if let Some((lbl, _, _)) = right_pill {
+                            right_w += str_width(lbl) + 3;
+                        }
+                        if reset_pill.is_some() {
+                            right_w += 4;
+                        }
+                        rb.push(
+                            if *expanded { " ▾ " } else { " ▸ " },
+                            Style::new().fg(t.accent).bg(row_bg).bold(),
+                        );
+                        let avail = content_cols.saturating_sub(rb.used + right_w);
+                        rb.push(
+                            &truncate(title, avail),
+                            Style::new().fg(t.heading_fg).bg(row_bg).bold(),
+                        );
+                        if content_cols > rb.used + right_w {
+                            rb.push(
+                                &" ".repeat(content_cols - rb.used - right_w),
+                                Style::new().bg(row_bg),
+                            );
+                        }
+                        if let Some(reset_act) = reset_pill {
+                            let x0 = rb.used;
+                            let pill = " × ";
+                            if x0 + str_width(pill) <= content_cols {
+                                rb.push(pill, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+                                new_hits.push(HitBox {
+                                    row: screen_row,
+                                    x0,
+                                    x1: rb.used,
+                                    action: *reset_act,
+                                });
+                                rb.push(" ", Style::new().bg(row_bg));
+                            }
+                        }
+                        if let Some((lbl, act, active)) = right_pill {
+                            let x0 = rb.used;
+                            let pill = format!(" {lbl} ");
+                            if x0 + str_width(&pill) <= content_cols {
+                                let st = if *active {
+                                    Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                                } else {
+                                    Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                                };
+                                rb.push(&pill, st);
+                                new_hits.push(HitBox {
+                                    row: screen_row,
+                                    x0,
+                                    x1: rb.used,
+                                    action: *act,
+                                });
+                                rb.push(" ", Style::new().bg(row_bg));
+                            }
+                        }
                     }
-                    if item.deleted {
-                        name_st = name_st.strike();
+                    SidebarRow::ChangedFile {
+                        path,
+                        name,
+                        parent_dir,
+                        kind,
+                        xy,
+                        deleted,
+                        ..
+                    } => {
+                        let is_active = self.active_file.as_ref() == Some(path);
+                        row_bg = if is_sel {
+                            t.row_sel_bg
+                        } else if is_hover {
+                            t.hover_bg
+                        } else {
+                            bg
+                        };
+                        let fg = self.git_color(*kind);
+                        let mut segs: Vec<(String, Style)> = Vec::new();
+                        segs.push((
+                            if is_active { "▎ ".into() } else { "  ".into() },
+                            Style::new().fg(t.accent).bg(row_bg),
+                        ));
+                        let tag = if xy.is_empty() { "M" } else { xy.as_str() };
+                        segs.push((format!("{tag:<2} "), Style::new().fg(fg).bg(row_bg).bold()));
+                        let mut nst = Style::new().fg(fg).bg(row_bg);
+                        if is_active {
+                            nst = nst.bold();
+                        }
+                        if *deleted {
+                            nst = nst.strike();
+                        }
+                        segs.push((name.clone(), nst));
+                        if !parent_dir.is_empty() {
+                            segs.push((
+                                format!("  {parent_dir}/"),
+                                Style::new().fg(t.dim_fg).bg(row_bg),
+                            ));
+                        }
+                        push_scrolled_segs(&mut rb, &segs, self.scroll_x, content_cols);
                     }
-                    badge = xy.trim();
-                } else {
-                    name_st = name_st.fg(if is_sel || is_active { t.heading_fg } else { t.fg });
-                }
-                if is_active {
-                    name_st = name_st.bold();
-                }
+                    SidebarRow::Tree(tr) => {
+                        let is_active = self.active_file.as_ref() == Some(&tr.path);
+                        row_bg = if is_sel {
+                            t.row_sel_bg
+                        } else if is_hover {
+                            t.hover_bg
+                        } else {
+                            bg
+                        };
+                        let open = tr.is_dir && self.expanded.contains(&tr.rel);
+                        let (glyph, icon_rgb) = icon_for(&tr.name, tr.is_dir, open, t.light);
+                        let git_info = self.status.of(&tr.rel, tr.is_dir);
+                        let mut name_st = Style::new().bg(row_bg);
+                        let mut badge = "";
+                        if let Some((kind, xy)) = git_info {
+                            name_st = name_st.fg(self.git_color(kind));
+                            if kind == GitKind::Conflict {
+                                name_st = name_st.bold();
+                            }
+                            if tr.deleted {
+                                name_st = name_st.strike();
+                            }
+                            badge = xy.trim();
+                        } else {
+                            name_st = name_st.fg(if is_sel || is_active { t.heading_fg } else { t.fg });
+                        }
+                        if is_active {
+                            name_st = name_st.bold();
+                        }
 
-                let badge_w = if badge.is_empty() { 0 } else { badge.len() + 2 };
-                let avail = cols.saturating_sub(rb.used + badge_w + 1);
-                rb.push(&truncate(&item.name, avail), name_st);
-
-                if !badge.is_empty() && cols > rb.used + badge_w {
-                    let pad = cols - rb.used - badge_w;
-                    rb.push(&" ".repeat(pad), Style::new().bg(row_bg));
-                    let badge_fg = git_info.map(|(k, _)| self.git_color(k)).unwrap_or(t.dim_fg);
-                    rb.push(badge, Style::new().fg(badge_fg).bg(row_bg).bold());
-                    rb.push(" ", Style::new().bg(row_bg));
+                        let mut segs: Vec<(String, Style)> = Vec::new();
+                        segs.push((
+                            if is_active { "▎".into() } else { " ".into() },
+                            Style::new().fg(t.accent).bg(row_bg),
+                        ));
+                        // Crisp 1-cell indent per depth so nested trees stay uncramped!
+                        if tr.depth > 0 {
+                            segs.push((
+                                "│".repeat(tr.depth),
+                                Style::new().fg(t.guide_fg).bg(row_bg),
+                            ));
+                        }
+                        segs.push((
+                            if tr.is_dir {
+                                if open { "▾ ".into() } else { "▸ ".into() }
+                            } else {
+                                "  ".into()
+                            },
+                            Style::new().fg(t.dim_fg).bg(row_bg),
+                        ));
+                        segs.push((format!("{glyph} "), Style::new().fg(icon_rgb).bg(row_bg)));
+                        segs.push((tr.name.clone(), name_st));
+                        if !badge.is_empty() {
+                            let bfg = git_info.map(|(k, _)| self.git_color(k)).unwrap_or(t.dim_fg);
+                            segs.push((format!("  {badge}"), Style::new().fg(bfg).bg(row_bg).bold()));
+                        }
+                        push_scrolled_segs(&mut rb, &segs, self.scroll_x, content_cols);
+                    }
+                    SidebarRow::FolderEntry {
+                        name,
+                        pinned,
+                        is_current,
+                        ..
+                    } => {
+                        row_bg = if is_sel {
+                            t.row_sel_bg
+                        } else if is_hover {
+                            t.hover_bg
+                        } else {
+                            bg
+                        };
+                        let icon = if *pinned { "★ " } else { "\u{f07b} " };
+                        let icon_fg = if *pinned { t.warn_fg } else { t.accent };
+                        let mut segs = vec![
+                            (
+                                if *is_current { "▎ ".into() } else { "  ".into() },
+                                Style::new().fg(t.accent).bg(row_bg),
+                            ),
+                            (icon.into(), Style::new().fg(icon_fg).bg(row_bg)),
+                            (
+                                name.clone(),
+                                Style::new()
+                                    .fg(if *is_current || is_sel { t.heading_fg } else { t.fg })
+                                    .bg(row_bg),
+                            ),
+                        ];
+                        if *is_current {
+                            segs.push(("  (open)".into(), Style::new().fg(t.dim_fg).bg(row_bg)));
+                        }
+                        push_scrolled_segs(&mut rb, &segs, self.scroll_x, content_cols);
+                    }
+                    SidebarRow::CommitEntry { item, active } => {
+                        row_bg = if *active {
+                            t.pill_active_bg
+                        } else if is_sel {
+                            t.row_sel_bg
+                        } else if is_hover {
+                            t.hover_bg
+                        } else {
+                            bg
+                        };
+                        let fg_main = if *active { t.accent_fg } else { t.fg };
+                        let fg_dim = if *active { t.accent_fg } else { t.dim_fg };
+                        let segs = vec![
+                            (
+                                if *active { "● ".into() } else { "  ".into() },
+                                Style::new().fg(if *active { t.accent_fg } else { t.accent }).bg(row_bg),
+                            ),
+                            (
+                                format!("{} ", item.label),
+                                Style::new()
+                                    .fg(if *active { t.accent_fg } else { t.accent })
+                                    .bg(row_bg)
+                                    .bold(),
+                            ),
+                            (item.subject.clone(), Style::new().fg(fg_main).bg(row_bg)),
+                            (format!("  {}", item.when), Style::new().fg(fg_dim).bg(row_bg)),
+                        ];
+                        push_scrolled_segs(&mut rb, &segs, self.scroll_x, content_cols);
+                    }
+                    SidebarRow::Hint(msg) => {
+                        rb.push(
+                            &truncate(msg, content_cols),
+                            Style::new().fg(t.dim_fg).bg(bg).italic(),
+                        );
+                    }
                 }
-
-                screen_rows.push(rb.finish(row_bg));
-            } else {
-                if i == 1 && self.rows.is_empty() {
-                    let empty_msg = if self.changes_only {
-                        "  No changed files"
-                    } else {
-                        "  (empty folder)"
-                    };
-                    rb.push(empty_msg, Style::new().fg(t.dim_fg).bg(bg).italic());
-                }
-                screen_rows.push(rb.finish(bg));
             }
+
+            if cols > 1 {
+                if rb.used < content_cols {
+                    rb.push(&" ".repeat(content_cols - rb.used), Style::new().bg(row_bg));
+                }
+                let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
+                rb.push(
+                    if on_thumb { "┃" } else { " " },
+                    Style::new()
+                        .fg(if self.dragging_vscroll { t.accent } else { t.thumb_fg })
+                        .bg(bg),
+                );
+            }
+            screen_rows.push(rb.finish(bg));
         }
 
-        // Optional inline Context Menu / File-Operation prompt row right above the footer
+        // Optional bottom horizontal scrollbar (when long paths overflow sidebar width)
+        if let Some((hrow, track_x0, track_x1, view_w, max_x)) = hscroll {
+            let scroll_x = self.scroll_x.min(max_x);
+            let content_w = self.max_row_w.max(view_w + scroll_x).max(1);
+            let track_len = track_x1.saturating_sub(track_x0);
+            let mut rb = RowBuf::new(hrow + 1, cols, t.dim_fg, bg);
+            rb.push(" ", Style::new().bg(bg));
+            rb.push(
+                "◂",
+                Style::new()
+                    .fg(if scroll_x > 0 { t.muted_fg } else { t.guide_fg })
+                    .bg(bg),
+            );
+            if track_len > 0 {
+                let thumb_w = ((track_len * view_w) / content_w).clamp(2.min(track_len), track_len);
+                let thumb_x = if max_x == 0 || track_len <= thumb_w {
+                    0
+                } else {
+                    (scroll_x * (track_len - thumb_w)) / max_x
+                };
+                let thumb_fg = if self.dragging_hscroll { t.accent } else { t.thumb_fg };
+                if thumb_x > 0 {
+                    rb.push(&"─".repeat(thumb_x), Style::new().fg(t.border).bg(bg));
+                }
+                rb.push(&"━".repeat(thumb_w), Style::new().fg(thumb_fg).bg(bg));
+                let after = track_len.saturating_sub(thumb_x + thumb_w);
+                if after > 0 {
+                    rb.push(&"─".repeat(after), Style::new().fg(t.border).bg(bg));
+                }
+            }
+            rb.push(
+                "▸",
+                Style::new()
+                    .fg(if scroll_x < max_x { t.muted_fg } else { t.guide_fg })
+                    .bg(bg),
+            );
+            screen_rows.push(rb.finish(bg));
+        }
+
+        // Optional inline Context Menu / File-Operation prompt row right above footer
         if let Some(ref op) = self.file_op {
-            if rows >= tree_start + 3 {
+            if rows >= body_start + 3 {
                 let op_row = rows - 3;
                 match op {
                     FileOp::Menu(_) => {
-                        let ctx_items: Vec<(&str, BtnAction, bool, bool)> = if compact {
+                        let is_pinned = matches!(
+                            self.rows.get(self.sel),
+                            Some(SidebarRow::FolderEntry { pinned: true, .. })
+                        );
+                        let ctx_items: Vec<(&str, BtnAction, bool, bool)> = if is_pinned {
                             vec![
-                                ("+F", BtnAction::CtxNewFile, false, false),
-                                ("+D", BtnAction::CtxNewDir, false, false),
+                                ("Unpin", BtnAction::CtxUnpin, false, true),
+                                ("Cancel", BtnAction::CtxCancel, false, false),
+                            ]
+                        } else if compact {
+                            vec![
+                                ("+File", BtnAction::CtxNewFile, false, false),
+                                ("+Dir", BtnAction::CtxNewDir, false, false),
                                 ("Ren", BtnAction::CtxRename, false, false),
                                 ("Del", BtnAction::CtxDelete, false, true),
                                 ("Diff", BtnAction::CtxDiff, false, false),
@@ -1064,11 +1671,13 @@ impl Sidebar {
                     }
                     FileOp::NewFile { input, .. }
                     | FileOp::NewDir { input, .. }
-                    | FileOp::Rename { input, .. } => {
+                    | FileOp::Rename { input, .. }
+                    | FileOp::PinFolder { input } => {
                         let prompt = match op {
                             FileOp::NewFile { .. } => " +File: ",
                             FileOp::NewDir { .. } => " +Dir: ",
-                            FileOp::Rename { .. } => " Ren: ",
+                            FileOp::Rename { .. } => " Rename: ",
+                            FileOp::PinFolder { .. } => " Folder: ",
                             _ => " ",
                         };
                         let mut rb = RowBuf::new(op_row + 1, cols, t.fg, t.tab_active_bg);
@@ -1086,13 +1695,13 @@ impl Sidebar {
                     FileOp::ConfirmDelete { target, is_dir } => {
                         let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("item");
                         let lbl = if *is_dir {
-                            format!("Del {}/?", truncate(name, 10))
+                            format!("Delete {}/?", truncate(name, 10))
                         } else {
-                            format!("Del {}?", truncate(name, 11))
+                            format!("Delete {}?", truncate(name, 11))
                         };
                         let items = [
                             (lbl.as_str(), BtnAction::CtxConfirmDelete, false, true),
-                            ("No", BtnAction::CtxCancel, false, false),
+                            ("Cancel", BtnAction::CtxCancel, false, false),
                         ];
                         screen_rows.push(draw_pills(op_row, &items, t.bar_bg, &mut new_hits));
                     }
@@ -1100,28 +1709,33 @@ impl Sidebar {
             }
         }
 
-        // Footer separator + bottom utility pills
-        if rows >= tree_start + 2 {
+        // Plain-English Footer (zero cryptic icons or mystery dots!)
+        if rows >= body_start + 2 {
             let sep_row = rows - 2;
             let mut rb = RowBuf::new(sep_row + 1, cols, t.guide_fg, bg);
             rb.push(&"─".repeat(cols), Style::new().fg(t.guide_fg).bg(bg));
             screen_rows.push(rb.finish(bg));
 
-            let term_label = if self.missing_term {
-                "+ Term"
-            } else if compact {
-                "Term"
+            let shell_label = if self.missing_term {
+                "Restore Shell"
             } else {
-                "▸_ Term"
+                "+ Shell"
             };
-            let follow_label = if self.settings.follow_file { "◉" } else { "○" };
-            let bot_items = [
-                ("+", BtnAction::NewMenu, self.file_op.is_some(), false),
-                (if compact { "Hist" } else { "History" }, BtnAction::History, false, false),
-                (term_label, BtnAction::Terminal, false, self.missing_term),
-                (follow_label, BtnAction::Follow, self.settings.follow_file, false),
-                ("?", BtnAction::Help, false, false),
-            ];
+            let bot_items: Vec<(&str, BtnAction, bool, bool)> = if compact {
+                vec![
+                    ("+ New", BtnAction::NewMenu, self.file_op.is_some(), false),
+                    ("Hist", BtnAction::History, false, false),
+                    (shell_label, BtnAction::Terminal, false, self.missing_term),
+                    ("Help", BtnAction::Help, false, false),
+                ]
+            } else {
+                vec![
+                    ("+ New", BtnAction::NewMenu, self.file_op.is_some(), false),
+                    ("History", BtnAction::History, false, false),
+                    (shell_label, BtnAction::Terminal, false, self.missing_term),
+                    ("Help", BtnAction::Help, false, false),
+                ]
+            };
             screen_rows.push(draw_pills(rows - 1, &bot_items, t.bar_bg, &mut new_hits));
         }
 
@@ -1129,6 +1743,50 @@ impl Sidebar {
         let diff_frame = self.screen.diff(cols, screen_rows);
         if !diff_frame.is_empty() {
             let _ = term.write_all(&diff_frame);
+        }
+    }
+
+    fn jump_vscroll(&mut self, row: usize, sz: TermSize) {
+        let (body_start, body_h) = self.body_bounds(sz);
+        if body_h == 0 {
+            return;
+        }
+        let max_top = self.rows.len().saturating_sub(body_h);
+        let pos = row.saturating_sub(body_start).min(body_h.saturating_sub(1));
+        let frac = pos as f64 / body_h.saturating_sub(1).max(1) as f64;
+        self.follow_sel = false;
+        self.top = (frac * max_top as f64).round() as usize;
+    }
+
+    fn jump_hscroll(&mut self, col: usize, sz: TermSize) {
+        let Some((_, track_x0, track_x1, _, max_x)) = self.hscroll_layout(sz) else {
+            return;
+        };
+        let track_len = track_x1.saturating_sub(track_x0).max(1);
+        let pos = col.saturating_sub(track_x0).min(track_len.saturating_sub(1));
+        let frac = pos as f64 / track_len.saturating_sub(1).max(1) as f64;
+        self.scroll_x = (frac * max_x as f64).round() as usize;
+    }
+
+    fn scroll_by(&mut self, dy: isize, dx: isize, sz: TermSize) {
+        let (_, body_h) = self.body_bounds(sz);
+        let max_top = self.rows.len().saturating_sub(body_h);
+        if dy != 0 {
+            self.follow_sel = false;
+            if dy < 0 {
+                self.top = self.top.saturating_sub((-dy) as usize);
+            } else {
+                self.top = self.top.saturating_add(dy as usize).min(max_top);
+            }
+        }
+        if dx != 0 {
+            let view_w = sz.cols.saturating_sub(2).max(1);
+            let max_x = self.max_row_w.saturating_sub(view_w);
+            if dx < 0 {
+                self.scroll_x = self.scroll_x.saturating_sub((-dx) as usize);
+            } else {
+                self.scroll_x = self.scroll_x.saturating_add(dx as usize).min(max_x);
+            }
         }
     }
 
@@ -1153,14 +1811,13 @@ impl Sidebar {
                 self.theme = Theme::from_terminal(None, None, Some(light));
                 self.screen.invalidate();
             }
-            Event::Mouse { kind, col, row, .. } => {
+            Event::Mouse { kind, col, row, mods } => {
                 if matches!(kind, MouseKind::Move) {
                     let prev_row = self.hover_row;
                     let prev_act = self.hovered_action();
                     self.hover_row = Some(row);
                     self.hover_col = Some(col);
                     let next_act = self.hovered_action();
-                    // Only redraw if hovered row or hovered toolbar pill actually changed!
                     let changed = prev_row != Some(row) || prev_act != next_act;
                     return (true, changed);
                 }
@@ -1169,15 +1826,23 @@ impl Sidebar {
                 match kind {
                     MouseKind::Move => return (true, false),
                     MouseKind::ScrollUp => {
-                        self.follow_sel = false;
-                        self.top = self.top.saturating_sub(1);
+                        let on_hbar = self.hscroll_layout(sz).is_some_and(|(hr, ..)| row == hr);
+                        if mods.shift || on_hbar {
+                            self.scroll_by(0, -4, sz);
+                        } else {
+                            self.scroll_by(-2, 0, sz);
+                        }
                     }
                     MouseKind::ScrollDown => {
-                        self.follow_sel = false;
-                        let tree_h = sz.rows.saturating_sub(6);
-                        let max_top = self.rows.len().saturating_sub(tree_h);
-                        self.top = (self.top + 1).min(max_top);
+                        let on_hbar = self.hscroll_layout(sz).is_some_and(|(hr, ..)| row == hr);
+                        if mods.shift || on_hbar {
+                            self.scroll_by(0, 4, sz);
+                        } else {
+                            self.scroll_by(2, 0, sz);
+                        }
                     }
+                    MouseKind::ScrollLeft => self.scroll_by(0, -4, sz),
+                    MouseKind::ScrollRight => self.scroll_by(0, 4, sz),
                     MouseKind::Down(MouseBtn::Left) => {
                         if let Some(hit) = self
                             .hits
@@ -1188,20 +1853,55 @@ impl Sidebar {
                             self.trigger_action(hit.action);
                             return (true, true);
                         }
-                        let footer_rows = 2 + if self.file_op.is_some() { 1 } else { 0 };
-                        if row >= 4 && row + footer_rows < sz.rows {
+                        if let Some((hrow, track_x0, track_x1, _, max_x)) = self.hscroll_layout(sz) {
+                            if row == hrow {
+                                if col < track_x0 {
+                                    self.scroll_x = self.scroll_x.saturating_sub(6);
+                                } else if col >= track_x1 {
+                                    self.scroll_x = (self.scroll_x + 6).min(max_x);
+                                } else {
+                                    self.jump_hscroll(col, sz);
+                                    self.dragging_hscroll = true;
+                                }
+                                return (true, true);
+                            }
+                        }
+                        let (body_start, body_h) = self.body_bounds(sz);
+                        if row >= body_start && row < body_start + body_h {
+                            if col + 1 >= sz.cols && self.rows.len() > body_h {
+                                self.jump_vscroll(row, sz);
+                                self.dragging_vscroll = true;
+                                return (true, true);
+                            }
                             self.file_op = None;
-                            let idx = self.top + (row - 4);
+                            let idx = self.top + (row - body_start);
                             if idx < self.rows.len() {
                                 self.sel = idx;
-                                self.open_row(idx, false, true);
+                                self.activate_row(idx, false, true);
                             }
                         }
                     }
+                    MouseKind::Drag(MouseBtn::Left) => {
+                        if self.dragging_vscroll {
+                            self.jump_vscroll(row, sz);
+                            return (true, true);
+                        }
+                        if self.dragging_hscroll {
+                            self.jump_hscroll(col, sz);
+                            return (true, true);
+                        }
+                        return (true, false);
+                    }
+                    MouseKind::Up(MouseBtn::Left) => {
+                        let was = self.dragging_vscroll || self.dragging_hscroll;
+                        self.dragging_vscroll = false;
+                        self.dragging_hscroll = false;
+                        return (true, was);
+                    }
                     MouseKind::Down(MouseBtn::Right) => {
-                        let footer_rows = 2 + if self.file_op.is_some() { 1 } else { 0 };
-                        if row >= 4 && row + footer_rows < sz.rows {
-                            let idx = self.top + (row - 4);
+                        let (body_start, body_h) = self.body_bounds(sz);
+                        if row >= body_start && row < body_start + body_h {
+                            let idx = self.top + (row - body_start);
                             if idx < self.rows.len() {
                                 self.sel = idx;
                                 self.file_op = Some(FileOp::Menu(idx));
@@ -1211,16 +1911,28 @@ impl Sidebar {
                     _ => return (true, false),
                 }
             }
+            Event::Paste(text) => {
+                if let Some(op) = self.file_op.as_mut() {
+                    let clean = text.replace(['\r', '\n'], "");
+                    match op {
+                        FileOp::NewFile { input, .. }
+                        | FileOp::NewDir { input, .. }
+                        | FileOp::Rename { input, .. }
+                        | FileOp::PinFolder { input } => input.push_str(&clean),
+                        _ => {}
+                    }
+                }
+            }
             Event::Key(key, mods) => {
                 if mods.ctrl && key == Key::Char('c') {
                     return (false, false);
                 }
-                // Handle active inline file-operation prompt/confirmation first
                 if let Some(op) = self.file_op.as_mut() {
                     match op {
                         FileOp::NewFile { input, .. }
                         | FileOp::NewDir { input, .. }
-                        | FileOp::Rename { input, .. } => {
+                        | FileOp::Rename { input, .. }
+                        | FileOp::PinFolder { input } => {
                             match key {
                                 Key::Esc => self.file_op = None,
                                 Key::Enter => self.commit_file_op(),
@@ -1275,57 +1987,75 @@ impl Sidebar {
                         self.follow_sel = true;
                     }
                     Key::PageDown => {
-                        let step = sz.rows.saturating_sub(6).max(1) / 2;
+                        let (_, body_h) = self.body_bounds(sz);
+                        let step = body_h.max(2) / 2;
                         if !self.rows.is_empty() {
                             self.sel = (self.sel + step).min(self.rows.len() - 1);
                             self.follow_sel = true;
                         }
                     }
                     Key::PageUp => {
-                        let step = sz.rows.saturating_sub(6).max(1) / 2;
+                        let (_, body_h) = self.body_bounds(sz);
+                        let step = body_h.max(2) / 2;
                         self.sel = self.sel.saturating_sub(step);
                         self.follow_sel = true;
                     }
                     Key::Right | Key::Char('l') if mods.none() => {
-                        if let Some(r) = self.rows.get(self.sel).cloned() {
-                            if r.is_dir {
-                                if !self.expanded.contains(&r.rel) {
-                                    self.expanded.insert(r.rel);
-                                    self.rebuild_rows();
-                                } else if self.sel + 1 < self.rows.len() {
-                                    self.sel += 1;
+                        if let Some(row) = self.rows.get(self.sel).cloned() {
+                            match row {
+                                SidebarRow::Header { section, expanded: false, .. } => {
+                                    self.toggle_section(section);
                                 }
+                                SidebarRow::Tree(t) if t.is_dir => {
+                                    if !self.expanded.contains(&t.rel) {
+                                        self.expanded.insert(t.rel);
+                                        self.rebuild_rows();
+                                    } else if self.sel + 1 < self.rows.len() {
+                                        self.sel += 1;
+                                    }
+                                }
+                                _ => self.scroll_by(0, 4, sz),
                             }
                         }
                     }
                     Key::Left | Key::Char('h') if mods.none() => {
-                        if let Some(r) = self.rows.get(self.sel).cloned() {
-                            if r.is_dir && self.expanded.contains(&r.rel) {
-                                self.expanded.remove(&r.rel);
-                                self.rebuild_rows();
-                            } else if let Some((parent, _)) = r.rel.rsplit_once('/') {
-                                if let Some(pidx) = self.rows.iter().position(|x| x.rel == parent) {
-                                    self.sel = pidx;
+                        if self.scroll_x > 0 {
+                            self.scroll_by(0, -4, sz);
+                        } else if let Some(row) = self.rows.get(self.sel).cloned() {
+                            match row {
+                                SidebarRow::Header { section, expanded: true, .. } => {
+                                    self.toggle_section(section);
                                 }
+                                SidebarRow::Tree(t) if t.is_dir && self.expanded.contains(&t.rel) => {
+                                    self.expanded.remove(&t.rel);
+                                    self.rebuild_rows();
+                                }
+                                SidebarRow::Tree(t) => {
+                                    if let Some((parent, _)) = t.rel.rsplit_once('/') {
+                                        if let Some(pidx) = self.rows.iter().position(|x| match x {
+                                            SidebarRow::Tree(pt) => pt.rel == parent,
+                                            _ => false,
+                                        }) {
+                                            self.sel = pidx;
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
-                    Key::Enter => self.open_row(self.sel, false, true),
+                    Key::Enter => self.activate_row(self.sel, false, true),
                     Key::Char('o') | Key::Char(' ') if mods.none() => {
-                        self.open_row(self.sel, false, false);
+                        self.activate_row(self.sel, false, false);
                     }
                     Key::Char('a') if mods.none() => self.start_new_file(),
                     Key::Char('A') => self.start_new_dir(),
                     Key::Char('R') | Key::F(2) => self.start_rename(),
                     Key::Char('D') | Key::Delete => self.start_delete(),
-                    Key::Char('d') if mods.none() => self.open_row(self.sel, true, true),
+                    Key::Char('d') if mods.none() => self.activate_row(self.sel, true, true),
                     Key::Char('/') if mods.none() => self.trigger_action(BtnAction::Find),
-                    Key::Char('c') if mods.none() => {
-                        self.changes_only = !self.changes_only;
-                        self.rebuild_rows();
-                    }
-                    Key::Char('b') if mods.none() => self.trigger_action(BtnAction::FilterBranch),
                     Key::Char('B') => self.trigger_action(BtnAction::ComparePick),
+                    Key::Char('u') if mods.none() => self.trigger_action(BtnAction::GoParent),
                     Key::Char('i') if mods.none() => {
                         self.settings.show_ignored = !self.settings.show_ignored;
                         save_settings(&self.settings);
@@ -1336,7 +2066,15 @@ impl Sidebar {
                             "Hiding ignored files"
                         });
                     }
-                    Key::Char('f') if mods.none() => self.trigger_action(BtnAction::Follow),
+                    Key::Char('f') if mods.none() => {
+                        self.settings.follow_file = !self.settings.follow_file;
+                        save_settings(&self.settings);
+                        self.set_msg(if self.settings.follow_file {
+                            "Auto-focus active file: ON"
+                        } else {
+                            "Auto-focus active file: OFF"
+                        });
+                    }
                     Key::Char('r') if mods.none() => {
                         self.request_git_refresh();
                         self.rebuild_rows();
@@ -1346,10 +2084,57 @@ impl Sidebar {
                     _ => return (true, false),
                 }
             }
-            _ => return (true, false),
         }
         (true, true)
     }
+}
+
+/// Push styled text segments onto a `RowBuf` starting at horizontal offset `scroll_x`, clipped to `max_cols`.
+fn push_scrolled_segs(rb: &mut RowBuf, segs: &[(String, Style)], scroll_x: usize, max_cols: usize) {
+    let mut vis = 0usize;
+    let view_end = scroll_x + max_cols;
+    for (text, style) in segs {
+        if vis >= view_end {
+            break;
+        }
+        if text.is_ascii() {
+            let len = text.len();
+            let seg_end = vis + len;
+            if seg_end > scroll_x {
+                let s0 = scroll_x.saturating_sub(vis);
+                let s1 = view_end.saturating_sub(vis).min(len);
+                if s0 < s1 {
+                    rb.push(&text[s0..s1], *style);
+                }
+            }
+            vis = seg_end;
+            continue;
+        }
+        for ch in text.chars() {
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+            if vis + cw > scroll_x && vis < view_end {
+                let mut buf = [0u8; 4];
+                rb.push(ch.encode_utf8(&mut buf), *style);
+            }
+            vis += cw;
+            if vis >= view_end {
+                break;
+            }
+        }
+    }
+}
+
+fn expand_tilde(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(h) = std::env::var("HOME") {
+            return format!("{h}/{rest}");
+        }
+    } else if s == "~" {
+        if let Ok(h) = std::env::var("HOME") {
+            return h;
+        }
+    }
+    s.to_string()
 }
 
 fn wake_pipe(fd: RawFd) {
@@ -1370,6 +2155,7 @@ fn follow_terminal_events(block_id: String, tx: Sender<PathBuf>, wake_fd: RawFd)
         return;
     };
     let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
         return;
     };
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -1394,46 +2180,47 @@ fn follow_terminal_events(block_id: String, tx: Sender<PathBuf>, wake_fd: RawFd)
             continue;
         }
         let name = payload.and_then(|p| p.get("name")).and_then(|s| s.as_str()).unwrap_or("");
-        let data = payload.and_then(|p| p.get("payload"));
-        let cwd = if name == "pwd_changed" {
-            data.and_then(|d| d.get("pwd"))
+        if name == "pwd_changed" {
+            if let Some(pwd) = payload
+                .and_then(|p| p.pointer("/data/pwd"))
                 .and_then(|s| s.as_str())
-                .map(|u| u.strip_prefix("file://").unwrap_or(u))
-                .map(|u| {
-                    // Strip optional hostname before first /
-                    if let Some(pos) = u.find('/') {
-                        &u[pos..]
-                    } else {
-                        u
-                    }
-                })
-                .map(percent_decode)
+            {
+                let path = parse_file_url(pwd);
+                if path.is_dir() {
+                    let target = toplevel(&path).unwrap_or(path);
+                    let _ = tx.send(target);
+                    wake_pipe(wake_fd);
+                }
+            }
         } else if name == "process_changed" {
-            data.and_then(|d| d.pointer("/foreground/cwd"))
+            if let Some(cwd) = payload
+                .and_then(|p| p.pointer("/data/foreground/cwd"))
                 .and_then(|s| s.as_str())
-                .map(String::from)
-        } else {
-            None
-        };
-        if let Some(dir) = cwd {
-            let p = PathBuf::from(dir);
-            if p.is_dir() {
-                let target = toplevel(&p).unwrap_or(p);
-                let _ = tx.send(target);
-                wake_pipe(wake_fd);
+            {
+                let path = PathBuf::from(cwd);
+                if path.is_dir() {
+                    let target = toplevel(&path).unwrap_or(path);
+                    let _ = tx.send(target);
+                    wake_pipe(wake_fd);
+                }
             }
         }
     }
     let _ = child.kill();
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+fn parse_file_url(u: &str) -> PathBuf {
+    let raw = if let Some(rest) = u.strip_prefix("file://") {
+        rest.find('/').map(|i| &rest[i..]).unwrap_or(rest)
+    } else {
+        u
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    let b = raw.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3]) {
                 if let Ok(v) = u8::from_str_radix(hex, 16) {
                     out.push(v);
                     i += 3;
@@ -1441,87 +2228,85 @@ fn percent_decode(s: &str) -> String {
                 }
             }
         }
-        out.push(bytes[i]);
+        out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
 }
 
-pub fn run_sidebar(root: PathBuf, follow_term: Option<String>, open_finder: bool) -> std::io::Result<()> {
-    // Self-pipe to wake poll() cleanly when IPC/git/cwd threads have updates
+pub fn run_sidebar(
+    root: PathBuf,
+    follow_term: Option<String>,
+    open_find: bool,
+) -> std::io::Result<()> {
     let mut pipe_fds = [0i32; 2];
     unsafe {
-        libc::pipe(pipe_fds.as_mut_ptr());
-        libc::fcntl(pipe_fds[0], libc::F_SETFL, libc::O_NONBLOCK);
-        libc::fcntl(pipe_fds[1], libc::F_SETFL, libc::O_NONBLOCK);
+        if libc::pipe(pipe_fds.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let fl = libc::fcntl(pipe_fds[0], libc::F_GETFL);
+        libc::fcntl(pipe_fds[0], libc::F_SETFL, fl | libc::O_NONBLOCK);
+        let flw = libc::fcntl(pipe_fds[1], libc::F_GETFL);
+        libc::fcntl(pipe_fds[1], libc::F_SETFL, flw | libc::O_NONBLOCK);
     }
 
-    let (ipc_tx, ipc_rx) = mpsc::channel();
-    let rex_block = std::env::var("REX_BLOCK")
+    let (ipc_tx, ipc_rx) = mpsc::channel::<IpcMsg>();
+    let who = whoami();
+    let block_id = std::env::var("REX_BLOCK")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| whoami().map(|w| w.block_id))
+        .or_else(|| who.as_ref().map(|w| w.block_id.clone()))
         .unwrap_or_default();
-    let sock_path = if !rex_block.is_empty() {
-        let p = pane_socket(&rex_block);
+
+    let sock_path = if !block_id.is_empty() {
+        let p = pane_socket(&block_id);
         let _ = spawn_socket_server(p.clone(), ipc_tx, Some(pipe_fds[1]));
         Some(p)
     } else {
         None
     };
 
-    // Disable 1003h mouse-move spam across the remote Rex link for zero-lag snappiness
+    // Disable 1003h all-motion tracking (click/drag/wheel only) for zero idle PTY traffic.
     let term = RawTerminal::enter(false, false)?;
+    let mut sz = TermSize::query(libc::STDIN_FILENO);
     let mut sb = Sidebar::new(root, follow_term, ipc_rx, pipe_fds[1]);
-    if open_finder {
+    if open_find {
         sb.trigger_action(BtnAction::Find);
     }
-
-    let mut sz = TermSize::query(libc::STDIN_FILENO);
-    let mut input_buf = Vec::new();
+    let mut input_buf: Vec<u8> = Vec::new();
     let mut dirty = true;
     let mut last_theme_poll = Instant::now();
     let mut last_input_at = Instant::now();
 
     loop {
-        // Drain background git updates (only redraw if status actually changed!)
-        while let Ok((r, cref, bm, st)) = sb.git_rx.try_recv() {
+        while let Ok((r, cref, bm, st, cmts)) = sb.git_rx.try_recv() {
             if r == sb.root && cref == sb.compare_ref && bm == sb.branch_mode {
-                let changed = st.branch != sb.status.branch
-                    || st.base_branch != sb.status.base_branch
-                    || st.base_error != sb.status.base_error
-                    || st.files != sb.status.files
-                    || st.dirs != sb.status.dirs;
-                if let Some(ref err) = st.base_error {
-                    sb.set_msg(err.clone());
-                    sb.branch_mode = false;
-                    sb.compare_ref = None;
-                }
+                let changed = sb.status.branch != st.branch
+                    || sb.status.files != st.files
+                    || sb.status.dirty_dirs != st.dirty_dirs
+                    || sb.status.base_branch != st.base_branch
+                    || sb.commits.len() != cmts.len()
+                    || sb.commits.first().map(|c| &c.git_ref) != cmts.first().map(|c| &c.git_ref);
                 sb.status = st;
+                sb.commits = cmts;
                 if changed {
                     sb.rebuild_rows();
                     dirty = true;
                 }
             }
         }
-        // Drain terminal cwd updates
         while let Ok(new_root) = sb.cwd_rx.try_recv() {
             sb.set_root(new_root);
             dirty = true;
         }
-        // Drain IPC messages (reveal active file, missing terminal notice, refresh)
         while let Ok(msg) = sb.ipc_rx.try_recv() {
             match msg {
-                IpcMsg::Reveal { path } => {
-                    sb.reveal_path(Path::new(&path));
-                    dirty = true;
-                }
                 IpcMsg::Notify {
                     active_file,
                     missing_term,
                 } => {
-                    if let Some(f) = active_file {
-                        sb.reveal_path(Path::new(&f));
+                    if let Some(af) = active_file {
+                        sb.reveal_path(Path::new(&af));
                     }
                     if let Some(m) = missing_term {
                         sb.missing_term = m;
@@ -1531,14 +2316,15 @@ pub fn run_sidebar(root: PathBuf, follow_term: Option<String>, open_finder: bool
                 IpcMsg::SetCompareRef { git_ref, label } => {
                     let clean = git_ref.filter(|r| !r.is_empty() && r != "HEAD");
                     sb.branch_mode = false;
-                    sb.changes_only = clean.is_some();
                     if let Some(ref r) = clean {
+                        sb.sec_changed_open = Some(true);
                         sb.set_msg(format!("Comparing against {}", label.as_deref().unwrap_or(r)));
                     } else {
                         sb.set_msg("Comparing against HEAD");
                     }
                     sb.compare_ref = clean;
                     sb.request_git_refresh();
+                    sb.rebuild_rows();
                     dirty = true;
                 }
                 IpcMsg::Refresh => {
@@ -1582,7 +2368,7 @@ pub fn run_sidebar(root: PathBuf, follow_term: Option<String>, open_finder: bool
                 revents: 0,
             },
         ];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 500) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 250) };
         if rc > 0 {
             if (fds[1].revents & libc::POLLIN) != 0 {
                 let mut sink = [0u8; 64];
@@ -1597,7 +2383,38 @@ pub fn run_sidebar(root: PathBuf, follow_term: Option<String>, open_finder: bool
                     _ => break,
                 }
                 last_input_at = Instant::now();
-                for ev in parse_events(&mut input_buf) {
+                let evs = parse_events_opts(&mut input_buf, true);
+                let mut scroll_v: isize = 0;
+                let mut scroll_h: isize = 0;
+                let hbar_row = sb.hscroll_layout(sz).map(|(hr, ..)| hr);
+                for ev in evs {
+                    match ev {
+                        Event::Mouse { kind: MouseKind::ScrollUp, row, mods, .. } => {
+                            if mods.shift || hbar_row == Some(row) {
+                                scroll_h -= 1;
+                            } else {
+                                scroll_v -= 1;
+                            }
+                            continue;
+                        }
+                        Event::Mouse { kind: MouseKind::ScrollDown, row, mods, .. } => {
+                            if mods.shift || hbar_row == Some(row) {
+                                scroll_h += 1;
+                            } else {
+                                scroll_v += 1;
+                            }
+                            continue;
+                        }
+                        Event::Mouse { kind: MouseKind::ScrollLeft, .. } => {
+                            scroll_h -= 1;
+                            continue;
+                        }
+                        Event::Mouse { kind: MouseKind::ScrollRight, .. } => {
+                            scroll_h += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
                     if matches!(ev, Event::ColorScheme { .. }) {
                         term.query_theme();
                     }
@@ -1613,6 +2430,18 @@ pub fn run_sidebar(root: PathBuf, follow_term: Option<String>, open_finder: bool
                         return Ok(());
                     }
                     if changed {
+                        dirty = true;
+                    }
+                }
+                if scroll_v != 0 || scroll_h != 0 {
+                    let prev = (sb.top, sb.scroll_x);
+                    let dy = if scroll_v.abs() == 1 {
+                        scroll_v * 2
+                    } else {
+                        scroll_v * 3
+                    };
+                    sb.scroll_by(dy, scroll_h * 4, sz);
+                    if (sb.top, sb.scroll_x) != prev {
                         dirty = true;
                     }
                 }
@@ -1727,32 +2556,45 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
-        // Reject traversal & empty names
         assert!(create_file_in(&root, &root, "").is_err());
         assert!(create_file_in(&root, &root, "../escape.txt").is_err());
 
-        // Create nested file
         let f = create_file_in(&root, &root, "sub/hello.rs").unwrap();
         assert!(f.is_file());
-        // Refuse overwrite
         assert!(create_file_in(&root, &root, "sub/hello.rs").is_err());
 
-        // Create folder
         let d = create_dir_in(&root, &root, "sub/nested").unwrap();
         assert!(d.is_dir());
 
-        // Rename file
         let f2 = rename_path_safe(&root, &f, "world.rs").unwrap();
         assert!(f2.is_file() && !f.exists());
 
-        // Delete file and folder
         delete_path_safe(&root, &f2).unwrap();
         assert!(!f2.exists());
         delete_path_safe(&root, &d).unwrap();
         assert!(!d.exists());
 
-        // Never allow deleting project root
         assert!(delete_path_safe(&root, &root).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_compact_folder_folding_and_accordion() {
+        let root = std::env::temp_dir().join(format!("rexbench-sb-fold-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        fs::write(root.join("a/b/c/leaf.rs"), "fn main() {}\n").unwrap();
+
+        let (_tx, rx) = mpsc::channel::<IpcMsg>();
+        let mut sb = Sidebar::new(root.clone(), None, rx, -1);
+        sb.rebuild_rows();
+        // `a/b/c` should compact into a single folder row!
+        let has_compact = sb.rows.iter().any(|r| match r {
+            SidebarRow::Tree(t) => t.is_dir && t.name == "a/b/c" && t.rel == "a/b/c",
+            _ => false,
+        });
+        assert!(has_compact, "expected compact single-child folder `a/b/c`");
 
         let _ = fs::remove_dir_all(&root);
     }

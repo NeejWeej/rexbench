@@ -10,23 +10,24 @@ Works **both ways**:
 - **Fresh workbench tab**: run `rexbench ~/my-project` (or `rexbench new`) to open a dedicated self-healing workbench tab (`Files | Editor / Terminal`).
 
 ```text
-┌ Files ──────────────────┬ Editor ────────────────────────────────┐
-│ Find  Search  Git   ◫   │ main.rs ×  README.md ● ×   [◀ Back] [◫]│
-│ All   Changed   vs main ├────────────────────────────────────────┤
-│ project  main  ~3 ?1    │  1 │ fn main() {                       │
-│ ▾ src                   │  2 │▌    println!("fast & clean");     │
-│   ▾ ui                  │  3 │ }                                 │
-│     sidebar.rs       M  │                                        │
-│     editor.rs        ?  │  ✓ Saved 14:03:22 · src › main.rs      │
-│   app.py                ├ Terminal ──────────────────────────────┤
-│ History  Term   ◉   ?   │ $ claude                               │
-└─────────────────────────┴────────────────────────────────────────┘
+┌ Files ─────────────────────┬ Editor ────────────────────────────────┐
+│ Find  Search  Git   Split  │ main.rs ×  README.md ● ×  [Wrap] [Diff]│
+│ ▾ CHANGED (2)   Compare ▾  ├────────────────────────────────────────┤
+│   M  sidebar.rs     src/   │  1 │ fn main() {                       │
+│   ?  notes.md              │  2 │▌    println!("fast & clean");     │
+│ ▾ FILES · project    ↑ Up  │  3 │ }                                 │
+│   ▾ src/                   │                                        │
+│     sidebar.rs         M   │  ✓ Saved 14:03:22 · src › main.rs      │
+│ ▸ OTHER FOLDERS     + Pin  ├ Terminal ──────────────────────────────┤
+│ ▸ COMMITS           All ▾  │ $ claude                               │
+│ + New  History + Shell Help│                                        │
+└────────────────────────────┴────────────────────────────────────────┘
 ```
 
 ## What it does
 
 - **Unified live theme (light & dark)**: reads Rex's exact background/foreground via OSC 10/11 and reacts live to Rex light/dark switches (`CSI ?997`). Every pane shares the same cohesive UI.
-- **Single sleek Sidebar**: collapsible hierarchical tree with Nerd Font icons, IntelliJ-style git status colors, dirty-folder propagation, deleted-file ghosts, inline **New File / New Folder / Rename / Delete** (`+` or right-click; auto-snapshots files before delete), clickable `All` / `Changed` / `vs main` / `▾` (**GitLens-style compare against any branch or commit**, also `B`), hover tooltips, active-file following, and terminal `cd` following.
+- **Accordion Sidebar (`CHANGED` · `FILES` · `OTHER FOLDERS` · `COMMITS`)**: uncramped 1-row header + collapsible VS Code/GitLens-style sections with a flat `CHANGED` file list (against `HEAD` or any commit/branch via `Compare ▾`), compact single-child folder folding (`a/b/c`), `OTHER FOLDERS` (pinned + sibling directories + `↑ Up`), clickable `COMMITS` history, full vertical + horizontal scrolling (right & bottom scrollbars + `Shift+wheel`), inline `+File` / `+Dir` / `Rename` / `Del`, and a plain-English footer (`+ New`, `History`, `+ Shell`, `Help`).
 - **Unified Editor & Viewer**:
   - Ropey-backed editing with stateful multiline syntax highlighting (20+ languages, `/* */`, `"""`, `` ` ``), autosave (1 s), plain-English `"✓ Saved HH:MM:SS"` / `"● NOT SAVED YET"` status, live git gutter with **clickable hunk peek & one-click revert**, inline **Find & Replace** (`Cmd+F` / `Cmd+H` with match count, `Aa`, `Replace`, `Replace All`), **Soft Word Wrap** (`Wrap` pill / `Alt+Z`), bottom + right clickable scrollbars, click/drag/double-click/triple-click selection, and real Mac `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` / `Cmd+F` / `Cmd+H` / `Cmd+W` via Kitty keyboard protocol.
   - Native rendered **Markdown** (`pulldown-cmark` headings, checkboxes, tables, highlighted code blocks) + inline **Kitty graphics images** in the exact same tabbed pane.

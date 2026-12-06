@@ -148,6 +148,8 @@ pub struct Settings {
     pub autosave: bool,
     #[serde(default)]
     pub soft_wrap: bool,
+    #[serde(default)]
+    pub pinned_folders: Vec<String>,
 }
 
 impl Default for Settings {
@@ -157,6 +159,7 @@ impl Default for Settings {
             follow_file: true,
             autosave: true,
             soft_wrap: false,
+            pinned_folders: Vec::new(),
         }
     }
 }
