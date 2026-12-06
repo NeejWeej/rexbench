@@ -564,3 +564,20 @@ Fixed Go-to-Definition reliability so jumping to definitions works immediately a
 - Untested: real `rust-analyzer` component (not installed on host toolchain;
   `rustup component add rust-analyzer` enables it), real macOS client
   Option/Cmd-click behavior, macOS Rex server, and SSH hosts.
+
+
+## Python `.venv` + `ty` LSP verification & extensible `lsp_servers` config (2026-12-06)
+
+- **`src/ipc.rs`, `src/lsp.rs`, `src/editor.rs`**:
+  - Added extensible `lsp_servers: HashMap<String, Vec<String>>` in
+    `~/.local/state/rexbench/settings.json` so any language server can be added
+    or overridden per extension (e.g. `{"py": ["basedpyright-langserver", "--stdio"], "zig": ["zls"]}`).
+  - Added `<root>/.venv/bin`, `venv/bin`, and `node_modules/.bin` lookup before
+    global `PATH` (`find_bin_in`), `pylsp` and `zls` built-in defaults, and a
+    15 s background initialize timeout for first-run `uvx --quiet ty server`.
+- Verification: `cargo test --offline` (20/20 pass, including custom override
+  test), `cargo build --release --offline`, `./install.sh`, and a live temporary
+  Rex tab Python E2E test verifying real `LSP: ty` coming online via `uvx`,
+  right-click Go-to-Definition jumping from `main.py` to `helper.py` via LSP,
+  and `◀ Back` returning to `main.py`.
+- Untested: real macOS client Option/Cmd-click, macOS Rex server, SSH hosts.

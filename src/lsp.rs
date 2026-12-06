@@ -27,8 +27,26 @@ pub struct Location {
     pub col: usize,  // 1-based
 }
 
+/// Resolve an executable, checking `<root>/.venv/bin` first (for Python venvs),
+/// then `PATH`, then common user install dirs (`~/.cargo/bin`, `~/.local/bin`, Homebrew).
+pub fn find_bin_in(root: Option<&Path>, name: &str) -> Option<PathBuf> {
+    if let Some(r) = root {
+        for sub in [".venv/bin", "venv/bin", "node_modules/.bin"] {
+            let cand = r.join(sub).join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    find_bin(name)
+}
+
 /// Resolve an executable across `PATH` plus common user install dirs (`~/.cargo/bin`, `~/.local/bin`, Homebrew).
 pub fn find_bin(name: &str) -> Option<PathBuf> {
+    let p = Path::new(name);
+    if p.is_absolute() && p.is_file() {
+        return Some(p.to_path_buf());
+    }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let cand = dir.join(name);
@@ -54,29 +72,64 @@ pub fn find_bin(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Name of the LSP server binary available for `ext`, if any.
-pub fn server_label_for(ext: &str) -> Option<&'static str> {
-    match ext {
+/// Resolve the LSP command `(display_label, executable, args)` for `ext`, checking
+/// user overrides in `settings.json` (`lsp_servers`) first, then built-in defaults.
+pub fn resolve_server_cmd(
+    root: &Path,
+    ext: &str,
+    overrides: &HashMap<String, Vec<String>>,
+) -> Option<(String, PathBuf, Vec<String>)> {
+    if let Some(cmd) = overrides.get(ext).filter(|c| !c.is_empty()) {
+        let bin = find_bin_in(Some(root), &cmd[0])?;
+        let label = Path::new(&cmd[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&cmd[0])
+            .to_string();
+        return Some((label, bin, cmd[1..].to_vec()));
+    }
+    let (label, bin, args): (&str, PathBuf, &[&str]) = match ext {
         "py" | "pyi" => {
-            if find_bin("ty").is_some() {
-                Some("ty")
-            } else if find_bin("basedpyright-langserver").is_some() {
-                Some("basedpyright")
-            } else if find_bin("pyright-langserver").is_some() {
-                Some("pyright")
-            } else if find_bin("uvx").is_some() {
-                Some("ty (uvx)")
+            if let Some(p) = find_bin_in(Some(root), "ty") {
+                ("ty", p, &["server"])
+            } else if let Some(p) = find_bin_in(Some(root), "basedpyright-langserver") {
+                ("basedpyright", p, &["--stdio"])
+            } else if let Some(p) = find_bin_in(Some(root), "pyright-langserver") {
+                ("pyright", p, &["--stdio"])
+            } else if let Some(p) = find_bin_in(Some(root), "pylsp") {
+                ("pylsp", p, &[])
+            } else if let Some(p) = find_bin("uvx") {
+                ("ty", p, &["--quiet", "ty", "server"])
             } else {
-                None
+                return None;
             }
         }
-        "rs" => find_bin("rust-analyzer").map(|_| "rust-analyzer"),
-        "go" => find_bin("gopls").map(|_| "gopls"),
-        "ts" | "tsx" | "js" | "jsx" => find_bin("typescript-language-server").map(|_| "tsserver"),
-        "c" | "h" | "cc" | "cpp" | "hpp" => find_bin("clangd").map(|_| "clangd"),
-        "lua" => find_bin("lua-language-server").map(|_| "lua-ls"),
-        _ => None,
-    }
+        "rs" => ("rust-analyzer", find_bin("rust-analyzer")?, &[]),
+        "go" => ("gopls", find_bin("gopls")?, &[]),
+        "ts" | "tsx" | "js" | "jsx" => (
+            "tsserver",
+            find_bin_in(Some(root), "typescript-language-server")?,
+            &["--stdio"],
+        ),
+        "c" | "h" | "cc" | "cpp" | "hpp" => ("clangd", find_bin("clangd")?, &[]),
+        "lua" => ("lua-ls", find_bin("lua-language-server")?, &[]),
+        "zig" => ("zls", find_bin("zls")?, &[]),
+        _ => return None,
+    };
+    Some((
+        label.to_string(),
+        bin,
+        args.iter().map(|s| (*s).to_string()).collect(),
+    ))
+}
+
+/// Name of the LSP server binary available for `ext`, if any.
+pub fn server_label_for(
+    root: &Path,
+    ext: &str,
+    overrides: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    resolve_server_cmd(root, ext, overrides).map(|(l, _, _)| l)
 }
 
 /// Run `ruff` and `ty` (or `uvx` fallback) on a Python file and return line diagnostics.
@@ -90,7 +143,7 @@ pub fn lint_python_file(path: &Path) -> Vec<Diagnostic> {
         ("ruff", vec!["check", "--quiet", "--output-format=concise", "--", &path_str]),
         ("ty", vec!["check", "--output-format=concise", &path_str]),
     ] {
-        if let Some(out) = run_pytool(tool, &args) {
+        if let Some(out) = run_pytool(tool, &args, path.parent()) {
             for line in out.lines() {
                 if let Some(d) = parse_concise_diag(line, tool) {
                     diags.push(d);
@@ -101,8 +154,8 @@ pub fn lint_python_file(path: &Path) -> Vec<Diagnostic> {
     diags
 }
 
-fn run_pytool(tool: &str, args: &[&str]) -> Option<String> {
-    if let Some(bin) = find_bin(tool) {
+fn run_pytool(tool: &str, args: &[&str], root: Option<&Path>) -> Option<String> {
+    if let Some(bin) = find_bin_in(root, tool) {
         if let Ok(out) = Command::new(bin)
             .args(args)
             .stdin(Stdio::null())
@@ -145,7 +198,7 @@ fn parse_concise_diag(line: &str, tool: &str) -> Option<Diagnostic> {
 
 /// Minimal stdio JSON-RPC client for Go to Definition.
 pub struct LspClient {
-    pub label: &'static str,
+    pub label: String,
     _child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     next_id: i64,
@@ -154,32 +207,12 @@ pub struct LspClient {
 }
 
 impl LspClient {
-    pub fn start_for(root: &Path, ext: &str) -> Option<Self> {
-        let (label, bin, args): (&'static str, PathBuf, Vec<&str>) = match ext {
-            "py" | "pyi" => {
-                if let Some(p) = find_bin("ty") {
-                    ("ty", p, vec!["server"])
-                } else if let Some(p) = find_bin("basedpyright-langserver") {
-                    ("basedpyright", p, vec!["--stdio"])
-                } else if let Some(p) = find_bin("pyright-langserver") {
-                    ("pyright", p, vec!["--stdio"])
-                } else if let Some(p) = find_bin("uvx") {
-                    ("ty", p, vec!["--quiet", "ty", "server"])
-                } else {
-                    return None;
-                }
-            }
-            "rs" => ("rust-analyzer", find_bin("rust-analyzer")?, vec![]),
-            "go" => ("gopls", find_bin("gopls")?, vec![]),
-            "ts" | "tsx" | "js" | "jsx" => (
-                "tsserver",
-                find_bin("typescript-language-server")?,
-                vec!["--stdio"],
-            ),
-            "c" | "h" | "cc" | "cpp" | "hpp" => ("clangd", find_bin("clangd")?, vec![]),
-            "lua" => ("lua-ls", find_bin("lua-language-server")?, vec![]),
-            _ => return None,
-        };
+    pub fn start_for(
+        root: &Path,
+        ext: &str,
+        overrides: &HashMap<String, Vec<String>>,
+    ) -> Option<Self> {
+        let (label, bin, args) = resolve_server_cmd(root, ext, overrides)?;
 
         let mut child = Command::new(bin)
             .args(&args)
@@ -287,7 +320,7 @@ impl LspClient {
                     }
                 }
             }),
-            Duration::from_secs(6),
+            Duration::from_secs(15),
         )?;
         client.notify("initialized", json!({}));
         Some(client)
@@ -456,24 +489,33 @@ pub fn find_symbol_definition(
         }
     }
 
-    // 2. Project-wide `rg` search
+    // 2. Project-wide `rg` search (prefer same file extension, skip docs/markdown)
     if let Some(rg) = find_bin("rg") {
+        let mut rg_args: Vec<String> = vec![
+            "--line-number".into(),
+            "--column".into(),
+            "--no-heading".into(),
+            "--color=never".into(),
+            "--max-count=10".into(),
+            "--glob".into(),
+            "!.git".into(),
+            "--glob".into(),
+            "!target".into(),
+            "--glob".into(),
+            "!node_modules".into(),
+            "--glob".into(),
+            "!*.md".into(),
+            "--glob".into(),
+            "!*.txt".into(),
+        ];
+        if let Some(ext) = cur_file.extension().and_then(|s| s.to_str()) {
+            rg_args.push("--glob".into());
+            rg_args.push(format!("*.{ext}"));
+        }
+        rg_args.push("-e".into());
+        rg_args.push(pattern.clone());
         if let Ok(out) = Command::new(rg)
-            .args([
-                "--line-number",
-                "--column",
-                "--no-heading",
-                "--color=never",
-                "--max-count=10",
-                "--glob",
-                "!.git",
-                "--glob",
-                "!target",
-                "--glob",
-                "!node_modules",
-                "-e",
-                &pattern,
-            ])
+            .args(&rg_args)
             .current_dir(root)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -582,5 +624,14 @@ mod tests {
             .expect("expected fallback definition for run_editor");
         assert!(loc.path.ends_with("src/editor.rs"), "got {:?}", loc.path);
         assert!(loc.line > 100);
+
+        // Verify extensible custom `lsp_servers` overrides
+        let mut overrides = HashMap::new();
+        overrides.insert("custom".to_string(), vec!["sh".to_string(), "-c".to_string()]);
+        let (lbl, bin, args) = resolve_server_cmd(root, "custom", &overrides)
+            .expect("expected custom LSP override to resolve");
+        assert_eq!(lbl, "sh");
+        assert!(bin.is_file());
+        assert_eq!(args, vec!["-c"]);
     }
 }

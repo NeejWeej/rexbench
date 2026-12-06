@@ -1,5 +1,6 @@
 //! Per-pane Unix domain socket IPC and lightweight state-directory helpers.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -152,6 +153,9 @@ pub struct Settings {
     pub soft_wrap: bool,
     #[serde(default)]
     pub trusted_workspaces: Vec<String>,
+    /// Optional custom LSP server commands keyed by file extension (e.g. `{"zig": ["zls"]}`).
+    #[serde(default)]
+    pub lsp_servers: HashMap<String, Vec<String>>,
 }
 
 impl Default for Settings {
@@ -162,6 +166,7 @@ impl Default for Settings {
             autosave: true,
             soft_wrap: false,
             trusted_workspaces: Vec::new(),
+            lsp_servers: HashMap::new(),
         }
     }
 }

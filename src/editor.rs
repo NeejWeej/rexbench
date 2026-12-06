@@ -1205,16 +1205,17 @@ impl EditorApp {
             || self.lsp_clients.contains_key(&ext)
             || self.lsp_starting.contains(&ext)
             || self.lsp_failed.contains(&ext)
-            || server_label_for(&ext).is_none()
+            || server_label_for(&self.root, &ext, &self.settings.lsp_servers).is_none()
         {
             return;
         }
         self.lsp_starting.insert(ext.clone());
         let root = self.root.clone();
+        let overrides = self.settings.lsp_servers.clone();
         let tx = self.lsp_tx.clone();
         let wake_fd = self.wake_fd;
         thread::spawn(move || {
-            let client = LspClient::start_for(&root, &ext);
+            let client = LspClient::start_for(&root, &ext, &overrides);
             let _ = tx.send((ext, client));
             unsafe {
                 let b = 1u8;

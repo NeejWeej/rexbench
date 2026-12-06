@@ -33,7 +33,7 @@ Works **both ways**:
   - Native rendered **Markdown** (`pulldown-cmark` headings, checkboxes, tables, highlighted code blocks) + inline **Kitty graphics images** in the exact same tabbed pane.
   - Unlimited **side-by-side editor splits** + one-click tab pop-out (`◫`).
   - Automatic **File History** snapshots with visual diff-and-restore.
-  - **Go to definition** (`F12`, right-click, `Cmd/Ctrl+Click`) via LSP (`ty`, `rust-analyzer`, `gopls`, `typescript-language-server`) with a lit clickable `◀ Back` pill, plus background Python `ruff`/`ty` diagnostics.
+  - **Go to definition** (`F12`, right-click, `Option/Ctrl/Cmd+Click`) via built-in LSP (`ty` / `basedpyright` / `pyright` / `uvx ty server` for Python, `rust-analyzer`, `gopls`, `typescript-language-server`, `clangd`, `lua-language-server`, `zls`, plus custom `lsp_servers` overrides in `~/.local/state/rexbench/settings.json` and an instant symbol fallback) with a lit clickable `◀ Back` pill, plus background Python `ruff`/`ty` diagnostics.
 - **Built-in floating modals**:
   - **Quick Open & Commands (`Cmd+Shift+O` / `Ctrl+P`)**: fuzzy file finder (`file.rs:42`), `> commands`, live preview.
   - **Project Search (`Cmd+Shift+F`)**: powered by `rg` (with pure-Rust fallback), clickable file-extension, Match case, Whole word, and Regex pills, plus `in:`/`not:` path globs.
