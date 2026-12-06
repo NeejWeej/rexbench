@@ -2,26 +2,14 @@
 
 *A mouse-first, VS Code/IntelliJ-style workbench and plugin for [Rex](https://superlogical.com). Not affiliated with Superlogical.*
 
+![Rexbench running on its own repository](docs/demo.svg)
+
 Built as a **single compiled Rust binary** with minimal dependencies (7 direct crates, no async runtime or heavy TUI framework) plus a native Rex Lua plugin (`lua/rexbench.lua`). No external TUI stack required — just Rex and `git` (plus optional `rg`, `lazygit`, and language servers).
 
 Works **both ways**:
 - **Wrap your current tab in-place**: press **Cmd+Shift+B** (or run `rexbench` / `rexbench here`) right inside any active terminal tab — your running shell moves cleanly into the bottom slot with the Sidebar on the left and Editor above it, without interrupting the running process. Press **Cmd+Shift+B** again to unwrap back to your full-screen terminal.
 - **On-demand sidebar in any Rex tab**: press **Cmd+Shift+E** to toggle just the git-colored project tree; click a file to open the editor above your terminal.
 - **Fresh workbench tab**: run `rexbench ~/my-project` (or `rexbench new`) to open a dedicated self-healing workbench tab (`Files | Editor / Terminal`).
-
-```text
-┌ Files ─────────────────────┬ Editor ────────────────────────────────┐
-│ Find  Search  Git   Split  │ main.rs ×  README.md ● ×  [Wrap] [Diff]│
-│ ▾ CHANGED (2)   Compare ▾  ├────────────────────────────────────────┤
-│   M  sidebar.rs     src/   │  1 │ fn main() {                       │
-│   ?  notes.md              │  2 │▌    println!("clean & simple");   │
-│ ▾ FILES · project          │  3 │ }                                 │
-│   ▾ src/                   │                                        │
-│     sidebar.rs         M   │  ✓ Saved 14:03:22 · src › main.rs      │
-│ ▸ COMMITS           All ▾  ├ Terminal ──────────────────────────────┤
-│ + New  History + Shell Help│ $                                      │
-└────────────────────────────┴────────────────────────────────────────┘
-```
 
 ## What it does
 

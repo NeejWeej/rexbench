@@ -1,0 +1,1262 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" viewBox="0 0 1110 646" width="1110" height="646" role="img" aria-label="Rexbench workbench demo running on its own repository">
+<defs>
+  <clipPath id="winClip">
+    <rect x="0" y="0" width="1110" height="646" rx="12" ry="12"/>
+  </clipPath>
+  <filter id="modalShadow" x="-15%" y="-15%" width="130%" height="140%">
+    <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.65"/>
+  </filter>
+  <style>
+    text {
+      font-family: 'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.2px;
+      white-space: pre;
+    }
+    text.ui {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+    }
+    .scene { opacity: 0; }
+    .s0 { animation: scene0 16.0s infinite; }
+    .s1 { animation: scene1 16.0s infinite; }
+    .s2 { animation: scene2 16.0s infinite; }
+    .s3 { animation: scene3 16.0s infinite; }
+    .progress {
+      transform-origin: 0px 0px;
+      animation: progressBar 16.0s linear infinite;
+    }
+@keyframes scene0 {
+  0%, 23.5% { opacity: 1; }
+  25.5%, 98.0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+@keyframes scene1 {
+  0%, 23.5% { opacity: 0; }
+  25.5%, 48.5% { opacity: 1; }
+  50.5%, 100% { opacity: 0; }
+}
+@keyframes scene2 {
+  0%, 48.5% { opacity: 0; }
+  50.5%, 73.5% { opacity: 1; }
+  75.5%, 100% { opacity: 0; }
+}
+@keyframes scene3 {
+  0%, 73.5% { opacity: 0; }
+  75.5%, 98.0% { opacity: 1; }
+  100% { opacity: 0; }
+}
+@keyframes progressBar {
+  0% { transform: scaleX(0); }
+  100% { transform: scaleX(1); }
+}
+  </style>
+</defs>
+<g clip-path="url(#winClip)">
+  <!-- Outer window background -->
+  <rect x="0" y="0" width="1110" height="646" fill="#1b1c1f"/>
+  <!-- Sidebar background band -->
+  <rect x="0" y="36" width="307.0" height="576" fill="#17181a"/>
+  <!-- Top titlebar -->
+  <rect x="0" y="0" width="1110" height="36" fill="#232427"/>
+  <line x1="0" y1="36" x2="1110" y2="36" stroke="#2f3137" stroke-width="1"/>
+  <!-- macOS traffic lights -->
+  <circle cx="20" cy="18" r="6" fill="#ff5f56"/>
+  <circle cx="40" cy="18" r="6" fill="#ffbd2e"/>
+  <circle cx="60" cy="18" r="6" fill="#27c93f"/>
+  <!-- Window title -->
+  <text class="ui" x="555.0" y="22" text-anchor="middle" fill="#c8ccd6" font-size="12.5" font-weight="600">rexbench — Rex</text>
+  <!-- Pane dividers -->
+  <line x1="307.0" y1="36" x2="307.0" y2="612" stroke="#2c2d30" stroke-width="1"/>
+  <line x1="307.0" y1="463.5" x2="1110" y2="463.5" stroke="#2c2d30" stroke-width="1"/>
+  <!-- Bottom caption bar -->
+  <rect x="0" y="612" width="1110" height="34" fill="#141518"/>
+  <line x1="0" y1="612" x2="1110" y2="612" stroke="#2a2c32" stroke-width="1"/>
+  <!-- Progress track -->
+  <rect x="0" y="643" width="1110" height="3" fill="#23252b"/>
+  <rect class="progress" x="0" y="643" width="1110" height="3" fill="#6ea8fe"/>
+  <!-- Animated scenes captured from live Rexbench panes -->
+<g class="scene s0">
+<rect x="14.0" y="44.0" width="285.0" height="561.0" fill="#17181a"/>
+<rect x="14.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="21.5" y="44.0" width="60.4" height="16.8" fill="#292a2d"/>
+<rect x="81.5" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="89.0" y="44.0" width="75.4" height="16.8" fill="#292a2d"/>
+<rect x="164.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="171.5" y="44.0" width="52.9" height="16.8" fill="#292a2d"/>
+<rect x="224.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="231.5" y="44.0" width="67.9" height="16.8" fill="#292a2d"/>
+<text x="29.0" y="56.7" fill="#96989e">◎ Find</text>
+<text x="96.5" y="56.7" fill="#96989e">≡ Search</text>
+<text x="179.0" y="56.7" fill="#96989e">◈ Git</text>
+<text x="239.0" y="56.7" fill="#96989e">◫ Split</text>
+<text x="14.0" y="73.2" fill="#2c2d30">──────────────────────────────────────</text>
+<rect x="14.0" y="77.0" width="187.9" height="16.8" fill="#232427"/>
+<rect x="201.5" y="77.0" width="82.9" height="16.8" fill="#292a2d"/>
+<rect x="284.0" y="77.0" width="7.9" height="16.8" fill="#232427"/>
+<text x="21.5" y="89.7" fill="#7aa2f7" font-weight="600">▾</text>
+<text x="36.5" y="89.7" fill="#eef0f6" font-weight="600">CHANGED (1)</text>
+<text x="209.0" y="89.7" fill="#96989e">Compare ▾</text>
+<text x="291.5" y="89.7" fill="#404246">┃</text>
+<text x="29.0" y="106.2" fill="#e07a6b" font-weight="600">??</text>
+<text x="51.5" y="106.2" fill="#e07a6b">demo.svg</text>
+<text x="126.5" y="106.2" fill="#717278">docs/</text>
+<text x="291.5" y="106.2" fill="#404246">┃</text>
+<rect x="14.0" y="110.0" width="277.9" height="16.8" fill="#232427"/>
+<text x="21.5" y="122.7" fill="#7aa2f7" font-weight="600">▾</text>
+<text x="36.5" y="122.7" fill="#eef0f6" font-weight="600">FILES · rexbench (main)</text>
+<text x="291.5" y="122.7" fill="#404246">┃</text>
+<text x="21.5" y="139.2" fill="#717278">▸</text>
+<text x="36.5" y="139.2" fill="#7aa2f7">▸ docs</text>
+<text x="291.5" y="139.2" fill="#404246">┃</text>
+<text x="21.5" y="155.7" fill="#717278">▸</text>
+<text x="36.5" y="155.7" fill="#7aa2f7">▸</text>
+<text x="51.5" y="155.7" fill="#d5d8e0">lua</text>
+<text x="291.5" y="155.7" fill="#404246">┃</text>
+<rect x="14.0" y="159.5" width="277.9" height="16.8" fill="#2c3446"/>
+<text x="21.5" y="172.2" fill="#717278">▾</text>
+<text x="36.5" y="172.2" fill="#7aa2f7">▾</text>
+<text x="51.5" y="172.2" fill="#eef0f6">src</text>
+<text x="291.5" y="172.2" fill="#404246">┃</text>
+<text x="21.5" y="188.7" fill="#2c2d30">│</text>
+<text x="44.0" y="188.7" fill="#de6b48">◆</text>
+<text x="59.0" y="188.7" fill="#d5d8e0">editor.rs</text>
+<text x="291.5" y="188.7" fill="#404246">┃</text>
+<text x="21.5" y="205.2" fill="#2c2d30">│</text>
+<text x="44.0" y="205.2" fill="#de6b48">◆</text>
+<text x="59.0" y="205.2" fill="#d5d8e0">fuzzy.rs</text>
+<text x="291.5" y="205.2" fill="#404246">┃</text>
+<text x="21.5" y="221.7" fill="#2c2d30">│</text>
+<text x="44.0" y="221.7" fill="#de6b48">◆</text>
+<text x="59.0" y="221.7" fill="#d5d8e0">git.rs</text>
+<text x="291.5" y="221.7" fill="#404246">┃</text>
+<text x="21.5" y="238.2" fill="#2c2d30">│</text>
+<text x="44.0" y="238.2" fill="#de6b48">◆</text>
+<text x="59.0" y="238.2" fill="#d5d8e0">guard.rs</text>
+<text x="291.5" y="238.2" fill="#404246">┃</text>
+<text x="21.5" y="254.7" fill="#2c2d30">│</text>
+<text x="44.0" y="254.7" fill="#de6b48">◆</text>
+<text x="59.0" y="254.7" fill="#d5d8e0">history.rs</text>
+<text x="291.5" y="254.7" fill="#404246">┃</text>
+<text x="21.5" y="271.2" fill="#2c2d30">│</text>
+<text x="44.0" y="271.2" fill="#de6b48">◆</text>
+<text x="59.0" y="271.2" fill="#d5d8e0">image.rs</text>
+<text x="291.5" y="271.2" fill="#404246">┃</text>
+<text x="21.5" y="287.7" fill="#2c2d30">│</text>
+<text x="44.0" y="287.7" fill="#de6b48">◆</text>
+<text x="59.0" y="287.7" fill="#d5d8e0">ipc.rs</text>
+<text x="291.5" y="287.7" fill="#404246">┃</text>
+<text x="21.5" y="304.2" fill="#2c2d30">│</text>
+<text x="44.0" y="304.2" fill="#de6b48">◆</text>
+<text x="59.0" y="304.2" fill="#d5d8e0">lsp.rs</text>
+<text x="291.5" y="304.2" fill="#404246">┃</text>
+<text x="21.5" y="320.7" fill="#2c2d30">│</text>
+<text x="44.0" y="320.7" fill="#de6b48">◆</text>
+<text x="59.0" y="320.7" fill="#d5d8e0">main.rs</text>
+<text x="291.5" y="320.7" fill="#404246">┃</text>
+<text x="21.5" y="337.2" fill="#2c2d30">│</text>
+<text x="44.0" y="337.2" fill="#de6b48">◆</text>
+<text x="59.0" y="337.2" fill="#d5d8e0">markdown.rs</text>
+<text x="291.5" y="337.2" fill="#404246">┃</text>
+<text x="21.5" y="353.7" fill="#2c2d30">│</text>
+<text x="44.0" y="353.7" fill="#de6b48">◆</text>
+<text x="59.0" y="353.7" fill="#d5d8e0">modals.rs</text>
+<text x="291.5" y="353.7" fill="#404246">┃</text>
+<text x="21.5" y="370.2" fill="#2c2d30">│</text>
+<text x="44.0" y="370.2" fill="#de6b48">◆</text>
+<text x="59.0" y="370.2" fill="#d5d8e0">rex.rs</text>
+<text x="291.5" y="370.2" fill="#404246">┃</text>
+<text x="21.5" y="386.7" fill="#2c2d30">│</text>
+<text x="44.0" y="386.7" fill="#de6b48">◆</text>
+<text x="59.0" y="386.7" fill="#d5d8e0">sidebar.rs</text>
+<text x="291.5" y="386.7" fill="#404246">┃</text>
+<text x="21.5" y="403.2" fill="#2c2d30">│</text>
+<text x="44.0" y="403.2" fill="#de6b48">◆</text>
+<text x="59.0" y="403.2" fill="#d5d8e0">syntax.rs</text>
+<text x="291.5" y="403.2" fill="#404246">┃</text>
+<text x="21.5" y="419.7" fill="#2c2d30">│</text>
+<text x="44.0" y="419.7" fill="#de6b48">◆</text>
+<text x="59.0" y="419.7" fill="#d5d8e0">term.rs</text>
+<text x="291.5" y="419.7" fill="#404246">┃</text>
+<text x="21.5" y="436.2" fill="#2c2d30">│</text>
+<text x="44.0" y="436.2" fill="#de6b48">◆</text>
+<text x="59.0" y="436.2" fill="#d5d8e0">theme.rs</text>
+<text x="291.5" y="436.2" fill="#404246">┃</text>
+<text x="21.5" y="452.7" fill="#717278">▸</text>
+<text x="36.5" y="452.7" fill="#7aa2f7">▸</text>
+<text x="51.5" y="452.7" fill="#7b7d54">target</text>
+<text x="111.5" y="452.7" fill="#7b7d54" font-weight="600">!!</text>
+<text x="291.5" y="452.7" fill="#404246">┃</text>
+<text x="36.5" y="469.2" fill="#e06c5a">◈</text>
+<text x="51.5" y="469.2" fill="#d5d8e0">.gitignore</text>
+<text x="291.5" y="469.2" fill="#404246">┃</text>
+<text x="36.5" y="485.7" fill="#6ea8d6">▪</text>
+<text x="51.5" y="485.7" fill="#d5d8e0">AGENTS.md</text>
+<text x="291.5" y="485.7" fill="#404246">┃</text>
+<text x="36.5" y="502.2" fill="#de6b48">◆</text>
+<text x="51.5" y="502.2" fill="#d5d8e0">Cargo.lock</text>
+<text x="291.5" y="502.2" fill="#404246">┃</text>
+<text x="36.5" y="518.7" fill="#de6b48">◆</text>
+<text x="51.5" y="518.7" fill="#d5d8e0">Cargo.toml</text>
+<text x="36.5" y="535.2" fill="#9ece6a">$</text>
+<text x="51.5" y="535.2" fill="#d5d8e0">install.sh</text>
+<text x="36.5" y="551.7" fill="#d4a72c">▪</text>
+<text x="51.5" y="551.7" fill="#d5d8e0">LICENSE</text>
+<text x="21.5" y="568.2" fill="#2c2d30">◂</text>
+<text x="29.0" y="568.2" fill="#404246">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</text>
+<text x="276.5" y="568.2" fill="#333438">─</text>
+<text x="284.0" y="568.2" fill="#96989e">▸</text>
+<text x="14.0" y="584.7" fill="#2c2d30">──────────────────────────────────────</text>
+<rect x="14.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="21.5" y="588.5" width="52.9" height="16.8" fill="#292a2d"/>
+<rect x="74.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="81.5" y="588.5" width="67.9" height="16.8" fill="#292a2d"/>
+<rect x="149.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="156.5" y="588.5" width="67.9" height="16.8" fill="#292a2d"/>
+<rect x="224.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="231.5" y="588.5" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="276.5" y="588.5" width="22.9" height="16.8" fill="#232427"/>
+<text x="29.0" y="601.2" fill="#96989e">+ New</text>
+<text x="89.0" y="601.2" fill="#96989e">History</text>
+<text x="164.0" y="601.2" fill="#96989e">+ Shell</text>
+<text x="239.0" y="601.2" fill="#96989e">Help</text>
+<rect x="316.0" y="44.0" width="780.0" height="412.5" fill="#1b1c1f"/>
+<rect x="316.0" y="44.0" width="247.9" height="16.8" fill="#232427"/>
+<rect x="653.5" y="44.0" width="307.9" height="16.8" fill="#232427"/>
+<rect x="961.0" y="44.0" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="1006.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="1013.5" y="44.0" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="1058.5" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="1066.0" y="44.0" width="22.9" height="16.8" fill="#292a2d"/>
+<rect x="1088.5" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<text x="323.5" y="56.7" fill="#717278">▪</text>
+<text x="338.5" y="56.7" fill="#717278">README.md</text>
+<text x="413.5" y="56.7" fill="#57585d">×</text>
+<text x="443.5" y="56.7" fill="#717278">◆</text>
+<text x="458.5" y="56.7" fill="#717278">sidebar.rs</text>
+<text x="541.0" y="56.7" fill="#57585d">×</text>
+<text x="563.5" y="56.7" fill="#7aa2f7">▎</text>
+<text x="571.0" y="56.7" fill="#de6b48">◆</text>
+<text x="586.0" y="56.7" fill="#eef0f6" font-weight="600">git.rs</text>
+<text x="638.5" y="56.7" fill="#96989e">×</text>
+<text x="968.5" y="56.7" fill="#96989e">Wrap</text>
+<text x="1021.0" y="56.7" fill="#96989e">Diff</text>
+<text x="1073.5" y="56.7" fill="#96989e">◫</text>
+<text x="338.5" y="73.2" fill="#57585d">2</text>
+<text x="361.0" y="73.2" fill="#6b7280" font-style="italic">//! in-memory line diff marks (`similar`), and interactive stage/unstage/discard/commit.</text>
+<text x="1088.5" y="73.2" fill="#404246">┃</text>
+<text x="338.5" y="89.7" fill="#57585d">3</text>
+<text x="338.5" y="106.2" fill="#57585d">4</text>
+<text x="361.0" y="106.2" fill="#bb9af7">use</text>
+<text x="391.0" y="106.2" fill="#d5d8e0">std::collections::{</text>
+<text x="533.5" y="106.2" fill="#2ac3de">HashMap</text>
+<text x="586.0" y="106.2" fill="#d5d8e0">,</text>
+<text x="601.0" y="106.2" fill="#2ac3de">HashSet</text>
+<text x="653.5" y="106.2" fill="#d5d8e0">};</text>
+<text x="338.5" y="122.7" fill="#57585d">5</text>
+<text x="361.0" y="122.7" fill="#bb9af7">use</text>
+<text x="391.0" y="122.7" fill="#d5d8e0">std::path::{</text>
+<text x="481.0" y="122.7" fill="#2ac3de">Path</text>
+<text x="511.0" y="122.7" fill="#d5d8e0">,</text>
+<text x="526.0" y="122.7" fill="#2ac3de">PathBuf</text>
+<text x="578.5" y="122.7" fill="#d5d8e0">};</text>
+<text x="338.5" y="139.2" fill="#57585d">6</text>
+<text x="361.0" y="139.2" fill="#bb9af7">use</text>
+<text x="391.0" y="139.2" fill="#d5d8e0">std::process::{</text>
+<text x="503.5" y="139.2" fill="#2ac3de">Command</text>
+<text x="556.0" y="139.2" fill="#d5d8e0">,</text>
+<text x="571.0" y="139.2" fill="#2ac3de">Stdio</text>
+<text x="608.5" y="139.2" fill="#d5d8e0">};</text>
+<text x="338.5" y="155.7" fill="#57585d">7</text>
+<text x="338.5" y="172.2" fill="#57585d">8</text>
+<text x="361.0" y="172.2" fill="#bb9af7">use</text>
+<text x="391.0" y="172.2" fill="#d5d8e0">similar::{</text>
+<text x="466.0" y="172.2" fill="#2ac3de">ChangeTag</text>
+<text x="533.5" y="172.2" fill="#d5d8e0">,</text>
+<text x="548.5" y="172.2" fill="#2ac3de">TextDiff</text>
+<text x="608.5" y="172.2" fill="#d5d8e0">};</text>
+<text x="338.5" y="188.7" fill="#57585d">9</text>
+<rect x="316.0" y="192.5" width="772.9" height="16.8" fill="#222326"/>
+<text x="331.0" y="205.2" fill="#96989e">10</text>
+<text x="361.0" y="205.2" fill="#e0af68">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</text>
+<text x="331.0" y="221.7" fill="#57585d">11</text>
+<text x="361.0" y="221.7" fill="#bb9af7">pub</text>
+<text x="391.0" y="221.7" fill="#bb9af7">enum</text>
+<text x="428.5" y="221.7" fill="#2ac3de">GitKind</text>
+<text x="488.5" y="221.7" fill="#d5d8e0">{</text>
+<text x="331.0" y="238.2" fill="#57585d">12</text>
+<text x="391.0" y="238.2" fill="#2ac3de">Added</text>
+<text x="428.5" y="238.2" fill="#d5d8e0">,</text>
+<text x="331.0" y="254.7" fill="#57585d">13</text>
+<text x="391.0" y="254.7" fill="#2ac3de">Modified</text>
+<text x="451.0" y="254.7" fill="#d5d8e0">,</text>
+<text x="331.0" y="271.2" fill="#57585d">14</text>
+<text x="391.0" y="271.2" fill="#2ac3de">Renamed</text>
+<text x="443.5" y="271.2" fill="#d5d8e0">,</text>
+<text x="331.0" y="287.7" fill="#57585d">15</text>
+<text x="391.0" y="287.7" fill="#2ac3de">Untracked</text>
+<text x="458.5" y="287.7" fill="#d5d8e0">,</text>
+<text x="331.0" y="304.2" fill="#57585d">16</text>
+<text x="391.0" y="304.2" fill="#2ac3de">Ignored</text>
+<text x="443.5" y="304.2" fill="#d5d8e0">,</text>
+<text x="331.0" y="320.7" fill="#57585d">17</text>
+<text x="391.0" y="320.7" fill="#2ac3de">Conflict</text>
+<text x="451.0" y="320.7" fill="#d5d8e0">,</text>
+<text x="331.0" y="337.2" fill="#57585d">18</text>
+<text x="391.0" y="337.2" fill="#2ac3de">Deleted</text>
+<text x="443.5" y="337.2" fill="#d5d8e0">,</text>
+<text x="331.0" y="353.7" fill="#57585d">19</text>
+<text x="391.0" y="353.7" fill="#2ac3de">DirtyDir</text>
+<text x="451.0" y="353.7" fill="#d5d8e0">,</text>
+<text x="331.0" y="370.2" fill="#57585d">20</text>
+<text x="361.0" y="370.2" fill="#d5d8e0">}</text>
+<text x="331.0" y="386.7" fill="#57585d">21</text>
+<text x="331.0" y="403.2" fill="#57585d">22</text>
+<text x="361.0" y="403.2" fill="#e0af68">#[derive(Debug, Clone, Default)]</text>
+<text x="331.0" y="419.7" fill="#57585d">23</text>
+<text x="361.0" y="419.7" fill="#bb9af7">pub</text>
+<text x="391.0" y="419.7" fill="#bb9af7">struct</text>
+<text x="443.5" y="419.7" fill="#2ac3de">GitStatus</text>
+<text x="518.5" y="419.7" fill="#d5d8e0">{</text>
+<text x="361.0" y="436.2" fill="#2c2d30">◂</text>
+<text x="368.5" y="436.2" fill="#404246">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</text>
+<text x="1013.5" y="436.2" fill="#333438">─────────</text>
+<text x="1081.0" y="436.2" fill="#96989e">▸</text>
+<rect x="316.0" y="440.0" width="780.4" height="16.8" fill="#232427"/>
+<text x="323.5" y="452.7" fill="#73c991">✓ Saved 04:23:56</text>
+<text x="451.0" y="452.7" fill="#717278">·</text>
+<text x="466.0" y="452.7" fill="#96989e">src › git.rs</text>
+<text x="833.5" y="452.7" fill="#717278">Ln 10, Col 1 · 4 sp · Rust · Def ✓</text>
+<rect x="316.0" y="471.5" width="780.0" height="132.0" fill="#1b1c1f"/>
+<text x="316.0" y="484.2" fill="#d5d8e0">$</text>
+<text x="331.0" y="484.2" fill="#d5d8e0">cargo test --offline -q</text>
+<text x="316.0" y="517.2" fill="#d5d8e0">running 20 tests</text>
+<text x="316.0" y="533.7" fill="#d5d8e0">....................</text>
+<text x="316.0" y="550.2" fill="#d5d8e0">test result:</text>
+<text x="413.5" y="550.2" fill="#d5d8e0">ok</text>
+<text x="428.5" y="550.2" fill="#d5d8e0">. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s</text>
+<text x="316.0" y="583.2" fill="#d5d8e0">$</text>
+<rect x="14" y="618" width="70" height="20" rx="10" fill="#2b3140"/>
+<text class="ui" x="49" y="634" text-anchor="middle" fill="#8bb4f8" font-size="11" font-weight="600">1 / 4</text>
+<text class="ui" x="96" y="634" fill="#d5d8e0" font-size="12" font-weight="500">Accordion sidebar (CHANGED / FILES / COMMITS), syntax-highlighted editor &amp; integrated shell</text>
+<text class="ui" x="1096" y="22" text-anchor="end" fill="#8b909e" font-size="11">Workbench</text>
+</g>
+<g class="scene s1">
+<rect x="14.0" y="44.0" width="285.0" height="561.0" fill="#17181a"/>
+<rect x="14.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="21.5" y="44.0" width="60.4" height="16.8" fill="#292a2d"/>
+<rect x="81.5" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="89.0" y="44.0" width="75.4" height="16.8" fill="#292a2d"/>
+<rect x="164.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="171.5" y="44.0" width="52.9" height="16.8" fill="#292a2d"/>
+<rect x="224.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="231.5" y="44.0" width="67.9" height="16.8" fill="#292a2d"/>
+<text x="29.0" y="56.7" fill="#96989e">◎ Find</text>
+<text x="96.5" y="56.7" fill="#96989e">≡ Search</text>
+<text x="179.0" y="56.7" fill="#96989e">◈ Git</text>
+<text x="239.0" y="56.7" fill="#96989e">◫ Split</text>
+<text x="14.0" y="73.2" fill="#2c2d30">──────────────────────────────────────</text>
+<rect x="14.0" y="77.0" width="187.9" height="16.8" fill="#232427"/>
+<rect x="201.5" y="77.0" width="82.9" height="16.8" fill="#292a2d"/>
+<rect x="284.0" y="77.0" width="7.9" height="16.8" fill="#232427"/>
+<text x="21.5" y="89.7" fill="#7aa2f7" font-weight="600">▾</text>
+<text x="36.5" y="89.7" fill="#eef0f6" font-weight="600">CHANGED (1)</text>
+<text x="209.0" y="89.7" fill="#96989e">Compare ▾</text>
+<text x="291.5" y="89.7" fill="#404246">┃</text>
+<text x="29.0" y="106.2" fill="#e07a6b" font-weight="600">??</text>
+<text x="51.5" y="106.2" fill="#e07a6b">demo.svg</text>
+<text x="126.5" y="106.2" fill="#717278">docs/</text>
+<text x="291.5" y="106.2" fill="#404246">┃</text>
+<rect x="14.0" y="110.0" width="277.9" height="16.8" fill="#232427"/>
+<text x="21.5" y="122.7" fill="#7aa2f7" font-weight="600">▾</text>
+<text x="36.5" y="122.7" fill="#eef0f6" font-weight="600">FILES · rexbench (main)</text>
+<text x="291.5" y="122.7" fill="#404246">┃</text>
+<text x="21.5" y="139.2" fill="#717278">▸</text>
+<text x="36.5" y="139.2" fill="#7aa2f7">▸ docs</text>
+<text x="291.5" y="139.2" fill="#404246">┃</text>
+<text x="21.5" y="155.7" fill="#717278">▸</text>
+<text x="36.5" y="155.7" fill="#7aa2f7">▸</text>
+<text x="51.5" y="155.7" fill="#d5d8e0">lua</text>
+<text x="291.5" y="155.7" fill="#404246">┃</text>
+<rect x="14.0" y="159.5" width="277.9" height="16.8" fill="#2c3446"/>
+<text x="21.5" y="172.2" fill="#717278">▾</text>
+<text x="36.5" y="172.2" fill="#7aa2f7">▾</text>
+<text x="51.5" y="172.2" fill="#eef0f6">src</text>
+<text x="291.5" y="172.2" fill="#404246">┃</text>
+<text x="21.5" y="188.7" fill="#2c2d30">│</text>
+<text x="44.0" y="188.7" fill="#de6b48">◆</text>
+<text x="59.0" y="188.7" fill="#d5d8e0">editor.rs</text>
+<text x="291.5" y="188.7" fill="#404246">┃</text>
+<text x="21.5" y="205.2" fill="#2c2d30">│</text>
+<text x="44.0" y="205.2" fill="#de6b48">◆</text>
+<text x="59.0" y="205.2" fill="#d5d8e0">fuzzy.rs</text>
+<text x="291.5" y="205.2" fill="#404246">┃</text>
+<text x="21.5" y="221.7" fill="#2c2d30">│</text>
+<text x="44.0" y="221.7" fill="#de6b48">◆</text>
+<text x="59.0" y="221.7" fill="#d5d8e0">git.rs</text>
+<text x="291.5" y="221.7" fill="#404246">┃</text>
+<text x="21.5" y="238.2" fill="#2c2d30">│</text>
+<text x="44.0" y="238.2" fill="#de6b48">◆</text>
+<text x="59.0" y="238.2" fill="#d5d8e0">guard.rs</text>
+<text x="291.5" y="238.2" fill="#404246">┃</text>
+<text x="21.5" y="254.7" fill="#2c2d30">│</text>
+<text x="44.0" y="254.7" fill="#de6b48">◆</text>
+<text x="59.0" y="254.7" fill="#d5d8e0">history.rs</text>
+<text x="291.5" y="254.7" fill="#404246">┃</text>
+<text x="21.5" y="271.2" fill="#2c2d30">│</text>
+<text x="44.0" y="271.2" fill="#de6b48">◆</text>
+<text x="59.0" y="271.2" fill="#d5d8e0">image.rs</text>
+<text x="291.5" y="271.2" fill="#404246">┃</text>
+<text x="21.5" y="287.7" fill="#2c2d30">│</text>
+<text x="44.0" y="287.7" fill="#de6b48">◆</text>
+<text x="59.0" y="287.7" fill="#d5d8e0">ipc.rs</text>
+<text x="291.5" y="287.7" fill="#404246">┃</text>
+<text x="21.5" y="304.2" fill="#2c2d30">│</text>
+<text x="44.0" y="304.2" fill="#de6b48">◆</text>
+<text x="59.0" y="304.2" fill="#d5d8e0">lsp.rs</text>
+<text x="291.5" y="304.2" fill="#404246">┃</text>
+<text x="21.5" y="320.7" fill="#2c2d30">│</text>
+<text x="44.0" y="320.7" fill="#de6b48">◆</text>
+<text x="59.0" y="320.7" fill="#d5d8e0">main.rs</text>
+<text x="291.5" y="320.7" fill="#404246">┃</text>
+<text x="21.5" y="337.2" fill="#2c2d30">│</text>
+<text x="44.0" y="337.2" fill="#de6b48">◆</text>
+<text x="59.0" y="337.2" fill="#d5d8e0">markdown.rs</text>
+<text x="291.5" y="337.2" fill="#404246">┃</text>
+<text x="21.5" y="353.7" fill="#2c2d30">│</text>
+<text x="44.0" y="353.7" fill="#de6b48">◆</text>
+<text x="59.0" y="353.7" fill="#d5d8e0">modals.rs</text>
+<text x="291.5" y="353.7" fill="#404246">┃</text>
+<text x="21.5" y="370.2" fill="#2c2d30">│</text>
+<text x="44.0" y="370.2" fill="#de6b48">◆</text>
+<text x="59.0" y="370.2" fill="#d5d8e0">rex.rs</text>
+<text x="291.5" y="370.2" fill="#404246">┃</text>
+<text x="21.5" y="386.7" fill="#2c2d30">│</text>
+<text x="44.0" y="386.7" fill="#de6b48">◆</text>
+<text x="59.0" y="386.7" fill="#d5d8e0">sidebar.rs</text>
+<text x="291.5" y="386.7" fill="#404246">┃</text>
+<text x="21.5" y="403.2" fill="#2c2d30">│</text>
+<text x="44.0" y="403.2" fill="#de6b48">◆</text>
+<text x="59.0" y="403.2" fill="#d5d8e0">syntax.rs</text>
+<text x="291.5" y="403.2" fill="#404246">┃</text>
+<text x="21.5" y="419.7" fill="#2c2d30">│</text>
+<text x="44.0" y="419.7" fill="#de6b48">◆</text>
+<text x="59.0" y="419.7" fill="#d5d8e0">term.rs</text>
+<text x="291.5" y="419.7" fill="#404246">┃</text>
+<text x="21.5" y="436.2" fill="#2c2d30">│</text>
+<text x="44.0" y="436.2" fill="#de6b48">◆</text>
+<text x="59.0" y="436.2" fill="#d5d8e0">theme.rs</text>
+<text x="291.5" y="436.2" fill="#404246">┃</text>
+<text x="21.5" y="452.7" fill="#717278">▸</text>
+<text x="36.5" y="452.7" fill="#7aa2f7">▸</text>
+<text x="51.5" y="452.7" fill="#7b7d54">target</text>
+<text x="111.5" y="452.7" fill="#7b7d54" font-weight="600">!!</text>
+<text x="291.5" y="452.7" fill="#404246">┃</text>
+<text x="36.5" y="469.2" fill="#e06c5a">◈</text>
+<text x="51.5" y="469.2" fill="#d5d8e0">.gitignore</text>
+<text x="291.5" y="469.2" fill="#404246">┃</text>
+<text x="36.5" y="485.7" fill="#6ea8d6">▪</text>
+<text x="51.5" y="485.7" fill="#d5d8e0">AGENTS.md</text>
+<text x="291.5" y="485.7" fill="#404246">┃</text>
+<text x="36.5" y="502.2" fill="#de6b48">◆</text>
+<text x="51.5" y="502.2" fill="#d5d8e0">Cargo.lock</text>
+<text x="291.5" y="502.2" fill="#404246">┃</text>
+<text x="36.5" y="518.7" fill="#de6b48">◆</text>
+<text x="51.5" y="518.7" fill="#d5d8e0">Cargo.toml</text>
+<text x="36.5" y="535.2" fill="#9ece6a">$</text>
+<text x="51.5" y="535.2" fill="#d5d8e0">install.sh</text>
+<text x="36.5" y="551.7" fill="#d4a72c">▪</text>
+<text x="51.5" y="551.7" fill="#d5d8e0">LICENSE</text>
+<text x="21.5" y="568.2" fill="#2c2d30">◂</text>
+<text x="29.0" y="568.2" fill="#404246">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</text>
+<text x="276.5" y="568.2" fill="#333438">─</text>
+<text x="284.0" y="568.2" fill="#96989e">▸</text>
+<text x="14.0" y="584.7" fill="#2c2d30">──────────────────────────────────────</text>
+<rect x="14.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="21.5" y="588.5" width="52.9" height="16.8" fill="#292a2d"/>
+<rect x="74.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="81.5" y="588.5" width="67.9" height="16.8" fill="#292a2d"/>
+<rect x="149.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="156.5" y="588.5" width="67.9" height="16.8" fill="#292a2d"/>
+<rect x="224.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="231.5" y="588.5" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="276.5" y="588.5" width="22.9" height="16.8" fill="#232427"/>
+<text x="29.0" y="601.2" fill="#96989e">+ New</text>
+<text x="89.0" y="601.2" fill="#96989e">History</text>
+<text x="164.0" y="601.2" fill="#96989e">+ Shell</text>
+<text x="239.0" y="601.2" fill="#96989e">Help</text>
+<rect x="316.0" y="44.0" width="780.0" height="412.5" fill="#1b1c1f"/>
+<rect x="316.0" y="44.0" width="247.9" height="16.8" fill="#232427"/>
+<rect x="653.5" y="44.0" width="307.9" height="16.8" fill="#232427"/>
+<rect x="961.0" y="44.0" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="1006.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="1013.5" y="44.0" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="1058.5" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="1066.0" y="44.0" width="22.9" height="16.8" fill="#292a2d"/>
+<rect x="1088.5" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<text x="323.5" y="56.7" fill="#717278">▪</text>
+<text x="338.5" y="56.7" fill="#717278">README.md</text>
+<text x="413.5" y="56.7" fill="#57585d">×</text>
+<text x="443.5" y="56.7" fill="#717278">◆</text>
+<text x="458.5" y="56.7" fill="#717278">sidebar.rs</text>
+<text x="541.0" y="56.7" fill="#57585d">×</text>
+<text x="563.5" y="56.7" fill="#7aa2f7">▎</text>
+<text x="571.0" y="56.7" fill="#de6b48">◆</text>
+<text x="586.0" y="56.7" fill="#eef0f6" font-weight="600">git.rs</text>
+<text x="638.5" y="56.7" fill="#96989e">×</text>
+<text x="968.5" y="56.7" fill="#96989e">Wrap</text>
+<text x="1021.0" y="56.7" fill="#96989e">Diff</text>
+<text x="1073.5" y="56.7" fill="#96989e">◫</text>
+<text x="323.5" y="73.2" fill="#57585d">120</text>
+<text x="323.5" y="89.7" fill="#57585d">121</text>
+<text x="421.0" y="89.7" fill="#bb9af7">let</text>
+<text x="451.0" y="89.7" fill="#bb9af7">mut</text>
+<text x="481.0" y="89.7" fill="#d5d8e0">files =</text>
+<text x="541.0" y="89.7" fill="#2ac3de">HashMap</text>
+<text x="593.5" y="89.7" fill="#d5d8e0">::</text>
+<text x="608.5" y="89.7" fill="#7aa2f7">new</text>
+<text x="631.0" y="89.7" fill="#d5d8e0">();</text>
+<text x="323.5" y="106.2" fill="#57585d">122</text>
+<text x="421.0" y="106.2" fill="#bb9af7">let</text>
+<text x="451.0" y="106.2" fill="#bb9af7">mut</text>
+<text x="481.0" y="106.2" fill="#d5d8e0">dirs =</text>
+<text x="533.5" y="106.2" fill="#2ac3de">HashMap</text>
+<text x="586.0" y="106.2" fill="#d5d8e0">::</text>
+<text x="601.0" y="106.2" fill="#7aa2f7">new</text>
+<text x="623.5" y="106.2" fill="#d5d8e0">();</text>
+<text x="323.5" y="122.7" fill="#57585d">123</text>
+<text x="421.0" y="122.7" fill="#bb9af7">let</text>
+<text x="451.0" y="122.7" fill="#bb9af7">mut</text>
+<text x="481.0" y="122.7" fill="#d5d8e0">dirty_dirs =</text>
+<text x="578.5" y="122.7" fill="#2ac3de">HashSet</text>
+<text x="631.0" y="122.7" fill="#d5d8e0">::</text>
+<text x="646.0" y="122.7" fill="#7aa2f7">new</text>
+<text x="668.5" y="122.7" fill="#d5d8e0">();</text>
+<text x="1088.5" y="122.7" fill="#404246">┃</text>
+<text x="323.5" y="139.2" fill="#57585d">124</text>
+<text x="323.5" y="155.7" fill="#57585d">125</text>
+<text x="421.0" y="155.7" fill="#bb9af7">for</text>
+<text x="451.0" y="155.7" fill="#d5d8e0">(raw_path, xy)</text>
+<text x="563.5" y="155.7" fill="#bb9af7">in</text>
+<text x="586.0" y="155.7" fill="#d5d8e0">entries {</text>
+<text x="323.5" y="172.2" fill="#57585d">126</text>
+<text x="451.0" y="172.2" fill="#bb9af7">let</text>
+<text x="481.0" y="172.2" fill="#7aa2f7">Some</text>
+<text x="511.0" y="172.2" fill="#d5d8e0">(rel) = raw_path.</text>
+<text x="638.5" y="172.2" fill="#7aa2f7">strip_prefix</text>
+<text x="728.5" y="172.2" fill="#d5d8e0">(&amp;prefix)</text>
+<text x="803.5" y="172.2" fill="#bb9af7">else</text>
+<text x="841.0" y="172.2" fill="#d5d8e0">{</text>
+<text x="323.5" y="188.7" fill="#57585d">127</text>
+<text x="481.0" y="188.7" fill="#bb9af7">continue</text>
+<text x="541.0" y="188.7" fill="#d5d8e0">;</text>
+<text x="323.5" y="205.2" fill="#57585d">128</text>
+<text x="451.0" y="205.2" fill="#d5d8e0">};</text>
+<text x="323.5" y="221.7" fill="#57585d">129</text>
+<text x="451.0" y="221.7" fill="#bb9af7">if</text>
+<text x="473.5" y="221.7" fill="#d5d8e0">rel.</text>
+<text x="503.5" y="221.7" fill="#7aa2f7">is_empty</text>
+<text x="563.5" y="221.7" fill="#d5d8e0">() {</text>
+<text x="323.5" y="238.2" fill="#57585d">130</text>
+<text x="481.0" y="238.2" fill="#bb9af7">continue</text>
+<text x="541.0" y="238.2" fill="#d5d8e0">;</text>
+<text x="323.5" y="254.7" fill="#57585d">131</text>
+<text x="451.0" y="254.7" fill="#d5d8e0">}</text>
+<text x="323.5" y="271.2" fill="#57585d">132</text>
+<text x="451.0" y="271.2" fill="#bb9af7">let</text>
+<text x="481.0" y="271.2" fill="#d5d8e0">kind =</text>
+<text x="533.5" y="271.2" fill="#7aa2f7">classify</text>
+<text x="593.5" y="271.2" fill="#d5d8e0">(&amp;xy);</text>
+<text x="323.5" y="287.7" fill="#57585d">133</text>
+<text x="451.0" y="287.7" fill="#bb9af7">if</text>
+<text x="473.5" y="287.7" fill="#bb9af7">let</text>
+<text x="503.5" y="287.7" fill="#7aa2f7">Some</text>
+<text x="533.5" y="287.7" fill="#d5d8e0">(d) = rel.</text>
+<text x="608.5" y="287.7" fill="#7aa2f7">strip_suffix</text>
+<text x="698.5" y="287.7" fill="#d5d8e0">(</text>
+<text x="706.0" y="287.7" fill="#9ece6a">'/'</text>
+<text x="728.5" y="287.7" fill="#d5d8e0">) {</text>
+<text x="323.5" y="304.2" fill="#57585d">134</text>
+<text x="481.0" y="304.2" fill="#d5d8e0">dirs.</text>
+<text x="518.5" y="304.2" fill="#7aa2f7">insert</text>
+<text x="563.5" y="304.2" fill="#d5d8e0">(d.</text>
+<text x="586.0" y="304.2" fill="#7aa2f7">to_string</text>
+<text x="653.5" y="304.2" fill="#d5d8e0">(), (kind, xy));</text>
+<rect x="563.5" y="308.0" width="52.9" height="16.8" fill="#564835"/>
+<text x="323.5" y="320.7" fill="#57585d">135</text>
+<text x="481.0" y="320.7" fill="#bb9af7">if</text>
+<text x="503.5" y="320.7" fill="#d5d8e0">kind !=</text>
+<text x="563.5" y="320.7" fill="#2ac3de">GitKind</text>
+<text x="616.0" y="320.7" fill="#d5d8e0">::</text>
+<text x="631.0" y="320.7" fill="#2ac3de">Ignored</text>
+<text x="691.0" y="320.7" fill="#d5d8e0">{</text>
+<text x="323.5" y="337.2" fill="#57585d">136</text>
+<text x="511.0" y="337.2" fill="#7aa2f7">mark_ancestors</text>
+<text x="616.0" y="337.2" fill="#d5d8e0">(d, &amp;</text>
+<text x="653.5" y="337.2" fill="#bb9af7">mut</text>
+<text x="683.5" y="337.2" fill="#d5d8e0">dirty_dirs);</text>
+<text x="323.5" y="353.7" fill="#57585d">137</text>
+<text x="481.0" y="353.7" fill="#d5d8e0">}</text>
+<text x="323.5" y="370.2" fill="#57585d">138</text>
+<text x="451.0" y="370.2" fill="#d5d8e0">}</text>
+<text x="466.0" y="370.2" fill="#bb9af7">else</text>
+<text x="503.5" y="370.2" fill="#d5d8e0">{</text>
+<text x="323.5" y="386.7" fill="#57585d">139</text>
+<text x="481.0" y="386.7" fill="#d5d8e0">files.</text>
+<text x="526.0" y="386.7" fill="#7aa2f7">insert</text>
+<text x="571.0" y="386.7" fill="#d5d8e0">(rel.</text>
+<text x="608.5" y="386.7" fill="#7aa2f7">to_string</text>
+<text x="676.0" y="386.7" fill="#d5d8e0">(), (kind, xy));</text>
+<rect x="316.0" y="390.5" width="247.9" height="16.8" fill="#222326"/>
+<rect x="563.5" y="390.5" width="52.9" height="16.8" fill="#36425b"/>
+<rect x="616.0" y="390.5" width="472.9" height="16.8" fill="#222326"/>
+<text x="323.5" y="403.2" fill="#96989e">140</text>
+<text x="481.0" y="403.2" fill="#bb9af7">if</text>
+<text x="503.5" y="403.2" fill="#d5d8e0">kind !=</text>
+<text x="563.5" y="403.2" fill="#2ac3de">GitKind</text>
+<text x="616.0" y="403.2" fill="#d5d8e0">::</text>
+<text x="631.0" y="403.2" fill="#2ac3de">Ignored</text>
+<text x="691.0" y="403.2" fill="#d5d8e0">{</text>
+<text x="361.0" y="419.7" fill="#2c2d30">◂</text>
+<text x="368.5" y="419.7" fill="#404246">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</text>
+<text x="1013.5" y="419.7" fill="#333438">─────────</text>
+<text x="1081.0" y="419.7" fill="#96989e">▸</text>
+<rect x="316.0" y="423.5" width="45.4" height="16.8" fill="#232427"/>
+<rect x="608.5" y="423.5" width="45.4" height="16.8" fill="#232427"/>
+<rect x="653.5" y="423.5" width="22.9" height="16.8" fill="#292a2d"/>
+<rect x="676.0" y="423.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="683.5" y="423.5" width="22.9" height="16.8" fill="#292a2d"/>
+<rect x="706.0" y="423.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="713.5" y="423.5" width="30.4" height="16.8" fill="#292a2d"/>
+<rect x="743.5" y="423.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="751.0" y="423.5" width="82.9" height="16.8" fill="#7aa2f7"/>
+<rect x="833.5" y="423.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="841.0" y="423.5" width="22.9" height="16.8" fill="#292a2d"/>
+<rect x="863.5" y="423.5" width="232.9" height="16.8" fill="#232427"/>
+<text x="323.5" y="436.2" fill="#7aa2f7" font-weight="600">Find</text>
+<text x="368.5" y="436.2" fill="#eef0f6">GitKind▏</text>
+<text x="616.0" y="436.2" fill="#717278">5/17</text>
+<text x="661.0" y="436.2" fill="#96989e">▲</text>
+<text x="691.0" y="436.2" fill="#96989e">▼</text>
+<text x="721.0" y="436.2" fill="#96989e">Aa</text>
+<text x="758.5" y="436.2" fill="#13151a" font-weight="600">Replace ▴</text>
+<text x="848.5" y="436.2" fill="#96989e">×</text>
+<text x="871.0" y="436.2" fill="#717278">Tab switch · Esc</text>
+<rect x="316.0" y="440.0" width="45.4" height="16.8" fill="#232427"/>
+<rect x="361.0" y="440.0" width="247.9" height="16.8" fill="#292a2d"/>
+<rect x="608.5" y="440.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="616.0" y="440.0" width="67.9" height="16.8" fill="#7aa2f7"/>
+<rect x="683.5" y="440.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="691.0" y="440.0" width="97.9" height="16.8" fill="#292a2d"/>
+<rect x="788.5" y="440.0" width="307.9" height="16.8" fill="#232427"/>
+<text x="323.5" y="452.7" fill="#7aa2f7" font-weight="600">Repl</text>
+<text x="623.5" y="452.7" fill="#13151a" font-weight="600">Replace</text>
+<text x="698.5" y="452.7" fill="#96989e">Replace All</text>
+<rect x="316.0" y="471.5" width="780.0" height="132.0" fill="#1b1c1f"/>
+<text x="316.0" y="484.2" fill="#d5d8e0">$</text>
+<text x="331.0" y="484.2" fill="#d5d8e0">cargo test --offline -q</text>
+<text x="316.0" y="517.2" fill="#d5d8e0">running 20 tests</text>
+<text x="316.0" y="533.7" fill="#d5d8e0">....................</text>
+<text x="316.0" y="550.2" fill="#d5d8e0">test result:</text>
+<text x="413.5" y="550.2" fill="#d5d8e0">ok</text>
+<text x="428.5" y="550.2" fill="#d5d8e0">. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s</text>
+<text x="316.0" y="583.2" fill="#d5d8e0">$</text>
+<rect x="14" y="618" width="70" height="20" rx="10" fill="#2b3140"/>
+<text class="ui" x="49" y="634" text-anchor="middle" fill="#8bb4f8" font-size="11" font-weight="600">2 / 4</text>
+<text class="ui" x="96" y="634" fill="#d5d8e0" font-size="12" font-weight="500">Inline Find &amp; Replace (Cmd+H) with live match counter and one-click Replace pills</text>
+<text class="ui" x="1096" y="22" text-anchor="end" fill="#8b909e" font-size="11">Find &amp; Replace</text>
+</g>
+<g class="scene s2">
+<rect x="14.0" y="44.0" width="285.0" height="561.0" fill="#17181a"/>
+<rect x="14.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="21.5" y="44.0" width="60.4" height="16.8" fill="#292a2d"/>
+<rect x="81.5" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="89.0" y="44.0" width="75.4" height="16.8" fill="#292a2d"/>
+<rect x="164.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="171.5" y="44.0" width="52.9" height="16.8" fill="#292a2d"/>
+<rect x="224.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="231.5" y="44.0" width="67.9" height="16.8" fill="#292a2d"/>
+<text x="29.0" y="56.7" fill="#96989e">◎ Find</text>
+<text x="96.5" y="56.7" fill="#96989e">≡ Search</text>
+<text x="179.0" y="56.7" fill="#96989e">◈ Git</text>
+<text x="239.0" y="56.7" fill="#96989e">◫ Split</text>
+<text x="14.0" y="73.2" fill="#2c2d30">──────────────────────────────────────</text>
+<rect x="14.0" y="77.0" width="187.9" height="16.8" fill="#232427"/>
+<rect x="201.5" y="77.0" width="82.9" height="16.8" fill="#292a2d"/>
+<rect x="284.0" y="77.0" width="7.9" height="16.8" fill="#232427"/>
+<text x="21.5" y="89.7" fill="#7aa2f7" font-weight="600">▾</text>
+<text x="36.5" y="89.7" fill="#eef0f6" font-weight="600">CHANGED (1)</text>
+<text x="209.0" y="89.7" fill="#96989e">Compare ▾</text>
+<text x="291.5" y="89.7" fill="#404246">┃</text>
+<text x="29.0" y="106.2" fill="#e07a6b" font-weight="600">??</text>
+<text x="51.5" y="106.2" fill="#e07a6b">demo.svg</text>
+<text x="126.5" y="106.2" fill="#717278">docs/</text>
+<text x="291.5" y="106.2" fill="#404246">┃</text>
+<rect x="14.0" y="110.0" width="277.9" height="16.8" fill="#232427"/>
+<text x="21.5" y="122.7" fill="#7aa2f7" font-weight="600">▾</text>
+<text x="36.5" y="122.7" fill="#eef0f6" font-weight="600">FILES · rexbench (main)</text>
+<text x="291.5" y="122.7" fill="#404246">┃</text>
+<text x="21.5" y="139.2" fill="#717278">▸</text>
+<text x="36.5" y="139.2" fill="#7aa2f7">▸ docs</text>
+<text x="291.5" y="139.2" fill="#404246">┃</text>
+<text x="21.5" y="155.7" fill="#717278">▸</text>
+<text x="36.5" y="155.7" fill="#7aa2f7">▸</text>
+<text x="51.5" y="155.7" fill="#d5d8e0">lua</text>
+<text x="291.5" y="155.7" fill="#404246">┃</text>
+<rect x="14.0" y="159.5" width="277.9" height="16.8" fill="#2c3446"/>
+<text x="21.5" y="172.2" fill="#717278">▾</text>
+<text x="36.5" y="172.2" fill="#7aa2f7">▾</text>
+<text x="51.5" y="172.2" fill="#eef0f6">src</text>
+<text x="291.5" y="172.2" fill="#404246">┃</text>
+<text x="21.5" y="188.7" fill="#2c2d30">│</text>
+<text x="44.0" y="188.7" fill="#de6b48">◆</text>
+<text x="59.0" y="188.7" fill="#d5d8e0">editor.rs</text>
+<text x="291.5" y="188.7" fill="#404246">┃</text>
+<text x="21.5" y="205.2" fill="#2c2d30">│</text>
+<text x="44.0" y="205.2" fill="#de6b48">◆</text>
+<text x="59.0" y="205.2" fill="#d5d8e0">fuzzy.rs</text>
+<text x="291.5" y="205.2" fill="#404246">┃</text>
+<text x="21.5" y="221.7" fill="#2c2d30">│</text>
+<text x="44.0" y="221.7" fill="#de6b48">◆</text>
+<text x="59.0" y="221.7" fill="#d5d8e0">git.rs</text>
+<text x="291.5" y="221.7" fill="#404246">┃</text>
+<text x="21.5" y="238.2" fill="#2c2d30">│</text>
+<text x="44.0" y="238.2" fill="#de6b48">◆</text>
+<text x="59.0" y="238.2" fill="#d5d8e0">guard.rs</text>
+<text x="291.5" y="238.2" fill="#404246">┃</text>
+<text x="21.5" y="254.7" fill="#2c2d30">│</text>
+<text x="44.0" y="254.7" fill="#de6b48">◆</text>
+<text x="59.0" y="254.7" fill="#d5d8e0">history.rs</text>
+<text x="291.5" y="254.7" fill="#404246">┃</text>
+<text x="21.5" y="271.2" fill="#2c2d30">│</text>
+<text x="44.0" y="271.2" fill="#de6b48">◆</text>
+<text x="59.0" y="271.2" fill="#d5d8e0">image.rs</text>
+<text x="291.5" y="271.2" fill="#404246">┃</text>
+<text x="21.5" y="287.7" fill="#2c2d30">│</text>
+<text x="44.0" y="287.7" fill="#de6b48">◆</text>
+<text x="59.0" y="287.7" fill="#d5d8e0">ipc.rs</text>
+<text x="291.5" y="287.7" fill="#404246">┃</text>
+<text x="21.5" y="304.2" fill="#2c2d30">│</text>
+<text x="44.0" y="304.2" fill="#de6b48">◆</text>
+<text x="59.0" y="304.2" fill="#d5d8e0">lsp.rs</text>
+<text x="291.5" y="304.2" fill="#404246">┃</text>
+<text x="21.5" y="320.7" fill="#2c2d30">│</text>
+<text x="44.0" y="320.7" fill="#de6b48">◆</text>
+<text x="59.0" y="320.7" fill="#d5d8e0">main.rs</text>
+<text x="291.5" y="320.7" fill="#404246">┃</text>
+<text x="21.5" y="337.2" fill="#2c2d30">│</text>
+<text x="44.0" y="337.2" fill="#de6b48">◆</text>
+<text x="59.0" y="337.2" fill="#d5d8e0">markdown.rs</text>
+<text x="291.5" y="337.2" fill="#404246">┃</text>
+<text x="21.5" y="353.7" fill="#2c2d30">│</text>
+<text x="44.0" y="353.7" fill="#de6b48">◆</text>
+<text x="59.0" y="353.7" fill="#d5d8e0">modals.rs</text>
+<text x="291.5" y="353.7" fill="#404246">┃</text>
+<text x="21.5" y="370.2" fill="#2c2d30">│</text>
+<text x="44.0" y="370.2" fill="#de6b48">◆</text>
+<text x="59.0" y="370.2" fill="#d5d8e0">rex.rs</text>
+<text x="291.5" y="370.2" fill="#404246">┃</text>
+<text x="21.5" y="386.7" fill="#2c2d30">│</text>
+<text x="44.0" y="386.7" fill="#de6b48">◆</text>
+<text x="59.0" y="386.7" fill="#d5d8e0">sidebar.rs</text>
+<text x="291.5" y="386.7" fill="#404246">┃</text>
+<text x="21.5" y="403.2" fill="#2c2d30">│</text>
+<text x="44.0" y="403.2" fill="#de6b48">◆</text>
+<text x="59.0" y="403.2" fill="#d5d8e0">syntax.rs</text>
+<text x="291.5" y="403.2" fill="#404246">┃</text>
+<text x="21.5" y="419.7" fill="#2c2d30">│</text>
+<text x="44.0" y="419.7" fill="#de6b48">◆</text>
+<text x="59.0" y="419.7" fill="#d5d8e0">term.rs</text>
+<text x="291.5" y="419.7" fill="#404246">┃</text>
+<text x="21.5" y="436.2" fill="#2c2d30">│</text>
+<text x="44.0" y="436.2" fill="#de6b48">◆</text>
+<text x="59.0" y="436.2" fill="#d5d8e0">theme.rs</text>
+<text x="291.5" y="436.2" fill="#404246">┃</text>
+<text x="21.5" y="452.7" fill="#717278">▸</text>
+<text x="36.5" y="452.7" fill="#7aa2f7">▸</text>
+<text x="51.5" y="452.7" fill="#7b7d54">target</text>
+<text x="111.5" y="452.7" fill="#7b7d54" font-weight="600">!!</text>
+<text x="291.5" y="452.7" fill="#404246">┃</text>
+<text x="36.5" y="469.2" fill="#e06c5a">◈</text>
+<text x="51.5" y="469.2" fill="#d5d8e0">.gitignore</text>
+<text x="291.5" y="469.2" fill="#404246">┃</text>
+<text x="36.5" y="485.7" fill="#6ea8d6">▪</text>
+<text x="51.5" y="485.7" fill="#d5d8e0">AGENTS.md</text>
+<text x="291.5" y="485.7" fill="#404246">┃</text>
+<text x="36.5" y="502.2" fill="#de6b48">◆</text>
+<text x="51.5" y="502.2" fill="#d5d8e0">Cargo.lock</text>
+<text x="291.5" y="502.2" fill="#404246">┃</text>
+<text x="36.5" y="518.7" fill="#de6b48">◆</text>
+<text x="51.5" y="518.7" fill="#d5d8e0">Cargo.toml</text>
+<text x="36.5" y="535.2" fill="#9ece6a">$</text>
+<text x="51.5" y="535.2" fill="#d5d8e0">install.sh</text>
+<text x="36.5" y="551.7" fill="#d4a72c">▪</text>
+<text x="51.5" y="551.7" fill="#d5d8e0">LICENSE</text>
+<text x="21.5" y="568.2" fill="#2c2d30">◂</text>
+<text x="29.0" y="568.2" fill="#404246">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</text>
+<text x="276.5" y="568.2" fill="#333438">─</text>
+<text x="284.0" y="568.2" fill="#96989e">▸</text>
+<text x="14.0" y="584.7" fill="#2c2d30">──────────────────────────────────────</text>
+<rect x="14.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="21.5" y="588.5" width="52.9" height="16.8" fill="#292a2d"/>
+<rect x="74.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="81.5" y="588.5" width="67.9" height="16.8" fill="#292a2d"/>
+<rect x="149.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="156.5" y="588.5" width="67.9" height="16.8" fill="#292a2d"/>
+<rect x="224.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="231.5" y="588.5" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="276.5" y="588.5" width="22.9" height="16.8" fill="#232427"/>
+<text x="29.0" y="601.2" fill="#96989e">+ New</text>
+<text x="89.0" y="601.2" fill="#96989e">History</text>
+<text x="164.0" y="601.2" fill="#96989e">+ Shell</text>
+<text x="239.0" y="601.2" fill="#96989e">Help</text>
+<rect x="316.0" y="44.0" width="780.0" height="412.5" fill="#1b1c1f"/>
+<rect x="316.0" y="44.0" width="247.9" height="16.8" fill="#232427"/>
+<rect x="653.5" y="44.0" width="307.9" height="16.8" fill="#232427"/>
+<rect x="961.0" y="44.0" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="1006.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="1013.5" y="44.0" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="1058.5" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="1066.0" y="44.0" width="22.9" height="16.8" fill="#292a2d"/>
+<rect x="1088.5" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<text x="323.5" y="56.7" fill="#717278">▪</text>
+<text x="338.5" y="56.7" fill="#717278">README.md</text>
+<text x="413.5" y="56.7" fill="#57585d">×</text>
+<text x="443.5" y="56.7" fill="#717278">◆</text>
+<text x="458.5" y="56.7" fill="#717278">sidebar.rs</text>
+<text x="541.0" y="56.7" fill="#57585d">×</text>
+<text x="563.5" y="56.7" fill="#7aa2f7">▎</text>
+<text x="571.0" y="56.7" fill="#de6b48">◆</text>
+<text x="586.0" y="56.7" fill="#eef0f6" font-weight="600">git.rs</text>
+<text x="638.5" y="56.7" fill="#96989e">×</text>
+<text x="968.5" y="56.7" fill="#96989e">Wrap</text>
+<text x="1021.0" y="56.7" fill="#96989e">Diff</text>
+<text x="1073.5" y="56.7" fill="#96989e">◫</text>
+<text x="338.5" y="73.2" fill="#57585d">2</text>
+<text x="361.0" y="73.2" fill="#6b7280" font-style="italic">//! in-memory line diff marks (`similar`), and interactive stage/unstage/discard/commit.</text>
+<text x="1088.5" y="73.2" fill="#404246">┃</text>
+<text x="338.5" y="89.7" fill="#57585d">3</text>
+<text x="338.5" y="106.2" fill="#57585d">4</text>
+<text x="361.0" y="106.2" fill="#bb9af7">use</text>
+<text x="391.0" y="106.2" fill="#d5d8e0">std::collections::{</text>
+<text x="533.5" y="106.2" fill="#2ac3de">HashMap</text>
+<text x="586.0" y="106.2" fill="#d5d8e0">,</text>
+<text x="601.0" y="106.2" fill="#2ac3de">HashSet</text>
+<text x="653.5" y="106.2" fill="#d5d8e0">};</text>
+<text x="338.5" y="122.7" fill="#57585d">5</text>
+<text x="361.0" y="122.7" fill="#bb9af7">use</text>
+<text x="391.0" y="122.7" fill="#d5d8e0">std::path::{</text>
+<text x="481.0" y="122.7" fill="#2ac3de">Path</text>
+<text x="511.0" y="122.7" fill="#d5d8e0">,</text>
+<text x="526.0" y="122.7" fill="#2ac3de">PathBuf</text>
+<text x="578.5" y="122.7" fill="#d5d8e0">};</text>
+<text x="338.5" y="139.2" fill="#57585d">6</text>
+<text x="361.0" y="139.2" fill="#bb9af7">use</text>
+<text x="391.0" y="139.2" fill="#d5d8e0">std::process::{</text>
+<text x="503.5" y="139.2" fill="#2ac3de">Command</text>
+<text x="556.0" y="139.2" fill="#d5d8e0">,</text>
+<text x="571.0" y="139.2" fill="#2ac3de">Stdio</text>
+<text x="608.5" y="139.2" fill="#d5d8e0">};</text>
+<text x="338.5" y="155.7" fill="#57585d">7</text>
+<text x="338.5" y="172.2" fill="#57585d">8</text>
+<text x="361.0" y="172.2" fill="#bb9af7">use</text>
+<text x="391.0" y="172.2" fill="#d5d8e0">similar::{</text>
+<text x="466.0" y="172.2" fill="#2ac3de">ChangeTag</text>
+<text x="533.5" y="172.2" fill="#d5d8e0">,</text>
+<text x="548.5" y="172.2" fill="#2ac3de">TextDiff</text>
+<text x="608.5" y="172.2" fill="#d5d8e0">};</text>
+<text x="338.5" y="188.7" fill="#57585d">9</text>
+<rect x="316.0" y="192.5" width="772.9" height="16.8" fill="#222326"/>
+<text x="331.0" y="205.2" fill="#96989e">10</text>
+<text x="361.0" y="205.2" fill="#e0af68">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</text>
+<text x="331.0" y="221.7" fill="#57585d">11</text>
+<text x="361.0" y="221.7" fill="#bb9af7">pub</text>
+<text x="391.0" y="221.7" fill="#bb9af7">enum</text>
+<text x="428.5" y="221.7" fill="#2ac3de">GitKind</text>
+<text x="488.5" y="221.7" fill="#d5d8e0">{</text>
+<text x="331.0" y="238.2" fill="#57585d">12</text>
+<text x="391.0" y="238.2" fill="#2ac3de">Added</text>
+<text x="428.5" y="238.2" fill="#d5d8e0">,</text>
+<text x="331.0" y="254.7" fill="#57585d">13</text>
+<text x="391.0" y="254.7" fill="#2ac3de">Modified</text>
+<text x="451.0" y="254.7" fill="#d5d8e0">,</text>
+<text x="331.0" y="271.2" fill="#57585d">14</text>
+<text x="391.0" y="271.2" fill="#2ac3de">Renamed</text>
+<text x="443.5" y="271.2" fill="#d5d8e0">,</text>
+<text x="331.0" y="287.7" fill="#57585d">15</text>
+<text x="391.0" y="287.7" fill="#2ac3de">Untracked</text>
+<text x="458.5" y="287.7" fill="#d5d8e0">,</text>
+<text x="331.0" y="304.2" fill="#57585d">16</text>
+<text x="391.0" y="304.2" fill="#2ac3de">Ignored</text>
+<text x="443.5" y="304.2" fill="#d5d8e0">,</text>
+<text x="331.0" y="320.7" fill="#57585d">17</text>
+<text x="391.0" y="320.7" fill="#2ac3de">Conflict</text>
+<text x="451.0" y="320.7" fill="#d5d8e0">,</text>
+<text x="331.0" y="337.2" fill="#57585d">18</text>
+<text x="391.0" y="337.2" fill="#2ac3de">Deleted</text>
+<text x="443.5" y="337.2" fill="#d5d8e0">,</text>
+<text x="331.0" y="353.7" fill="#57585d">19</text>
+<text x="391.0" y="353.7" fill="#2ac3de">DirtyDir</text>
+<text x="451.0" y="353.7" fill="#d5d8e0">,</text>
+<text x="331.0" y="370.2" fill="#57585d">20</text>
+<text x="361.0" y="370.2" fill="#d5d8e0">}</text>
+<text x="331.0" y="386.7" fill="#57585d">21</text>
+<text x="331.0" y="403.2" fill="#57585d">22</text>
+<text x="361.0" y="403.2" fill="#e0af68">#[derive(Debug, Clone, Default)]</text>
+<text x="331.0" y="419.7" fill="#57585d">23</text>
+<text x="361.0" y="419.7" fill="#bb9af7">pub</text>
+<text x="391.0" y="419.7" fill="#bb9af7">struct</text>
+<text x="443.5" y="419.7" fill="#2ac3de">GitStatus</text>
+<text x="518.5" y="419.7" fill="#d5d8e0">{</text>
+<text x="361.0" y="436.2" fill="#2c2d30">◂</text>
+<text x="368.5" y="436.2" fill="#404246">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</text>
+<text x="1013.5" y="436.2" fill="#333438">─────────</text>
+<text x="1081.0" y="436.2" fill="#96989e">▸</text>
+<rect x="316.0" y="440.0" width="780.4" height="16.8" fill="#232427"/>
+<text x="323.5" y="452.7" fill="#73c991">✓ Saved 04:23:56</text>
+<text x="451.0" y="452.7" fill="#717278">·</text>
+<text x="466.0" y="452.7" fill="#96989e">src › git.rs</text>
+<text x="833.5" y="452.7" fill="#717278">Ln 10, Col 1 · 4 sp · Rust · Def ✓</text>
+<rect x="316.0" y="471.5" width="780.0" height="132.0" fill="#1b1c1f"/>
+<text x="316.0" y="484.2" fill="#d5d8e0">$</text>
+<text x="331.0" y="484.2" fill="#d5d8e0">cargo test --offline -q</text>
+<text x="316.0" y="517.2" fill="#d5d8e0">running 20 tests</text>
+<text x="316.0" y="533.7" fill="#d5d8e0">....................</text>
+<text x="316.0" y="550.2" fill="#d5d8e0">test result:</text>
+<text x="413.5" y="550.2" fill="#d5d8e0">ok</text>
+<text x="428.5" y="550.2" fill="#d5d8e0">. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s</text>
+<text x="316.0" y="583.2" fill="#d5d8e0">$</text>
+<rect x="1" y="36" width="1108" height="576" fill="#0a0b0d" fill-opacity="0.48"/>
+<rect x="237.0" y="84.0" width="646.0" height="329.5" rx="10" fill="#17181a" stroke="#454954" stroke-width="1.2" filter="url(#modalShadow)"/>
+<rect x="245.0" y="92.0" width="630.0" height="313.5" fill="#1b1c1f"/>
+<rect x="245.0" y="92.0" width="630.4" height="16.8" fill="#232427"/>
+<text x="252.5" y="104.7" fill="#7aa2f7" font-weight="600">≡ Search:</text>
+<text x="327.5" y="104.7" fill="#eef0f6" font-weight="600">trusted_workspaces</text>
+<text x="462.5" y="104.7" fill="#7aa2f7">▏</text>
+<text x="800.0" y="104.7" fill="#717278">6 matches</text>
+<rect x="245.0" y="108.5" width="60.4" height="16.8" fill="#232427"/>
+<rect x="305.0" y="108.5" width="37.9" height="16.8" fill="#7aa2f7"/>
+<rect x="342.5" y="108.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="350.0" y="108.5" width="37.9" height="16.8" fill="#292a2d"/>
+<rect x="387.5" y="108.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="395.0" y="108.5" width="37.9" height="16.8" fill="#292a2d"/>
+<rect x="432.5" y="108.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="440.0" y="108.5" width="37.9" height="16.8" fill="#292a2d"/>
+<rect x="477.5" y="108.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="485.0" y="108.5" width="52.9" height="16.8" fill="#292a2d"/>
+<rect x="537.5" y="108.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="545.0" y="108.5" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="590.0" y="108.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="597.5" y="108.5" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="642.5" y="108.5" width="232.9" height="16.8" fill="#232427"/>
+<text x="252.5" y="121.2" fill="#717278">Files:</text>
+<text x="312.5" y="121.2" fill="#13151a" font-weight="600">All</text>
+<text x="357.5" y="121.2" fill="#d5d8e0">.rs</text>
+<text x="402.5" y="121.2" fill="#d5d8e0">.md</text>
+<text x="447.5" y="121.2" fill="#d5d8e0">.sh</text>
+<text x="492.5" y="121.2" fill="#d5d8e0">.lock</text>
+<text x="552.5" y="121.2" fill="#d5d8e0">.lua</text>
+<text x="605.0" y="121.2" fill="#d5d8e0">.svg</text>
+<rect x="245.0" y="125.0" width="75.4" height="16.8" fill="#232427"/>
+<rect x="320.0" y="125.0" width="112.9" height="16.8" fill="#292a2d"/>
+<rect x="432.5" y="125.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="440.0" y="125.0" width="112.9" height="16.8" fill="#292a2d"/>
+<rect x="552.5" y="125.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="560.0" y="125.0" width="75.4" height="16.8" fill="#292a2d"/>
+<rect x="635.0" y="125.0" width="240.4" height="16.8" fill="#232427"/>
+<text x="252.5" y="137.7" fill="#717278">Options:</text>
+<text x="327.5" y="137.7" fill="#d5d8e0">Aa Match case</text>
+<text x="447.5" y="137.7" fill="#d5d8e0">ab Whole word</text>
+<text x="567.5" y="137.7" fill="#d5d8e0">.* Regex</text>
+<text x="245.0" y="154.2" fill="#333438">────────────────────────────────────────────────────────────────────────────────────</text>
+<text x="260.0" y="170.7" fill="#57585d">153 │</text>
+<text x="335.0" y="170.7" fill="#bb9af7">pub</text>
+<text x="365.0" y="170.7" fill="#d5d8e0">soft_wrap: bool,</text>
+<text x="260.0" y="187.2" fill="#57585d">154 │</text>
+<text x="335.0" y="187.2" fill="#e0af68">#[serde(default)]</text>
+<rect x="245.0" y="191.0" width="630.4" height="16.8" fill="#564835"/>
+<text x="260.0" y="203.7" fill="#eef0f6">155 │</text>
+<text x="335.0" y="203.7" fill="#bb9af7">pub</text>
+<text x="365.0" y="203.7" fill="#d5d8e0">trusted_workspaces:</text>
+<text x="515.0" y="203.7" fill="#2ac3de">Vec</text>
+<text x="537.5" y="203.7" fill="#d5d8e0">&lt;</text>
+<text x="545.0" y="203.7" fill="#2ac3de">String</text>
+<text x="590.0" y="203.7" fill="#d5d8e0">&gt;,</text>
+<text x="260.0" y="220.2" fill="#57585d">156 │</text>
+<text x="335.0" y="220.2" fill="#6b7280" font-style="italic">/// Optional custom LSP server commands keyed by file extension (e.g. `{</text>
+<text x="260.0" y="236.7" fill="#57585d">157 │</text>
+<text x="335.0" y="236.7" fill="#e0af68">#[serde(default)]</text>
+<text x="245.0" y="253.2" fill="#333438">────────────────────────────────────────────────────────────────────────────────────</text>
+<text x="260.0" y="269.7" fill="#7aa2f7" font-weight="600">docs/HISTORY.md:72</text>
+<text x="410.0" y="269.7" fill="#d5d8e0">- Added VS Code-style Workspace Trust (`trusted_workspaces` …</text>
+<rect x="245.0" y="273.5" width="630.4" height="16.8" fill="#2c3446"/>
+<text x="245.0" y="286.2" fill="#7aa2f7">▌</text>
+<text x="260.0" y="286.2" fill="#7aa2f7" font-weight="600">src/ipc.rs:155</text>
+<text x="380.0" y="286.2" fill="#d5d8e0">pub trusted_workspaces: Vec&lt;String&gt;,</text>
+<text x="260.0" y="302.7" fill="#7aa2f7" font-weight="600">src/ipc.rs:168</text>
+<text x="380.0" y="302.7" fill="#d5d8e0">trusted_workspaces: Vec::new(),</text>
+<text x="260.0" y="319.2" fill="#7aa2f7" font-weight="600">src/ipc.rs:177</text>
+<text x="380.0" y="319.2" fill="#d5d8e0">self.trusted_workspaces.iter().any(|t| {</text>
+<text x="260.0" y="335.7" fill="#7aa2f7" font-weight="600">src/ipc.rs:186</text>
+<text x="380.0" y="335.7" fill="#d5d8e0">if !self.trusted_workspaces.contains(&amp;s) {</text>
+<text x="260.0" y="352.2" fill="#7aa2f7" font-weight="600">src/ipc.rs:187</text>
+<text x="380.0" y="352.2" fill="#d5d8e0">self.trusted_workspaces.push(s);</text>
+<rect x="245.0" y="389.0" width="630.4" height="16.8" fill="#232427"/>
+<text x="252.5" y="401.7" fill="#717278">Click pills above to filter · Enter or click match to jump · Esc closes</text>
+<rect x="14" y="618" width="70" height="20" rx="10" fill="#2b3140"/>
+<text class="ui" x="49" y="634" text-anchor="middle" fill="#8bb4f8" font-size="11" font-weight="600">3 / 4</text>
+<text class="ui" x="96" y="634" fill="#d5d8e0" font-size="12" font-weight="500">Project-wide Search (Cmd+Shift+F) with ripgrep results &amp; live preview in a floating layer</text>
+<text class="ui" x="1096" y="22" text-anchor="end" fill="#8b909e" font-size="11">Project Search</text>
+</g>
+<g class="scene s3">
+<rect x="14.0" y="44.0" width="285.0" height="561.0" fill="#17181a"/>
+<rect x="14.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="21.5" y="44.0" width="60.4" height="16.8" fill="#292a2d"/>
+<rect x="81.5" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="89.0" y="44.0" width="75.4" height="16.8" fill="#292a2d"/>
+<rect x="164.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="171.5" y="44.0" width="52.9" height="16.8" fill="#292a2d"/>
+<rect x="224.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="231.5" y="44.0" width="67.9" height="16.8" fill="#292a2d"/>
+<text x="29.0" y="56.7" fill="#96989e">◎ Find</text>
+<text x="96.5" y="56.7" fill="#96989e">≡ Search</text>
+<text x="179.0" y="56.7" fill="#96989e">◈ Git</text>
+<text x="239.0" y="56.7" fill="#96989e">◫ Split</text>
+<text x="14.0" y="73.2" fill="#2c2d30">──────────────────────────────────────</text>
+<rect x="14.0" y="77.0" width="187.9" height="16.8" fill="#232427"/>
+<rect x="201.5" y="77.0" width="82.9" height="16.8" fill="#292a2d"/>
+<rect x="284.0" y="77.0" width="7.9" height="16.8" fill="#232427"/>
+<text x="21.5" y="89.7" fill="#7aa2f7" font-weight="600">▾</text>
+<text x="36.5" y="89.7" fill="#eef0f6" font-weight="600">CHANGED (1)</text>
+<text x="209.0" y="89.7" fill="#96989e">Compare ▾</text>
+<text x="291.5" y="89.7" fill="#404246">┃</text>
+<text x="29.0" y="106.2" fill="#e07a6b" font-weight="600">??</text>
+<text x="51.5" y="106.2" fill="#e07a6b">demo.svg</text>
+<text x="126.5" y="106.2" fill="#717278">docs/</text>
+<text x="291.5" y="106.2" fill="#404246">┃</text>
+<rect x="14.0" y="110.0" width="277.9" height="16.8" fill="#232427"/>
+<text x="21.5" y="122.7" fill="#7aa2f7" font-weight="600">▾</text>
+<text x="36.5" y="122.7" fill="#eef0f6" font-weight="600">FILES · rexbench (main)</text>
+<text x="291.5" y="122.7" fill="#404246">┃</text>
+<text x="21.5" y="139.2" fill="#717278">▸</text>
+<text x="36.5" y="139.2" fill="#7aa2f7">▸ docs</text>
+<text x="291.5" y="139.2" fill="#404246">┃</text>
+<text x="21.5" y="155.7" fill="#717278">▸</text>
+<text x="36.5" y="155.7" fill="#7aa2f7">▸</text>
+<text x="51.5" y="155.7" fill="#d5d8e0">lua</text>
+<text x="291.5" y="155.7" fill="#404246">┃</text>
+<rect x="14.0" y="159.5" width="277.9" height="16.8" fill="#2c3446"/>
+<text x="21.5" y="172.2" fill="#717278">▾</text>
+<text x="36.5" y="172.2" fill="#7aa2f7">▾</text>
+<text x="51.5" y="172.2" fill="#eef0f6">src</text>
+<text x="291.5" y="172.2" fill="#404246">┃</text>
+<text x="21.5" y="188.7" fill="#2c2d30">│</text>
+<text x="44.0" y="188.7" fill="#de6b48">◆</text>
+<text x="59.0" y="188.7" fill="#d5d8e0">editor.rs</text>
+<text x="291.5" y="188.7" fill="#404246">┃</text>
+<text x="21.5" y="205.2" fill="#2c2d30">│</text>
+<text x="44.0" y="205.2" fill="#de6b48">◆</text>
+<text x="59.0" y="205.2" fill="#d5d8e0">fuzzy.rs</text>
+<text x="291.5" y="205.2" fill="#404246">┃</text>
+<text x="21.5" y="221.7" fill="#2c2d30">│</text>
+<text x="44.0" y="221.7" fill="#de6b48">◆</text>
+<text x="59.0" y="221.7" fill="#d5d8e0">git.rs</text>
+<text x="291.5" y="221.7" fill="#404246">┃</text>
+<text x="21.5" y="238.2" fill="#2c2d30">│</text>
+<text x="44.0" y="238.2" fill="#de6b48">◆</text>
+<text x="59.0" y="238.2" fill="#d5d8e0">guard.rs</text>
+<text x="291.5" y="238.2" fill="#404246">┃</text>
+<text x="21.5" y="254.7" fill="#2c2d30">│</text>
+<text x="44.0" y="254.7" fill="#de6b48">◆</text>
+<text x="59.0" y="254.7" fill="#d5d8e0">history.rs</text>
+<text x="291.5" y="254.7" fill="#404246">┃</text>
+<text x="21.5" y="271.2" fill="#2c2d30">│</text>
+<text x="44.0" y="271.2" fill="#de6b48">◆</text>
+<text x="59.0" y="271.2" fill="#d5d8e0">image.rs</text>
+<text x="291.5" y="271.2" fill="#404246">┃</text>
+<text x="21.5" y="287.7" fill="#2c2d30">│</text>
+<text x="44.0" y="287.7" fill="#de6b48">◆</text>
+<text x="59.0" y="287.7" fill="#d5d8e0">ipc.rs</text>
+<text x="291.5" y="287.7" fill="#404246">┃</text>
+<text x="21.5" y="304.2" fill="#2c2d30">│</text>
+<text x="44.0" y="304.2" fill="#de6b48">◆</text>
+<text x="59.0" y="304.2" fill="#d5d8e0">lsp.rs</text>
+<text x="291.5" y="304.2" fill="#404246">┃</text>
+<text x="21.5" y="320.7" fill="#2c2d30">│</text>
+<text x="44.0" y="320.7" fill="#de6b48">◆</text>
+<text x="59.0" y="320.7" fill="#d5d8e0">main.rs</text>
+<text x="291.5" y="320.7" fill="#404246">┃</text>
+<text x="21.5" y="337.2" fill="#2c2d30">│</text>
+<text x="44.0" y="337.2" fill="#de6b48">◆</text>
+<text x="59.0" y="337.2" fill="#d5d8e0">markdown.rs</text>
+<text x="291.5" y="337.2" fill="#404246">┃</text>
+<text x="21.5" y="353.7" fill="#2c2d30">│</text>
+<text x="44.0" y="353.7" fill="#de6b48">◆</text>
+<text x="59.0" y="353.7" fill="#d5d8e0">modals.rs</text>
+<text x="291.5" y="353.7" fill="#404246">┃</text>
+<text x="21.5" y="370.2" fill="#2c2d30">│</text>
+<text x="44.0" y="370.2" fill="#de6b48">◆</text>
+<text x="59.0" y="370.2" fill="#d5d8e0">rex.rs</text>
+<text x="291.5" y="370.2" fill="#404246">┃</text>
+<text x="21.5" y="386.7" fill="#2c2d30">│</text>
+<text x="44.0" y="386.7" fill="#de6b48">◆</text>
+<text x="59.0" y="386.7" fill="#d5d8e0">sidebar.rs</text>
+<text x="291.5" y="386.7" fill="#404246">┃</text>
+<text x="21.5" y="403.2" fill="#2c2d30">│</text>
+<text x="44.0" y="403.2" fill="#de6b48">◆</text>
+<text x="59.0" y="403.2" fill="#d5d8e0">syntax.rs</text>
+<text x="291.5" y="403.2" fill="#404246">┃</text>
+<text x="21.5" y="419.7" fill="#2c2d30">│</text>
+<text x="44.0" y="419.7" fill="#de6b48">◆</text>
+<text x="59.0" y="419.7" fill="#d5d8e0">term.rs</text>
+<text x="291.5" y="419.7" fill="#404246">┃</text>
+<text x="21.5" y="436.2" fill="#2c2d30">│</text>
+<text x="44.0" y="436.2" fill="#de6b48">◆</text>
+<text x="59.0" y="436.2" fill="#d5d8e0">theme.rs</text>
+<text x="291.5" y="436.2" fill="#404246">┃</text>
+<text x="21.5" y="452.7" fill="#717278">▸</text>
+<text x="36.5" y="452.7" fill="#7aa2f7">▸</text>
+<text x="51.5" y="452.7" fill="#7b7d54">target</text>
+<text x="111.5" y="452.7" fill="#7b7d54" font-weight="600">!!</text>
+<text x="291.5" y="452.7" fill="#404246">┃</text>
+<text x="36.5" y="469.2" fill="#e06c5a">◈</text>
+<text x="51.5" y="469.2" fill="#d5d8e0">.gitignore</text>
+<text x="291.5" y="469.2" fill="#404246">┃</text>
+<text x="36.5" y="485.7" fill="#6ea8d6">▪</text>
+<text x="51.5" y="485.7" fill="#d5d8e0">AGENTS.md</text>
+<text x="291.5" y="485.7" fill="#404246">┃</text>
+<text x="36.5" y="502.2" fill="#de6b48">◆</text>
+<text x="51.5" y="502.2" fill="#d5d8e0">Cargo.lock</text>
+<text x="291.5" y="502.2" fill="#404246">┃</text>
+<text x="36.5" y="518.7" fill="#de6b48">◆</text>
+<text x="51.5" y="518.7" fill="#d5d8e0">Cargo.toml</text>
+<text x="36.5" y="535.2" fill="#9ece6a">$</text>
+<text x="51.5" y="535.2" fill="#d5d8e0">install.sh</text>
+<text x="36.5" y="551.7" fill="#d4a72c">▪</text>
+<text x="51.5" y="551.7" fill="#d5d8e0">LICENSE</text>
+<text x="21.5" y="568.2" fill="#2c2d30">◂</text>
+<text x="29.0" y="568.2" fill="#404246">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</text>
+<text x="276.5" y="568.2" fill="#333438">─</text>
+<text x="284.0" y="568.2" fill="#96989e">▸</text>
+<text x="14.0" y="584.7" fill="#2c2d30">──────────────────────────────────────</text>
+<rect x="14.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="21.5" y="588.5" width="52.9" height="16.8" fill="#292a2d"/>
+<rect x="74.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="81.5" y="588.5" width="67.9" height="16.8" fill="#292a2d"/>
+<rect x="149.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="156.5" y="588.5" width="67.9" height="16.8" fill="#292a2d"/>
+<rect x="224.0" y="588.5" width="7.9" height="16.8" fill="#232427"/>
+<rect x="231.5" y="588.5" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="276.5" y="588.5" width="22.9" height="16.8" fill="#232427"/>
+<text x="29.0" y="601.2" fill="#96989e">+ New</text>
+<text x="89.0" y="601.2" fill="#96989e">History</text>
+<text x="164.0" y="601.2" fill="#96989e">+ Shell</text>
+<text x="239.0" y="601.2" fill="#96989e">Help</text>
+<rect x="316.0" y="44.0" width="780.0" height="412.5" fill="#1b1c1f"/>
+<rect x="428.5" y="44.0" width="532.9" height="16.8" fill="#232427"/>
+<rect x="961.0" y="44.0" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="1006.0" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="1013.5" y="44.0" width="45.4" height="16.8" fill="#292a2d"/>
+<rect x="1058.5" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<rect x="1066.0" y="44.0" width="22.9" height="16.8" fill="#292a2d"/>
+<rect x="1088.5" y="44.0" width="7.9" height="16.8" fill="#232427"/>
+<text x="316.0" y="56.7" fill="#7aa2f7">▎</text>
+<text x="323.5" y="56.7" fill="#6ea8d6">▪</text>
+<text x="338.5" y="56.7" fill="#eef0f6" font-weight="600">README.md</text>
+<text x="413.5" y="56.7" fill="#96989e">×</text>
+<text x="443.5" y="56.7" fill="#717278">◆</text>
+<text x="458.5" y="56.7" fill="#717278">sidebar.rs</text>
+<text x="541.0" y="56.7" fill="#57585d">×</text>
+<text x="571.0" y="56.7" fill="#717278">◆</text>
+<text x="586.0" y="56.7" fill="#717278">git.rs</text>
+<text x="638.5" y="56.7" fill="#57585d">×</text>
+<text x="968.5" y="56.7" fill="#96989e">Edit</text>
+<text x="1021.0" y="56.7" fill="#96989e">Diff</text>
+<text x="1073.5" y="56.7" fill="#96989e">◫</text>
+<text x="346.0" y="73.2" fill="#eef0f6" font-weight="600">Rexbench</text>
+<text x="346.0" y="89.7" fill="#333438">────────────────────────────────────────────────────────────────────────────────────────────────</text>
+<text x="346.0" y="122.7" fill="#d5d8e0" font-style="italic">A mouse-first, VS Code/IntelliJ-style workbench and plugin for</text>
+<text x="818.5" y="122.7" fill="#7aa2f7" font-style="italic">Rex</text>
+<text x="841.0" y="122.7" fill="#d5d8e0" font-style="italic">. Not affiliated with</text>
+<text x="346.0" y="139.2" fill="#d5d8e0" font-style="italic">Superlogical.</text>
+<text x="346.0" y="172.2" fill="#d5d8e0">Built as a</text>
+<text x="428.5" y="172.2" fill="#eef0f6" font-weight="600">single compiled Rust binary</text>
+<text x="638.5" y="172.2" fill="#d5d8e0">with minimal dependencies (7 direct crates, no async</text>
+<rect x="811.0" y="176.0" width="120.4" height="16.8" fill="#232428"/>
+<text x="346.0" y="188.7" fill="#d5d8e0">runtime or heavy TUI framework) plus a native Rex Lua plugin (</text>
+<text x="811.0" y="188.7" fill="#9ece6a">lua/rexbench.lua</text>
+<text x="931.0" y="188.7" fill="#d5d8e0">). No external TUI</text>
+<rect x="571.0" y="192.5" width="22.9" height="16.8" fill="#232428"/>
+<rect x="713.5" y="192.5" width="15.4" height="16.8" fill="#232428"/>
+<rect x="743.5" y="192.5" width="52.9" height="16.8" fill="#232428"/>
+<text x="346.0" y="205.2" fill="#d5d8e0">stack required — just Rex and</text>
+<text x="571.0" y="205.2" fill="#9ece6a">git</text>
+<text x="601.0" y="205.2" fill="#d5d8e0">(plus optional</text>
+<text x="713.5" y="205.2" fill="#9ece6a">rg</text>
+<text x="728.5" y="205.2" fill="#d5d8e0">,</text>
+<text x="743.5" y="205.2" fill="#9ece6a">lazygit</text>
+<text x="796.0" y="205.2" fill="#d5d8e0">, and language servers).</text>
+<text x="346.0" y="238.2" fill="#d5d8e0">Works</text>
+<text x="391.0" y="238.2" fill="#eef0f6" font-weight="600">both ways</text>
+<text x="458.5" y="238.2" fill="#d5d8e0">:</text>
+<rect x="796.0" y="258.5" width="60.4" height="16.8" fill="#232428"/>
+<rect x="878.5" y="258.5" width="97.9" height="16.8" fill="#232428"/>
+<text x="346.0" y="271.2" fill="#7aa2f7" font-weight="600">•</text>
+<text x="361.0" y="271.2" fill="#eef0f6" font-weight="600">Wrap your current tab in-place</text>
+<text x="586.0" y="271.2" fill="#d5d8e0">: press</text>
+<text x="646.0" y="271.2" fill="#eef0f6" font-weight="600">Cmd+Shift+B</text>
+<text x="736.0" y="271.2" fill="#d5d8e0">(or run</text>
+<text x="796.0" y="271.2" fill="#9ece6a">rexbench</text>
+<text x="863.5" y="271.2" fill="#d5d8e0">/</text>
+<text x="878.5" y="271.2" fill="#9ece6a">rexbench here</text>
+<text x="976.0" y="271.2" fill="#d5d8e0">) right</text>
+<text x="361.0" y="287.7" fill="#d5d8e0">inside any active terminal tab — your running shell moves cleanly into the bottom slot with</text>
+<text x="361.0" y="304.2" fill="#d5d8e0">the Sidebar on the left and Editor above it, without interrupting the running process. Press</text>
+<text x="361.0" y="320.7" fill="#eef0f6" font-weight="600">Cmd+Shift+B</text>
+<text x="451.0" y="320.7" fill="#d5d8e0">again to unwrap back to your full-screen terminal.</text>
+<text x="346.0" y="337.2" fill="#7aa2f7" font-weight="600">•</text>
+<text x="361.0" y="337.2" fill="#eef0f6" font-weight="600">On-demand sidebar in any Rex tab</text>
+<text x="601.0" y="337.2" fill="#d5d8e0">: press</text>
+<text x="661.0" y="337.2" fill="#eef0f6" font-weight="600">Cmd+Shift+E</text>
+<text x="751.0" y="337.2" fill="#d5d8e0">to toggle just the git-colored project</text>
+<text x="361.0" y="353.7" fill="#d5d8e0">tree; click a file to open the editor above your terminal.</text>
+<rect x="548.5" y="357.5" width="157.9" height="16.8" fill="#232428"/>
+<rect x="743.5" y="357.5" width="90.4" height="16.8" fill="#232428"/>
+<text x="346.0" y="370.2" fill="#7aa2f7" font-weight="600">•</text>
+<text x="361.0" y="370.2" fill="#eef0f6" font-weight="600">Fresh workbench tab</text>
+<text x="503.5" y="370.2" fill="#d5d8e0">: run</text>
+<text x="548.5" y="370.2" fill="#9ece6a">rexbench ~/my-project</text>
+<text x="713.5" y="370.2" fill="#d5d8e0">(or</text>
+<text x="743.5" y="370.2" fill="#9ece6a">rexbench new</text>
+<text x="833.5" y="370.2" fill="#d5d8e0">) to open a dedicated</text>
+<rect x="571.0" y="374.0" width="187.9" height="16.8" fill="#232428"/>
+<text x="361.0" y="386.7" fill="#d5d8e0">self-healing workbench tab (</text>
+<text x="571.0" y="386.7" fill="#9ece6a">Files | Editor / Terminal</text>
+<text x="758.5" y="386.7" fill="#d5d8e0">).</text>
+<rect x="346.0" y="407.0" width="555.4" height="16.8" fill="#232428"/>
+<text x="346.0" y="419.7" fill="#333438">▎</text>
+<text x="361.0" y="419.7" fill="#d5d8e0">┌ Files ─────────────────────┬ Editor ────────────────────────────────┐</text>
+<rect x="346.0" y="423.5" width="555.4" height="16.8" fill="#232428"/>
+<text x="346.0" y="436.2" fill="#333438">▎</text>
+<text x="361.0" y="436.2" fill="#d5d8e0">│ Find  Search  Git   Split  │ main.rs ×  README.md ● ×  [Wrap] [Diff]│</text>
+<rect x="316.0" y="440.0" width="780.4" height="16.8" fill="#232427"/>
+<text x="323.5" y="452.7" fill="#73c991">✓ Saved 04:23:56</text>
+<text x="451.0" y="452.7" fill="#717278">·</text>
+<text x="466.0" y="452.7" fill="#96989e">README.md</text>
+<text x="878.5" y="452.7" fill="#717278">Preview · click Edit to edit</text>
+<rect x="316.0" y="471.5" width="780.0" height="132.0" fill="#1b1c1f"/>
+<text x="316.0" y="484.2" fill="#d5d8e0">$</text>
+<text x="331.0" y="484.2" fill="#d5d8e0">cargo test --offline -q</text>
+<text x="316.0" y="517.2" fill="#d5d8e0">running 20 tests</text>
+<text x="316.0" y="533.7" fill="#d5d8e0">....................</text>
+<text x="316.0" y="550.2" fill="#d5d8e0">test result:</text>
+<text x="413.5" y="550.2" fill="#d5d8e0">ok</text>
+<text x="428.5" y="550.2" fill="#d5d8e0">. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s</text>
+<text x="316.0" y="583.2" fill="#d5d8e0">$</text>
+<rect x="14" y="618" width="70" height="20" rx="10" fill="#2b3140"/>
+<text class="ui" x="49" y="634" text-anchor="middle" fill="#8bb4f8" font-size="11" font-weight="600">4 / 4</text>
+<text class="ui" x="96" y="634" fill="#d5d8e0" font-size="12" font-weight="500">Built-in Markdown preview right inside the same tabbed editor pane</text>
+<text class="ui" x="1096" y="22" text-anchor="end" fill="#8b909e" font-size="11">Markdown Preview</text>
+</g>
+</g>
+<!-- Crisp outer window border -->
+<rect x="0.5" y="0.5" width="1109" height="645" rx="12" ry="12" fill="none" stroke="#343740" stroke-width="1"/>
+</svg>

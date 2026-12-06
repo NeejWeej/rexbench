@@ -96,3 +96,21 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   Python `LSP: ty` semantic Go-to-Definition across files.
 - Untested: macOS Rex server, SSH hosts, and physical macOS client gestures/keys
   outside the development host.
+
+## v2.1.1: Live animated README demo (2026-12-06)
+
+- Added `docs/demo.svg` (~72 KB animated vector SVG) captured directly from live
+  Rexbench panes running on the `rexbench` repository itself in an isolated
+  temporary Rex tab (`com.superlogical.terminal.format`), showcasing:
+  1. Accordion sidebar (`CHANGED` / `FILES` / `COMMITS`), syntax-highlighted
+     editor (`src/git.rs`), and integrated shell (`cargo test --offline -q`).
+  2. Inline Find & Replace (`Cmd+H`) with live match count and replace pills.
+  3. Floating Project Search modal (`Cmd+Shift+F`) with ripgrep results and
+     live code preview.
+  4. Native Markdown preview (`README.md`) inside the same tabbed editor pane.
+- Replaced Nerd Font PUA glyphs with universal 1-cell Unicode symbols (keeping
+  exact per-language RGB colors) so GitHub renders crisply without requiring a
+  local Nerd Font. Embedded at the top of `README.md`.
+- Verified: valid XML (`xml.etree.ElementTree`), zero remaining PUA glyphs,
+  zero personal paths/names/IDs; untested visually on GitHub's live markdown
+  renderer until viewed in browser.
