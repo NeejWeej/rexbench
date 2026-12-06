@@ -56,6 +56,8 @@ pub enum IpcMsg {
         #[serde(default)]
         label: Option<String>,
     },
+    /// Notify editor/sidebar that a workspace has been trusted.
+    TrustWorkspace { path: String },
     /// Lightweight liveness check.
     Ping,
 }
@@ -149,7 +151,7 @@ pub struct Settings {
     #[serde(default)]
     pub soft_wrap: bool,
     #[serde(default)]
-    pub pinned_folders: Vec<String>,
+    pub trusted_workspaces: Vec<String>,
 }
 
 impl Default for Settings {
@@ -159,7 +161,26 @@ impl Default for Settings {
             follow_file: true,
             autosave: true,
             soft_wrap: false,
-            pinned_folders: Vec::new(),
+            trusted_workspaces: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn is_workspace_trusted(&self, root: &Path) -> bool {
+        let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        self.trusted_workspaces.iter().any(|t| {
+            let tp = Path::new(t);
+            canon == tp || canon.starts_with(tp)
+        })
+    }
+
+    pub fn trust_workspace(&mut self, root: &Path) {
+        let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let s = canon.display().to_string();
+        if !self.trusted_workspaces.contains(&s) {
+            self.trusted_workspaces.push(s);
+            save_settings(self);
         }
     }
 }

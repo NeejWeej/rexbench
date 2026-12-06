@@ -75,6 +75,8 @@ enum TabHit {
     ToggleWrap,
     TogglePreview,
     ToggleDiff,
+    TrustWorkspace,
+    UnlockEdit,
     PopOut,
     WelcomeFind,
     WelcomeSearch,
@@ -133,6 +135,8 @@ pub struct Doc {
     pub max_line_w: usize,
     pub follow_cursor: bool,
     pub dirty: bool,
+    pub external: bool,
+    pub read_only: bool,
     pub last_edit: Option<Instant>,
     pub last_saved_at: Option<SystemTime>,
     pub disk_mtime: Option<SystemTime>,
@@ -158,8 +162,11 @@ pub struct Doc {
 }
 
 impl Doc {
-    pub fn open(path: PathBuf, _root: &Path, req_mode: Option<&str>, diff_base: Option<String>) -> Self {
+    pub fn open(path: PathBuf, root: &Path, req_mode: Option<&str>, diff_base: Option<String>) -> Self {
         let canon = fs::canonicalize(&path).unwrap_or(path);
+        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let external = canon_root.is_dir() && !canon.starts_with(&canon_root);
+        let read_only = external;
         let lang = Lang::from_path(&canon);
         let meta = fs::metadata(&canon).ok();
         let disk_mtime = meta.as_ref().and_then(|m| m.modified().ok());
@@ -240,6 +247,8 @@ impl Doc {
             max_line_w,
             follow_cursor: true,
             dirty: false,
+            external,
+            read_only,
             last_edit: None,
             last_saved_at: disk_mtime,
             disk_mtime,
@@ -1159,10 +1168,35 @@ impl EditorApp {
             .send((path.to_path_buf(), self.root.clone(), diff_base, want_diff));
     }
 
+    fn is_trusted(&self) -> bool {
+        self.settings.is_workspace_trusted(&self.root)
+    }
+
     fn queue_lint(&self, path: &Path, lang: Lang) {
-        if lang == Lang::Python {
+        if lang == Lang::Python && self.is_trusted() {
             let _ = self.lint_tx.send(path.to_path_buf());
         }
+    }
+
+    fn trust_current_workspace(&mut self) {
+        self.settings.trust_workspace(&self.root);
+        // Notify sibling sidebar pane so its Restricted banner clears immediately
+        if let Some(view) = session_view(&self.session_id) {
+            for b in window_blocks(&view, &self.window_id) {
+                if b.label == LABEL_SIDEBAR && b.placement == "placed" {
+                    let _ = send_msg(
+                        &pane_socket(&b.block_id),
+                        &IpcMsg::TrustWorkspace {
+                            path: self.root.display().to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        if let Some((p, lang)) = self.cur().map(|d| (d.path.clone(), d.lang)) {
+            self.queue_lint(&p, lang);
+        }
+        self.set_msg("Workspace trusted · LSP & linters enabled");
     }
 
     fn set_msg(&mut self, m: impl Into<String>) {
@@ -1304,6 +1338,10 @@ impl EditorApp {
     }
 
     fn goto_definition(&mut self) {
+        if !self.is_trusted() {
+            self.set_msg("Restricted Mode · click [ Trust ] (top right) to enable LSP Go-to-Definition");
+            return;
+        }
         let Some(doc) = self.cur() else {
             return;
         };
@@ -1720,6 +1758,11 @@ impl EditorApp {
                 right_pills.push((format!(" ◀ {fname}:{} ", spot.line), TabHit::GoBack, true));
             }
             if let Some(d) = self.cur() {
+                if d.read_only {
+                    right_pills.push((" Unlock Edit ".into(), TabHit::UnlockEdit, true));
+                } else if !self.is_trusted() {
+                    right_pills.push((" \u{f023} Trust ".into(), TabHit::TrustWorkspace, true));
+                }
                 if d.lang == Lang::Markdown {
                     let lbl = if d.mode == DocMode::MarkdownPreview {
                         " Edit "
@@ -2826,13 +2869,25 @@ impl EditorApp {
         };
 
         rb.push(" ", Style::new().bg(t.bar_bg));
-        if doc.disk_conflict {
+        if doc.read_only {
+            rb.push(
+                "\u{f023} External (read-only) ",
+                Style::new().fg(t.warn_fg).bg(t.bar_bg).bold(),
+            );
+        } else if doc.disk_conflict {
             rb.push("⚠ Changed on disk ", Style::new().fg(t.err_fg).bg(t.bar_bg).bold());
         } else if doc.dirty {
-            rb.push("● NOT SAVED YET ", Style::new().fg(t.unsaved_fg).bg(t.bar_bg).bold());
+            rb.push(
+                if doc.external { "⚠ External · ● NOT SAVED YET " } else { "● NOT SAVED YET " },
+                Style::new().fg(t.unsaved_fg).bg(t.bar_bg).bold(),
+            );
         } else if let Some(ts) = doc.last_saved_at {
             rb.push(
-                &format!("✓ Saved {} ", format_time_hms(ts)),
+                &format!(
+                    "{}✓ Saved {} ",
+                    if doc.external { "External · " } else { "" },
+                    format_time_hms(ts)
+                ),
                 Style::new().fg(t.saved_fg).bg(t.bar_bg),
             );
         }
@@ -2936,7 +2991,11 @@ impl EditorApp {
                     }
                 } else if let Some(doc) = self.cur_mut() {
                     if doc.mode == DocMode::Edit {
-                        doc.insert_str(&text);
+                        if doc.read_only {
+                            self.set_msg("External file is read-only · click [ Unlock Edit ] to edit");
+                        } else {
+                            doc.insert_str(&text);
+                        }
                     }
                 }
             }
@@ -3244,6 +3303,13 @@ impl EditorApp {
                         self.queue_git(&p, base, true);
                     }
                 }
+            }
+            TabHit::TrustWorkspace => self.trust_current_workspace(),
+            TabHit::UnlockEdit => {
+                if let Some(doc) = self.cur_mut() {
+                    doc.read_only = false;
+                }
+                self.set_msg("Editing unlocked for this external file");
             }
             TabHit::PopOut => self.pop_out_current(),
             TabHit::WelcomeFind => self.spawn_cli(&["palette"]),
@@ -3586,6 +3652,14 @@ impl EditorApp {
             return true;
         }
 
+        if self.cur().is_some_and(|d| d.read_only) {
+            if matches!(key, Key::Enter | Key::Tab | Key::Backspace | Key::Delete)
+                || matches!(key, Key::Char(_) if !mods.ctrl && !mods.cmd && !mods.alt)
+            {
+                self.set_msg("External file is read-only · click [ Unlock Edit ] to edit");
+                return true;
+            }
+        }
         // Edit mode keys
         let page = sz.rows.saturating_sub(4).max(1);
         let doc = &mut self.docs[self.active];
@@ -3750,6 +3824,13 @@ pub fn run_editor(
                 }
                 IpcMsg::PopOut => {
                     app.pop_out_current();
+                    dirty = true;
+                }
+                IpcMsg::TrustWorkspace { .. } => {
+                    app.settings = load_settings();
+                    if let Some((p, lang)) = app.cur().map(|d| (d.path.clone(), d.lang)) {
+                        app.queue_lint(&p, lang);
+                    }
                     dirty = true;
                 }
                 _ => {}
@@ -3994,6 +4075,17 @@ mod tests {
         assert_eq!(hdoc.rope.to_string(), base);
         assert!(hdoc.undo());
         assert!(hdoc.rope.to_string().contains("BETA_EDITED"));
+
+        // Verify external file outside workspace opens read-only by default
+        let ext_dir = std::env::temp_dir().join(format!("rexbench-ext-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ext_dir);
+        fs::create_dir_all(&ext_dir).unwrap();
+        let ext_file = ext_dir.join("outside.txt");
+        fs::write(&ext_file, "external\n").unwrap();
+        let ext_doc = Doc::open(ext_file, &dir, Some("edit"), None);
+        assert!(ext_doc.external && ext_doc.read_only);
+        assert!(!hdoc.external && !hdoc.read_only);
+        let _ = fs::remove_dir_all(&ext_dir);
 
         let _ = fs::remove_dir_all(&dir);
     }

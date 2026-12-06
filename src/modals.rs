@@ -106,6 +106,8 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
     #[derive(Clone)]
     struct Item {
         label: String,
+        full_path: Option<PathBuf>,
+        is_dir: bool,
         is_cmd: bool,
         cmd_arg: &'static str,
         score: i32,
@@ -114,6 +116,60 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
 
     let filter_items = |q: &str| -> Vec<Item> {
         let (ql, _, _) = parse_query(q);
+        let raw_trimmed = q.trim();
+        let raw_path_part = raw_trimmed
+            .rsplit_once(':')
+            .filter(|(_, r)| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
+            .map(|(l, _)| l)
+            .unwrap_or(raw_trimmed);
+        // Intentional external path browsing when user explicitly types ~/..., /..., or ../...
+        if raw_path_part.starts_with("~/")
+            || raw_path_part.starts_with('/')
+            || raw_path_part.starts_with("../")
+        {
+            let expanded = expand_path_arg(&root, raw_path_part);
+            let (dir, prefix) = if raw_path_part.ends_with('/') && expanded.is_dir() {
+                (expanded, String::new())
+            } else {
+                let d = expanded.parent().unwrap_or(&expanded).to_path_buf();
+                let p = expanded
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                (d, p)
+            };
+            let mut out = Vec::new();
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name == ".git" || name == ".DS_Store" {
+                        continue;
+                    }
+                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    if let Some(m) = fuzzy_match(&prefix, &name) {
+                        let p = e.path();
+                        let display = if is_dir {
+                            format!("{}/", p.display())
+                        } else {
+                            p.display().to_string()
+                        };
+                        out.push(Item {
+                            label: display,
+                            full_path: Some(p),
+                            is_dir,
+                            is_cmd: false,
+                            cmd_arg: "",
+                            score: m.score + if is_dir { 10 } else { 0 },
+                            positions: Vec::new(),
+                        });
+                    }
+                }
+            }
+            out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.cmp(&b.label)));
+            out.truncate(200);
+            return out;
+        }
         let mut out = Vec::new();
         if ql.is_empty() || ql.starts_with('>') {
             let cq = ql.trim_start_matches('>').trim();
@@ -121,6 +177,8 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                 if let Some(m) = fuzzy_match(cq, lbl) {
                     out.push(Item {
                         label: lbl.to_string(),
+                        full_path: None,
+                        is_dir: false,
                         is_cmd: true,
                         cmd_arg: arg,
                         score: m.score + if ql.starts_with('>') { 500 } else { -100 },
@@ -139,6 +197,8 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                     };
                     out.push(Item {
                         label: f.clone(),
+                        full_path: Some(root.join(f)),
+                        is_dir: false,
                         is_cmd: false,
                         cmd_arg: "",
                         score: m.score + changed_bonus,
@@ -180,7 +240,7 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
             if query.is_empty() {
                 rb.push("▏", Style::new().fg(theme.accent).bg(theme.bar_bg));
                 rb.push(
-                    "Type a file name (or file:42, or > command)…",
+                    "Type a file name, ~/path, file:42, or > command…",
                     Style::new().fg(theme.dim_fg).bg(theme.bar_bg),
                 );
             } else {
@@ -205,8 +265,10 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                 if let Some(it) = items.get(sel) {
                     if it.is_cmd {
                         vec![(0, format!("Command: {}", it.label), Lang::Plain)]
+                    } else if it.is_dir {
+                        vec![(0, format!("Folder: {} (Enter to browse)", it.label), Lang::Plain)]
                     } else {
-                        let p = root.join(&it.label);
+                        let p = it.full_path.clone().unwrap_or_else(|| root.join(&it.label));
                         let lang = Lang::from_path(&p);
                         let start_l = target_line.unwrap_or(1).saturating_sub(6);
                         fs::read_to_string(&p)
@@ -355,21 +417,29 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                             if row >= 2 && row + 1 < sz.rows {
                                 let idx = top + (row - 2);
                                 if let Some(it) = items.get(idx).cloned() {
-                                    drop(term);
-                                    if it.is_cmd {
-                                        spawn_self(&root, &[it.cmd_arg]);
+                                    if it.is_dir {
+                                        query = it.label;
+                                        items = filter_items(&query);
+                                        sel = 0;
+                                        top = 0;
                                     } else {
-                                        let (_, line, col) = parse_query(&query);
-                                        let mut spec = root.join(&it.label).display().to_string();
-                                        if let Some(l) = line {
-                                            spec.push_str(&format!(":{l}"));
-                                            if let Some(c) = col {
-                                                spec.push_str(&format!(":{c}"));
+                                        drop(term);
+                                        if it.is_cmd {
+                                            spawn_self(&root, &[it.cmd_arg]);
+                                        } else {
+                                            let (_, line, col) = parse_query(&query);
+                                            let target = it.full_path.unwrap_or_else(|| root.join(&it.label));
+                                            let mut spec = target.display().to_string();
+                                            if let Some(l) = line {
+                                                spec.push_str(&format!(":{l}"));
+                                                if let Some(c) = col {
+                                                    spec.push_str(&format!(":{c}"));
+                                                }
                                             }
+                                            spawn_self(&root, &["open", &spec]);
                                         }
-                                        spawn_self(&root, &["open", &spec]);
+                                        return Ok(());
                                     }
-                                    return Ok(());
                                 }
                             }
                         }
@@ -389,21 +459,29 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
                     }
                     Key::Enter => {
                         if let Some(it) = items.get(sel).cloned() {
-                            drop(term);
-                            if it.is_cmd {
-                                spawn_self(&root, &[it.cmd_arg]);
+                            if it.is_dir {
+                                query = it.label;
+                                items = filter_items(&query);
+                                sel = 0;
+                                top = 0;
                             } else {
-                                let (_, line, col) = parse_query(&query);
-                                let mut spec = root.join(&it.label).display().to_string();
-                                if let Some(l) = line {
-                                    spec.push_str(&format!(":{l}"));
-                                    if let Some(c) = col {
-                                        spec.push_str(&format!(":{c}"));
+                                drop(term);
+                                if it.is_cmd {
+                                    spawn_self(&root, &[it.cmd_arg]);
+                                } else {
+                                    let (_, line, col) = parse_query(&query);
+                                    let target = it.full_path.unwrap_or_else(|| root.join(&it.label));
+                                    let mut spec = target.display().to_string();
+                                    if let Some(l) = line {
+                                        spec.push_str(&format!(":{l}"));
+                                        if let Some(c) = col {
+                                            spec.push_str(&format!(":{c}"));
+                                        }
                                     }
+                                    spawn_self(&root, &["open", &spec]);
                                 }
-                                spawn_self(&root, &["open", &spec]);
+                                return Ok(());
                             }
-                            return Ok(());
                         }
                     }
                     Key::Backspace => {
@@ -442,9 +520,24 @@ pub fn run_palette(root: PathBuf) -> std::io::Result<()> {
 // 2. Project Text Search (rg + clickable extension/case/word/regex pills + in:/not:)
 // ---------------------------------------------------------------------------
 
+fn expand_path_arg(root: &Path, raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(h) = std::env::var("HOME") {
+            return PathBuf::from(h).join(rest);
+        }
+    } else if raw == "~" {
+        if let Ok(h) = std::env::var("HOME") {
+            return PathBuf::from(h);
+        }
+    }
+    let p = PathBuf::from(raw);
+    if p.is_absolute() { p } else { root.join(p) }
+}
+
 #[derive(Debug, Clone)]
 struct SearchHit {
     file: String,
+    abs_path: PathBuf,
     line: usize,
     col: usize,
     text: String,
@@ -479,6 +572,7 @@ fn run_rg_search(
 ) -> Vec<SearchHit> {
     let mut pattern_words = Vec::new();
     let mut globs: Vec<String> = vec!["!.git".into()];
+    let mut search_root = root.to_path_buf();
 
     for w in query.split_whitespace() {
         if let Some(inc) = w.strip_prefix("in:") {
@@ -488,6 +582,11 @@ fn run_rg_search(
         } else if let Some(exc) = w.strip_prefix("not:") {
             for g in exc.split(',').filter(|s| !s.is_empty()) {
                 globs.push(format!("!{}", search_glob(g)));
+            }
+        } else if let Some(dir_arg) = w.strip_prefix("dir:") {
+            let cand = expand_path_arg(root, dir_arg);
+            if cand.is_dir() {
+                search_root = cand;
             }
         } else {
             pattern_words.push(w);
@@ -530,7 +629,7 @@ fn run_rg_search(
 
     if let Ok(out) = Command::new("rg")
         .args(&args)
-        .current_dir(root)
+        .current_dir(&search_root)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -545,6 +644,7 @@ fn run_rg_search(
                 if let (Ok(lnum), Ok(cnum)) = (ln.parse::<usize>(), c.parse::<usize>()) {
                     hits.push(SearchHit {
                         file: f.to_string(),
+                        abs_path: search_root.join(f),
                         line: lnum,
                         col: cnum,
                         text: txt.trim().to_string(),
@@ -562,7 +662,7 @@ fn run_rg_search(
         pattern.to_ascii_lowercase()
     };
     let mut hits = Vec::new();
-    for rel in list_project_files(root) {
+    for rel in list_project_files(&search_root) {
         if !exts.is_empty() {
             let ext = Path::new(&rel)
                 .extension()
@@ -572,7 +672,8 @@ fn run_rg_search(
                 continue;
             }
         }
-        if let Ok(content) = fs::read_to_string(root.join(&rel)) {
+        let abs_p = search_root.join(&rel);
+        if let Ok(content) = fs::read_to_string(&abs_p) {
             for (idx, line) in content.lines().enumerate() {
                 let hay = if match_case {
                     line.to_string()
@@ -582,6 +683,7 @@ fn run_rg_search(
                 if let Some(pos) = hay.find(&needle) {
                     hits.push(SearchHit {
                         file: rel.clone(),
+                        abs_path: abs_p.clone(),
                         line: idx + 1,
                         col: pos + 1,
                         text: line.trim().to_string(),
@@ -655,7 +757,7 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
             if query.is_empty() {
                 rb.push("▏", Style::new().fg(theme.accent).bg(theme.bar_bg));
                 rb.push(
-                    "Type text to search (add in:src/ or not:tests/)…",
+                    "Type text to search (add in:src/, not:tests/, or dir:~/other)…",
                     Style::new().fg(theme.dim_fg).bg(theme.bar_bg),
                 );
             } else {
@@ -722,10 +824,10 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
             if prev_h > 0 {
                 let hit = results.get(sel);
                 let prev_lines: Vec<(usize, String, Lang)> = if let Some(h) = hit {
-                    let p = root.join(&h.file);
-                    let lang = Lang::from_path(&p);
+                    let p = &h.abs_path;
+                    let lang = Lang::from_path(p);
                     let start = h.line.saturating_sub(prev_h / 2 + 1);
-                    fs::read_to_string(&p)
+                    fs::read_to_string(p)
                         .unwrap_or_default()
                         .lines()
                         .enumerate()
@@ -865,7 +967,7 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
                             if row >= list_start_row && row + 1 < sz.rows {
                                 let idx = top + (row - list_start_row);
                                 if let Some(h) = results.get(idx).cloned() {
-                                    let spec = format!("{}:{}:{}", root.join(&h.file).display(), h.line, h.col);
+                                    let spec = format!("{}:{}:{}", h.abs_path.display(), h.line, h.col);
                                     drop(term);
                                     spawn_self(&root, &["open", &spec]);
                                     return Ok(());
@@ -886,7 +988,7 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
                     Key::Up => sel = sel.saturating_sub(1),
                     Key::Enter => {
                         if let Some(h) = results.get(sel).cloned() {
-                            let spec = format!("{}:{}:{}", root.join(&h.file).display(), h.line, h.col);
+                            let spec = format!("{}:{}:{}", h.abs_path.display(), h.line, h.col);
                             drop(term);
                             spawn_self(&root, &["open", &spec]);
                             return Ok(());
@@ -2035,8 +2137,9 @@ pub fn run_help_modal() -> std::io::Result<()> {
         ("Cmd+Shift+B / `rexbench`", "Wrap THIS tab as a workbench (keeps your chat terminal at bottom!)"),
         ("Click a file / folder", "Open file in editor / expand or collapse folder"),
         ("Right-click / + in sidebar", "Context bar: +File (a), +Dir (A), Rename (R/F2), Delete (D), or Diff"),
-        ("CHANGED / FILES / FOLDERS / COMMITS", "Click section headers to expand/collapse; click any commit to compare against it"),
-        ("Find / Search / Git / Split", "Clean 1-row action bar at the top of the sidebar"),
+        ("CHANGED / FILES / COMMITS", "Click section headers to expand/collapse; click any commit to compare against it"),
+        ("Workspace Trust", "Untrusted repos pause LSP/linters until you click Trust; external files open read-only"),
+        ("Find / Search / Git / Split", "Quick Open accepts ~/path; Project Search accepts dir:~/path to search outside"),
         ("+ New / History / + Shell / Help", "Plain-English footer: create/rename/delete, file history, new shell, help"),
         ("Sidebar scrolling", "Vertical + horizontal scroll (wheel, Shift+wheel, right & bottom scrollbars)"),
         ("", ""),

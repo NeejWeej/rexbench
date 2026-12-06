@@ -521,3 +521,18 @@ Redesigned the left sidebar to eliminate cramped pill rows, cryptic icons, and w
   - Replaced cryptic `▸_ Term` and `◉` dot with plain-English **`+ New` · `History` · `+ Shell` (or `Restore Shell`) · `Help`**, and bumped default sidebar width from `0.23` to `0.27` (`src/main.rs`, `lua/rexbench.lua`).
 - Verification: `cargo test --offline` (19/19 pass, including compact folder folding test), `cargo build --release --offline`, `./install.sh`, `rex config check`, and a live temporary Rex tab E2E test verifying accordion sections, `COMMITS` click-to-compare, `OTHER FOLDERS` sibling hopping, vertical + horizontal sidebar scrolling, and plain-English footer.
 - Untested: real macOS client trackpad feel, macOS Rex server, and SSH hosts.
+
+
+## Workspace Trust, strict workspace containment & safe external file access (2026-12-06)
+
+Removed `OTHER FOLDERS` / `↑ Up` from the sidebar per user feedback so a workbench tab stays strictly contained to its project, and added VS Code-style Workspace Trust + intentional external-path search/open:
+- **Workspace Trust (`src/ipc.rs`, `src/sidebar.rs`, `src/editor.rs`)**:
+  - Persists `trusted_workspaces` in `settings.json` with `IpcMsg::TrustWorkspace` live sync between sidebar and editor.
+  - Untrusted workspaces show a clean amber `🔒 Restricted (LSP off) [ Trust ]` banner in the sidebar and `[ 🔒 Trust ]` pill in the editor; LSP Go-to-Definition and background linters (`ruff`/`ty`) stay paused until trusted.
+- **External file read-only guard (`src/editor.rs`)**:
+  - Any file opened outside the current workspace root opens with `read_only = true`, displaying `🔒 External (read-only)` in the status bar and blocking accidental edits/autosaves until you click `[ Unlock Edit ]`.
+- **Intentional external path browsing & search (`src/modals.rs`)**:
+  - Quick Open (`Cmd+Shift+O`) browses external folders when you explicitly type `~/...`, `/...`, or `../...`.
+  - Project Search (`Cmd+Shift+F`) supports `dir:<path>` (e.g. `dir:~/other-dir query`) to search another directory on demand without touching the sidebar root.
+- Verification: `cargo test --offline` (19/19 pass, including external read-only guard test), `cargo build --release --offline`, `./install.sh`, and a live temporary Rex tab E2E test verifying Restricted Mode -> 1-click Trust, external file read-only protection -> Unlock Edit, and `dir:` search outside the workspace.
+- Untested: real macOS client interaction, macOS Rex server, and SSH hosts.

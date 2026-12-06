@@ -1,10 +1,10 @@
-//! Sleek, uncramped VS Code + GitLens-style Accordion Sidebar:
+//! Sleek, uncramped VS Code + GitLens-style Accordion Sidebar (strictly scoped to this workspace):
 //! - Clean 1-row top action bar (`Find`, `Search`, `Git`, `Split`)
+//! - Optional VS Code-style Workspace Trust banner (`🔒 Restricted · [ Trust ]`)
 //! - Collapsible accordion sections in one smoothly scrollable view:
 //!   1. `CHANGED` (GitLens-style flat changed files + `Compare ▾` any commit/branch)
-//!   2. `FILES` (compact single-child folder folding, 1-cell indent, `↑ Up` parent button)
-//!   3. `OTHER FOLDERS` (pinned folders + sibling directories + `+ Pin` prompt)
-//!   4. `COMMITS` (recent commits — click any commit to compare against it!)
+//!   2. `FILES` (compact single-child folder folding, 1-cell indent, strictly inside project root)
+//!   3. `COMMITS` (recent commits — click any commit to compare against it!)
 //! - Full vertical & horizontal scrolling (batched wheel, Shift+wheel, clickable/draggable
 //!   right vertical scrollbar & bottom horizontal scrollbar)
 //! - Plain-English footer (`+ New`, `History`, `+ Shell` / `Restore Shell`, `Help`)
@@ -51,7 +51,6 @@ pub struct TreeRow {
 enum SectionId {
     Changed,
     Files,
-    Folders,
     Commits,
 }
 
@@ -74,12 +73,6 @@ enum SidebarRow {
         deleted: bool,
     },
     Tree(TreeRow),
-    FolderEntry {
-        path: PathBuf,
-        name: String,
-        pinned: bool,
-        is_current: bool,
-    },
     CommitEntry {
         item: GitRefItem,
         active: bool,
@@ -93,7 +86,6 @@ impl SidebarRow {
             Self::Header { section, .. } => format!("hdr:{section:?}"),
             Self::ChangedFile { rel, .. } => format!("chg:{rel}"),
             Self::Tree(t) => format!("tree:{}", t.rel),
-            Self::FolderEntry { path, .. } => format!("dir:{}", path.display()),
             Self::CommitEntry { item, .. } => format!("cmt:{}", item.git_ref),
             Self::Hint(s) => format!("hint:{s}"),
         }
@@ -114,7 +106,6 @@ impl SidebarRow {
                 6 + str_width(name) + if parent_dir.is_empty() { 0 } else { 2 + str_width(parent_dir) } + 2
             }
             Self::Tree(t) => 1 + t.depth + 2 + 2 + str_width(&t.name) + 4,
-            Self::FolderEntry { name, .. } => 6 + str_width(name) + 2,
             Self::CommitEntry { item, .. } => 12 + str_width(&item.subject) + str_width(&item.when) + 4,
             Self::Hint(s) => str_width(s) + 4,
         }
@@ -127,10 +118,9 @@ enum BtnAction {
     Search,
     Git,
     Split,
+    TrustWorkspace,
     ComparePick,
     CompareReset,
-    GoParent,
-    PinFolderPrompt,
     NewMenu,
     History,
     Terminal,
@@ -142,7 +132,6 @@ enum BtnAction {
     CtxRename,
     CtxDelete,
     CtxConfirmDelete,
-    CtxUnpin,
     CtxCancel,
 }
 
@@ -152,21 +141,19 @@ enum FileOp {
     NewFile { dir: PathBuf, input: String },
     NewDir { dir: PathBuf, input: String },
     Rename { target: PathBuf, input: String },
-    PinFolder { input: String },
     ConfirmDelete { target: PathBuf, is_dir: bool },
 }
 
 impl BtnAction {
     fn tooltip(self) -> &'static str {
         match self {
-            Self::Find => "Quick Open file or > command (Cmd+Shift+O)",
-            Self::Search => "Search text across project (Cmd+Shift+F)",
+            Self::Find => "Quick Open file or ~/path (Cmd+Shift+O)",
+            Self::Search => "Search project or dir:~/path (Cmd+Shift+F)",
             Self::Git => "Git stage, diff & commit (Cmd+Shift+G)",
             Self::Split => "Open a second editor pane side by side",
+            Self::TrustWorkspace => "Trust this workspace to enable LSP Go-to-Definition & linters",
             Self::ComparePick => "Compare working tree against any commit or branch (B)",
             Self::CompareReset => "Reset comparison back to HEAD",
-            Self::GoParent => "Browse parent folder (↑)",
-            Self::PinFolderPrompt => "Pin any folder path into Other Folders",
             Self::NewMenu => "Create file/folder, rename, or delete (right-click item, or a/A/R/D)",
             Self::History => "Restore earlier saved versions of current file",
             Self::Terminal => "Open a new terminal shell (or restore closed shell)",
@@ -177,7 +164,6 @@ impl BtnAction {
             Self::CtxRename => "Rename selected file or folder (R / F2)",
             Self::CtxDelete => "Delete selected file or folder (D)",
             Self::CtxConfirmDelete => "Confirm delete (files saved to File History first)",
-            Self::CtxUnpin => "Remove folder from pinned Other Folders",
             Self::CtxCancel => "Cancel (Esc)",
         }
     }
@@ -205,7 +191,6 @@ struct Sidebar {
     // Accordion section states
     sec_changed_open: Option<bool>, // None => auto (open if changes > 0 or comparing)
     sec_files_open: bool,
-    sec_folders_open: bool,
     sec_commits_open: bool,
     // Compare state
     branch_mode: bool,
@@ -289,7 +274,6 @@ impl Sidebar {
 
         let mut expanded = HashSet::new();
         expanded.insert(String::new());
-        let has_pins = !settings.pinned_folders.is_empty();
 
         let mut sb = Self {
             root,
@@ -304,7 +288,6 @@ impl Sidebar {
             follow_sel: true,
             sec_changed_open: None,
             sec_files_open: true,
-            sec_folders_open: has_pins,
             sec_commits_open: false,
             branch_mode: false,
             compare_ref: None,
@@ -443,10 +426,7 @@ impl Sidebar {
             section: SectionId::Files,
             title: files_title,
             expanded: self.sec_files_open,
-            right_pill: self
-                .root
-                .parent()
-                .map(|_| ("↑ Up".to_string(), BtnAction::GoParent, false)),
+            right_pill: None,
             reset_pill: None,
         });
         if self.sec_files_open {
@@ -461,24 +441,7 @@ impl Sidebar {
             }
         }
 
-        // 3. OTHER FOLDERS section (pinned workspaces + nearby sibling folders)
-        let folders = self.collect_other_folders();
-        out.push(SidebarRow::Header {
-            section: SectionId::Folders,
-            title: format!("OTHER FOLDERS ({})", folders.len()),
-            expanded: self.sec_folders_open,
-            right_pill: Some(("+ Pin".to_string(), BtnAction::PinFolderPrompt, false)),
-            reset_pill: None,
-        });
-        if self.sec_folders_open {
-            if folders.is_empty() {
-                out.push(SidebarRow::Hint("  Click + Pin to add a folder".into()));
-            } else {
-                out.extend(folders);
-            }
-        }
-
-        // 4. COMMITS section (mini GitLens commit list — click any commit to compare!)
+        // 3. COMMITS section (mini GitLens commit list — click any commit to compare!)
         if self.status.is_repo {
             out.push(SidebarRow::Header {
                 section: SectionId::Commits,
@@ -513,58 +476,6 @@ impl Sidebar {
         if self.sel >= self.rows.len() {
             self.sel = self.rows.len().saturating_sub(1);
         }
-    }
-
-    fn collect_other_folders(&self) -> Vec<SidebarRow> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for p in &self.settings.pinned_folders {
-            let pb = PathBuf::from(p);
-            if pb.is_dir() {
-                let canon = fs::canonicalize(&pb).unwrap_or(pb);
-                if seen.insert(canon.clone()) {
-                    let name = canon
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("/")
-                        .to_string();
-                    out.push(SidebarRow::FolderEntry {
-                        is_current: canon == self.root,
-                        path: canon,
-                        name,
-                        pinned: true,
-                    });
-                }
-            }
-        }
-        // Also surface nearby sibling folders in parent directory for 1-click hopping!
-        if let Some(parent) = self.root.parent() {
-            let mut siblings = Vec::new();
-            if let Ok(rd) = fs::read_dir(parent) {
-                for e in rd.flatten() {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if name.starts_with('.') {
-                        continue;
-                    }
-                    if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        let p = fs::canonicalize(e.path()).unwrap_or_else(|_| e.path());
-                        if p != self.root && seen.insert(p.clone()) {
-                            siblings.push((name, p));
-                        }
-                    }
-                }
-            }
-            siblings.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
-            for (name, p) in siblings.into_iter().take(15) {
-                out.push(SidebarRow::FolderEntry {
-                    path: p,
-                    name,
-                    pinned: false,
-                    is_current: false,
-                });
-            }
-        }
-        out
     }
 
     fn visible(&self, rel: &str, is_dir: bool) -> bool {
@@ -710,7 +621,6 @@ impl Sidebar {
                 self.sec_changed_open = Some(!cur);
             }
             SectionId::Files => self.sec_files_open = !self.sec_files_open,
-            SectionId::Folders => self.sec_folders_open = !self.sec_folders_open,
             SectionId::Commits => self.sec_commits_open = !self.sec_commits_open,
         }
         self.rebuild_rows();
@@ -736,11 +646,6 @@ impl Sidebar {
             }
             SidebarRow::ChangedFile { path, .. } => {
                 self.open_file_in_editor(&path, diff_mode, focus_editor);
-            }
-            SidebarRow::FolderEntry { path, .. } => {
-                self.set_root(path);
-                self.sec_files_open = true;
-                self.rebuild_rows();
             }
             SidebarRow::CommitEntry { item, active } => {
                 if active {
@@ -916,22 +821,24 @@ impl Sidebar {
                 }
             }
             BtnAction::Help => self.spawn_cli(&["help"]),
+            BtnAction::TrustWorkspace => {
+                self.settings.trust_workspace(&self.root);
+                let msg = IpcMsg::TrustWorkspace {
+                    path: self.root.display().to_string(),
+                };
+                if let Some(blk) = load_focused_editor(&self.window_id)
+                    .or_else(|| self.cached_editor.clone())
+                {
+                    let _ = crate::ipc::send_msg(&pane_socket(&blk), &msg);
+                }
+                self.set_msg("Workspace trusted · LSP & linters enabled");
+            }
             BtnAction::ComparePick => self.spawn_cli(&["compare"]),
             BtnAction::CompareReset => {
                 self.compare_ref = None;
                 self.branch_mode = false;
                 self.request_git_refresh();
                 self.set_msg("Comparing against HEAD");
-            }
-            BtnAction::GoParent => {
-                if let Some(p) = self.root.parent().map(|p| p.to_path_buf()) {
-                    self.set_root(p);
-                }
-            }
-            BtnAction::PinFolderPrompt => {
-                self.file_op = Some(FileOp::PinFolder {
-                    input: String::new(),
-                });
             }
             BtnAction::NewMenu => {
                 if self.file_op.is_some() {
@@ -953,16 +860,6 @@ impl Sidebar {
             BtnAction::CtxRename => self.start_rename(),
             BtnAction::CtxDelete => self.start_delete(),
             BtnAction::CtxConfirmDelete => self.commit_file_op(),
-            BtnAction::CtxUnpin => {
-                if let Some(SidebarRow::FolderEntry { path, pinned: true, .. }) = self.rows.get(self.sel).cloned() {
-                    let s = path.display().to_string();
-                    self.settings.pinned_folders.retain(|x| x != &s);
-                    save_settings(&self.settings);
-                    self.file_op = None;
-                    self.rebuild_rows();
-                    self.set_msg("Unpinned folder");
-                }
-            }
             BtnAction::CtxCancel => self.file_op = None,
         }
     }
@@ -1025,10 +922,6 @@ impl Sidebar {
     }
 
     fn start_delete(&mut self) {
-        if let Some(SidebarRow::FolderEntry { pinned: true, .. }) = self.rows.get(self.sel) {
-            self.trigger_action(BtnAction::CtxUnpin);
-            return;
-        }
         let Some((path, is_dir, deleted)) = self
             .rows
             .get(self.sel)
@@ -1122,23 +1015,6 @@ impl Sidebar {
                 }
                 Err(e) => self.set_msg(e),
             },
-            FileOp::PinFolder { input } => {
-                let expanded = expand_tilde(input.trim());
-                let pb = PathBuf::from(&expanded);
-                if pb.is_dir() {
-                    let canon = fs::canonicalize(&pb).unwrap_or(pb);
-                    let s = canon.display().to_string();
-                    if !self.settings.pinned_folders.contains(&s) {
-                        self.settings.pinned_folders.push(s);
-                        save_settings(&self.settings);
-                    }
-                    self.sec_folders_open = true;
-                    self.set_root(canon);
-                    self.set_msg("Pinned folder");
-                } else {
-                    self.set_msg(format!("Folder not found: {}", input.trim()));
-                }
-            }
             FileOp::ConfirmDelete { target, is_dir } => {
                 if !is_dir {
                     let _ = save_snapshot(&target, None);
@@ -1276,7 +1152,8 @@ impl Sidebar {
             screen_rows.push(draw_pills(0, &top_items, t.bar_bg, &mut new_hits));
         }
 
-        // Row 1: Quiet hairline (or hover tooltip / plain-English status toast)
+        // Row 1: Workspace Trust banner (if untrusted) OR hover tooltip / status toast / hairline
+        let trusted = self.settings.is_workspace_trusted(&self.root);
         let tip = self
             .hovered_action()
             .map(|a| a.tooltip().to_string())
@@ -1293,10 +1170,32 @@ impl Sidebar {
                     &format!(" {}", truncate(&msg, cols.saturating_sub(2))),
                     Style::new().fg(t.accent).bg(bg).italic(),
                 );
+                screen_rows.push(rb.finish(bg));
+            } else if !trusted {
+                let mut rb = RowBuf::new(2, cols, t.warn_fg, t.warn_bg);
+                let pill = " Trust ";
+                let pw = str_width(pill) + 1;
+                let msg = if compact { " \u{f023} Restricted" } else { " \u{f023} Restricted (LSP off)" };
+                let avail = cols.saturating_sub(pw + 1);
+                rb.push(&truncate(msg, avail), Style::new().fg(t.warn_fg).bg(t.warn_bg).bold());
+                if cols > rb.used + pw {
+                    rb.push(&" ".repeat(cols - rb.used - pw), Style::new().bg(t.warn_bg));
+                }
+                let x0 = rb.used;
+                if x0 + str_width(pill) <= cols {
+                    rb.push(pill, Style::new().fg(t.accent_fg).bg(t.unsaved_fg).bold());
+                    new_hits.push(HitBox {
+                        row: 1,
+                        x0,
+                        x1: rb.used,
+                        action: BtnAction::TrustWorkspace,
+                    });
+                }
+                screen_rows.push(rb.finish(t.warn_bg));
             } else {
                 rb.push(&"─".repeat(cols), Style::new().fg(t.guide_fg).bg(bg));
+                screen_rows.push(rb.finish(bg));
             }
-            screen_rows.push(rb.finish(bg));
         }
 
         // Accordion viewport
@@ -1508,39 +1407,6 @@ impl Sidebar {
                         }
                         push_scrolled_segs(&mut rb, &segs, self.scroll_x, content_cols);
                     }
-                    SidebarRow::FolderEntry {
-                        name,
-                        pinned,
-                        is_current,
-                        ..
-                    } => {
-                        row_bg = if is_sel {
-                            t.row_sel_bg
-                        } else if is_hover {
-                            t.hover_bg
-                        } else {
-                            bg
-                        };
-                        let icon = if *pinned { "★ " } else { "\u{f07b} " };
-                        let icon_fg = if *pinned { t.warn_fg } else { t.accent };
-                        let mut segs = vec![
-                            (
-                                if *is_current { "▎ ".into() } else { "  ".into() },
-                                Style::new().fg(t.accent).bg(row_bg),
-                            ),
-                            (icon.into(), Style::new().fg(icon_fg).bg(row_bg)),
-                            (
-                                name.clone(),
-                                Style::new()
-                                    .fg(if *is_current || is_sel { t.heading_fg } else { t.fg })
-                                    .bg(row_bg),
-                            ),
-                        ];
-                        if *is_current {
-                            segs.push(("  (open)".into(), Style::new().fg(t.dim_fg).bg(row_bg)));
-                        }
-                        push_scrolled_segs(&mut rb, &segs, self.scroll_x, content_cols);
-                    }
                     SidebarRow::CommitEntry { item, active } => {
                         row_bg = if *active {
                             t.pill_active_bg
@@ -1639,16 +1505,7 @@ impl Sidebar {
                 let op_row = rows - 3;
                 match op {
                     FileOp::Menu(_) => {
-                        let is_pinned = matches!(
-                            self.rows.get(self.sel),
-                            Some(SidebarRow::FolderEntry { pinned: true, .. })
-                        );
-                        let ctx_items: Vec<(&str, BtnAction, bool, bool)> = if is_pinned {
-                            vec![
-                                ("Unpin", BtnAction::CtxUnpin, false, true),
-                                ("Cancel", BtnAction::CtxCancel, false, false),
-                            ]
-                        } else if compact {
+                        let ctx_items: Vec<(&str, BtnAction, bool, bool)> = if compact {
                             vec![
                                 ("+File", BtnAction::CtxNewFile, false, false),
                                 ("+Dir", BtnAction::CtxNewDir, false, false),
@@ -1671,13 +1528,11 @@ impl Sidebar {
                     }
                     FileOp::NewFile { input, .. }
                     | FileOp::NewDir { input, .. }
-                    | FileOp::Rename { input, .. }
-                    | FileOp::PinFolder { input } => {
+                    | FileOp::Rename { input, .. } => {
                         let prompt = match op {
                             FileOp::NewFile { .. } => " +File: ",
                             FileOp::NewDir { .. } => " +Dir: ",
                             FileOp::Rename { .. } => " Rename: ",
-                            FileOp::PinFolder { .. } => " Folder: ",
                             _ => " ",
                         };
                         let mut rb = RowBuf::new(op_row + 1, cols, t.fg, t.tab_active_bg);
@@ -1917,8 +1772,7 @@ impl Sidebar {
                     match op {
                         FileOp::NewFile { input, .. }
                         | FileOp::NewDir { input, .. }
-                        | FileOp::Rename { input, .. }
-                        | FileOp::PinFolder { input } => input.push_str(&clean),
+                        | FileOp::Rename { input, .. } => input.push_str(&clean),
                         _ => {}
                     }
                 }
@@ -1931,8 +1785,7 @@ impl Sidebar {
                     match op {
                         FileOp::NewFile { input, .. }
                         | FileOp::NewDir { input, .. }
-                        | FileOp::Rename { input, .. }
-                        | FileOp::PinFolder { input } => {
+                        | FileOp::Rename { input, .. } => {
                             match key {
                                 Key::Esc => self.file_op = None,
                                 Key::Enter => self.commit_file_op(),
@@ -2055,7 +1908,6 @@ impl Sidebar {
                     Key::Char('d') if mods.none() => self.activate_row(self.sel, true, true),
                     Key::Char('/') if mods.none() => self.trigger_action(BtnAction::Find),
                     Key::Char('B') => self.trigger_action(BtnAction::ComparePick),
-                    Key::Char('u') if mods.none() => self.trigger_action(BtnAction::GoParent),
                     Key::Char('i') if mods.none() => {
                         self.settings.show_ignored = !self.settings.show_ignored;
                         save_settings(&self.settings);
@@ -2122,19 +1974,6 @@ fn push_scrolled_segs(rb: &mut RowBuf, segs: &[(String, Style)], scroll_x: usize
             }
         }
     }
-}
-
-fn expand_tilde(s: &str) -> String {
-    if let Some(rest) = s.strip_prefix("~/") {
-        if let Ok(h) = std::env::var("HOME") {
-            return format!("{h}/{rest}");
-        }
-    } else if s == "~" {
-        if let Ok(h) = std::env::var("HOME") {
-            return h;
-        }
-    }
-    s.to_string()
 }
 
 fn wake_pipe(fd: RawFd) {
@@ -2325,6 +2164,10 @@ pub fn run_sidebar(
                     sb.compare_ref = clean;
                     sb.request_git_refresh();
                     sb.rebuild_rows();
+                    dirty = true;
+                }
+                IpcMsg::TrustWorkspace { .. } => {
+                    sb.settings = load_settings();
                     dirty = true;
                 }
                 IpcMsg::Refresh => {

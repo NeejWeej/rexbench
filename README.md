@@ -15,19 +15,19 @@ Works **both ways**:
 │ ▾ CHANGED (2)   Compare ▾  ├────────────────────────────────────────┤
 │   M  sidebar.rs     src/   │  1 │ fn main() {                       │
 │   ?  notes.md              │  2 │▌    println!("fast & clean");     │
-│ ▾ FILES · project    ↑ Up  │  3 │ }                                 │
+│ ▾ FILES · project          │  3 │ }                                 │
 │   ▾ src/                   │                                        │
 │     sidebar.rs         M   │  ✓ Saved 14:03:22 · src › main.rs      │
-│ ▸ OTHER FOLDERS     + Pin  ├ Terminal ──────────────────────────────┤
-│ ▸ COMMITS           All ▾  │ $ claude                               │
-│ + New  History + Shell Help│                                        │
+│ ▸ COMMITS           All ▾  ├ Terminal ──────────────────────────────┤
+│ + New  History + Shell Help│ $ claude                               │
 └────────────────────────────┴────────────────────────────────────────┘
 ```
 
 ## What it does
 
 - **Unified live theme (light & dark)**: reads Rex's exact background/foreground via OSC 10/11 and reacts live to Rex light/dark switches (`CSI ?997`). Every pane shares the same cohesive UI.
-- **Accordion Sidebar (`CHANGED` · `FILES` · `OTHER FOLDERS` · `COMMITS`)**: uncramped 1-row header + collapsible VS Code/GitLens-style sections with a flat `CHANGED` file list (against `HEAD` or any commit/branch via `Compare ▾`), compact single-child folder folding (`a/b/c`), `OTHER FOLDERS` (pinned + sibling directories + `↑ Up`), clickable `COMMITS` history, full vertical + horizontal scrolling (right & bottom scrollbars + `Shift+wheel`), inline `+File` / `+Dir` / `Rename` / `Del`, and a plain-English footer (`+ New`, `History`, `+ Shell`, `Help`).
+- **Accordion Sidebar (`CHANGED` · `FILES` · `COMMITS`) + Workspace Trust**: strictly scoped to the current workspace with a clean 1-row header, VS Code-style Workspace Trust (`🔒 Restricted (LSP off)` until you click **`Trust`**), a GitLens-style flat `CHANGED` file list (`Compare ▾` any commit/branch), compact single-child folder folding (`a/b/c`), clickable `COMMITS` history, full vertical + horizontal scrolling (right & bottom scrollbars + `Shift+wheel`), inline `+File` / `+Dir` / `Rename` / `Del`, and a plain-English footer (`+ New`, `History`, `+ Shell`, `Help`).
+- **Safe External File Access**: type `~/path`, `/path`, or `../path` in Quick Open (`Cmd+Shift+O`), or `dir:~/other` in Project Search (`Cmd+Shift+F`), to intentionally search or inspect files outside your workspace — external files automatically open in **read-only** mode with a one-click **`Unlock Edit`** pill.
 - **Unified Editor & Viewer**:
   - Ropey-backed editing with stateful multiline syntax highlighting (20+ languages, `/* */`, `"""`, `` ` ``), autosave (1 s), plain-English `"✓ Saved HH:MM:SS"` / `"● NOT SAVED YET"` status, live git gutter with **clickable hunk peek & one-click revert**, inline **Find & Replace** (`Cmd+F` / `Cmd+H` with match count, `Aa`, `Replace`, `Replace All`), **Soft Word Wrap** (`Wrap` pill / `Alt+Z`), bottom + right clickable scrollbars, click/drag/double-click/triple-click selection, and real Mac `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` / `Cmd+F` / `Cmd+H` / `Cmd+W` via Kitty keyboard protocol.
   - Native rendered **Markdown** (`pulldown-cmark` headings, checkboxes, tables, highlighted code blocks) + inline **Kitty graphics images** in the exact same tabbed pane.
