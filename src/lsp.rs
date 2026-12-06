@@ -542,6 +542,73 @@ pub fn find_symbol_definition(
             }
         }
     }
+
+    // 3. Pure-Rust recursive fallback when `rg` is not installed (or found no hit)
+    let want_ext = cur_file.extension().and_then(|s| s.to_str());
+    let cur_canon = fs::canonicalize(cur_file).unwrap_or_else(|_| cur_file.to_path_buf());
+    let mut visited = 0usize;
+    walk_for_def(root, &cur_canon, cur_line0, want_ext, symbol, &mut visited)
+}
+
+fn walk_for_def(
+    dir: &Path,
+    cur_canon: &Path,
+    cur_line0: usize,
+    want_ext: Option<&str>,
+    symbol: &str,
+    visited: &mut usize,
+) -> Option<Location> {
+    if *visited > 2000 {
+        return None;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if matches!(
+            name,
+            ".git" | "target" | "node_modules" | ".venv" | "venv" | "__pycache__" | "dist" | "build"
+        ) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if let Some(loc) = walk_for_def(&path, cur_canon, cur_line0, want_ext, symbol, visited) {
+                return Some(loc);
+            }
+            continue;
+        }
+        if !meta.is_file() || meta.len() > 512 * 1024 {
+            continue;
+        }
+        let ext = path.extension().and_then(|s| s.to_str());
+        if matches!(ext, Some("md" | "txt" | "lock" | "svg" | "png" | "jpg")) {
+            continue;
+        }
+        if let Some(we) = want_ext {
+            if ext != Some(we) {
+                continue;
+            }
+        }
+        *visited += 1;
+        let abs = fs::canonicalize(&path).unwrap_or(path);
+        let skip = if abs == cur_canon { cur_line0 } else { usize::MAX };
+        if let Ok(text) = fs::read_to_string(&abs) {
+            if let Some(loc) = scan_text_for_def(&text, &abs, skip, symbol) {
+                return Some(loc);
+            }
+        }
+    }
     None
 }
 

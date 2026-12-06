@@ -57,8 +57,17 @@ Test changes in a separate temporary tab using a temporary `REXBENCH_STATE`.
   `src/image.rs`, `src/history.rs`, `src/lsp.rs`: core engines.
 - `lua/rexbench.lua`: native Rex actions (`Cmd+Shift+E/O/F/G`, sidebar resize)
   and Kitty-protocol `Cmd+S/Z/F/W///D` forwarding into focused `rb-editor` panes.
-- `install.sh` / `uninstall.sh`: builds release binary, installs to
-  `~/.local/bin/rexbench`, configures `~/.config/rex/init.lua`, reloads Rex.
+- `install.sh` / `uninstall.sh`: installs prebuilt release binary (with SHA256
+  check and `--from-source` fallback) to `~/.local/bin/rexbench`, configures
+  `~/.config/rex/init.lua`, reloads Rex.
+- `.github/workflows/ci.yml` & `release.yml`: cross-platform CI (Linux x86_64,
+  Linux arm64, macOS arm64) and tagged multi-arch GitHub Release tarballs +
+  `SHA256SUMS.txt`.
+
+## Workflow
+
+- Make all changes on a feature branch and open a pull request against `main`
+  so cross-platform CI validates Linux and macOS builds before merging.
 
 ## Testing rules
 

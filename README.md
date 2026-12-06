@@ -32,19 +32,23 @@ Works **both ways**:
 
 ## Install
 
-Requires Rex, `git`, and Rust (`cargo`) to build from source. Optional: `rg`, `lazygit`, and language servers (e.g. `ty`/`ruff`/`uvx`, `rust-analyzer`, `gopls`).
+Requires Rex and `git`. Optional: `rg`, `lazygit`, and language servers (e.g. `ty`/`ruff`/`uvx`, `rust-analyzer`, `gopls`).
+
+**Quick install (prebuilt binary — macOS arm64/x86_64 & Linux x86_64/arm64):**
 
 ```sh
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/NeejWeej/rexbench/main/install.sh | sh
 ```
 
-To clean up Cargo's `target/` build directory right after installing the binary:
+**Or build from source** (requires Rust / `cargo`):
 
 ```sh
-./install.sh --clean
+git clone https://github.com/NeejWeej/rexbench.git
+cd rexbench
+./install.sh --from-source          # pass --clean to remove target/ afterwards
 ```
 
-`install.sh` builds `target/release/rexbench`, copies it to `~/.local/bin/rexbench`, writes `~/.config/rex/rexbench.lua`, adds `require("rexbench").setup{}` to `~/.config/rex/init.lua` (with a backup), and runs `rex config reload`.
+`install.sh` downloads the verified release binary for your OS/architecture (or builds from source as a fallback), installs `~/.local/bin/rexbench` and `~/.config/rex/rexbench-plugin.lua`, wires `require("rexbench").setup{}` into `~/.config/rex/init.lua` (with a backup), and runs `rex config reload`.
 
 To uninstall:
 

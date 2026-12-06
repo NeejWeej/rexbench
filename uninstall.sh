@@ -7,6 +7,7 @@ BIN_DIR=${REXBENCH_BIN_DIR:-$HOME/.local/bin}
 CONFIG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/rex
 INIT=$CONFIG_DIR/init.lua
 LOADER=$CONFIG_DIR/rexbench.lua
+PLUGIN=$CONFIG_DIR/rexbench-plugin.lua
 STATE=${XDG_STATE_HOME:-$HOME/.local/state}/rexbench
 PURGE=0
 
@@ -16,7 +17,7 @@ done
 
 say() { printf 'rexbench: %s\n' "$*"; }
 
-rm -f "$LOADER"
+rm -f "$LOADER" "$PLUGIN"
 if [ -f "$INIT" ]; then
     awk '/^-- >>> rexbench/{skip=1; next} /^-- <<< rexbench/{skip=0; next} !skip' "$INIT" > "$INIT.tmp"
     mv "$INIT.tmp" "$INIT"
