@@ -221,3 +221,24 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   `sh -n install.sh uninstall.sh`, isolated `install.sh` check verifying
   `rb.rex_bin` written cleanly, and `rex config check` (0 warnings). Untested
   on physical MacBook hardware until user updates to `v2.1.3`.
+
+## Full cursor & mouse editing for Search, Quick Open, Compare, Git & Find/Replace (2026-12-06)
+
+- Added `LineInput` in `src/theme.rs` with zero-jitter cursor highlighting,
+  horizontal viewport scrolling, `←`/`→`, `Option/Ctrl+←/→` word jump,
+  `Home`/`End`/`Ctrl+A`/`Ctrl+E`, `Delete`, `Option/Ctrl+Backspace`, `Ctrl+W`/`U`/`K`,
+  `Cmd+A` select all, `Shift+←/→` selection, paste at cursor, and full mouse
+  interaction (click to position cursor, drag to select, double-click word,
+  triple-click select all).
+- Wired `LineInput` into Project Search (`Cmd+Shift+F`), Quick Open
+  (`Cmd+Shift+O`), Compare ref picker, Git Commit input (`Cmd+Shift+G`), and
+  Editor inline Find & Replace (`Cmd+F` / `Cmd+H`).
+- **Performance**: moving the cursor or clicking/selecting inside inputs never
+  re-runs `rg`, fuzzy filtering, or `find_next()`; added `ScreenDiff` row
+  diffing and preview / `diff_stat` caching to Search, Quick Open, and Compare
+  so cursor edits only transmit the single modified input row with zero disk I/O.
+- **Verified**: `cargo test --offline --locked` (24/24 passing, including
+  `test_line_input_cursor_selection_and_mouse`), `cargo build --release --offline`,
+  `sh -n install.sh uninstall.sh`, and headless Rex E2E testing keyboard arrows
+  and mouse click/drag-replace inside live `rb-search`. Untested: physical
+  macOS client mouse drags.

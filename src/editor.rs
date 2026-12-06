@@ -39,7 +39,7 @@ use crate::term::{
     Event, Key, Modifiers, MouseBtn, MouseKind, RawTerminal, TermSize, clipboard_get,
     clipboard_set, drain_stdin, parse_events_opts, take_resized,
 };
-use crate::theme::{Rgb, RowBuf, ScreenDiff, Style, Theme, icon_for, str_width, truncate};
+use crate::theme::{LineInput, Rgb, RowBuf, ScreenDiff, Style, Theme, icon_for, str_width, truncate};
 
 const MAX_EDIT_BYTES: u64 = 4 * 1024 * 1024;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(1000);
@@ -112,11 +112,14 @@ enum TabHit {
 
 #[derive(Debug, Clone)]
 struct FindBar {
-    query: String,
-    replace: String,
+    query: LineInput,
+    replace: LineInput,
     show_replace: bool,
     focus_replace: bool,
     case_sensitive: bool,
+    find_x0: usize,
+    repl_x0: usize,
+    dragging: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1562,7 +1565,7 @@ impl EditorApp {
             .filter(|s| !s.is_empty() && !s.contains('\n') && s.len() <= 120);
         if let Some(ref mut fb) = self.find_bar {
             if let Some(s) = sel {
-                fb.query = s;
+                fb.query = LineInput::new(s);
             }
             if show_replace {
                 fb.show_replace = true;
@@ -1571,14 +1574,17 @@ impl EditorApp {
                 fb.focus_replace = false;
             }
         } else {
-            let query = sel.unwrap_or_default();
+            let query = LineInput::new(sel.unwrap_or_default());
             let focus_replace = show_replace && !query.is_empty();
             self.find_bar = Some(FindBar {
                 query,
-                replace: String::new(),
+                replace: LineInput::default(),
                 show_replace,
                 focus_replace,
                 case_sensitive: false,
+                find_x0: 7,
+                repl_x0: 7,
+                dragging: false,
             });
         }
     }
@@ -1623,7 +1629,7 @@ impl EditorApp {
             .find_bar
             .as_ref()
             .filter(|fb| !fb.query.is_empty())
-            .map(|fb| (fb.query.clone(), fb.case_sensitive))
+            .map(|fb| (fb.query.text.clone(), fb.case_sensitive))
         else {
             return;
         };
@@ -1683,7 +1689,7 @@ impl EditorApp {
             .find_bar
             .as_ref()
             .filter(|fb| !fb.query.is_empty())
-            .map(|fb| (fb.query.clone(), fb.replace.clone(), fb.case_sensitive))
+            .map(|fb| (fb.query.text.clone(), fb.replace.text.clone(), fb.case_sensitive))
         else {
             return;
         };
@@ -1715,7 +1721,7 @@ impl EditorApp {
             .find_bar
             .as_ref()
             .filter(|fb| !fb.query.is_empty())
-            .map(|fb| (fb.query.clone(), fb.replace.clone(), fb.case_sensitive))
+            .map(|fb| (fb.query.text.clone(), fb.replace.text.clone(), fb.case_sensitive))
         else {
             return;
         };
@@ -2200,9 +2206,9 @@ impl EditorApp {
         let sel = doc.selection_ordered();
         let find_spec = self.find_bar.as_ref().filter(|fb| !fb.query.is_empty()).map(|fb| {
             let needle = if fb.case_sensitive {
-                fb.query.clone()
+                fb.query.text.clone()
             } else {
-                fb.query.to_ascii_lowercase()
+                fb.query.as_str().to_ascii_lowercase()
             };
             (needle, fb.case_sensitive)
         });
@@ -2425,9 +2431,9 @@ impl EditorApp {
             .filter(|fb| !fb.query.is_empty())
             .map(|fb| {
                 let needle = if fb.case_sensitive {
-                    fb.query.clone()
+                    fb.query.text.clone()
                 } else {
-                    fb.query.to_ascii_lowercase()
+                    fb.query.as_str().to_ascii_lowercase()
                 };
                 (needle, fb.case_sensitive)
             });
@@ -2881,8 +2887,8 @@ impl EditorApp {
     }
 
     fn draw_status_bar(&mut self, rows_out: &mut Vec<String>, row_idx: usize, cols: usize, t: &Theme) {
-        if let Some(fb) = self.find_bar.clone() {
-            let (cur_m, total_m) = self.count_find_matches(&fb.query, fb.case_sensitive);
+        if let Some(mut fb) = self.find_bar.take() {
+            let (cur_m, total_m) = self.count_find_matches(fb.query.as_str(), fb.case_sensitive);
             let match_lbl = if fb.query.is_empty() {
                 String::new()
             } else if total_m == 0 {
@@ -2897,15 +2903,24 @@ impl EditorApp {
             let find_box_w = (cols * 32 / 100).clamp(14, 34);
             let f_bg = if !fb.focus_replace { t.tab_active_bg } else { t.pill_bg };
             let fx0 = rb.used;
-            let mut ftxt = truncate(&fb.query, find_box_w.saturating_sub(3));
-            if !fb.focus_replace {
-                ftxt.push('▏');
-            }
-            let fpad = find_box_w.saturating_sub(str_width(&ftxt) + 2);
-            rb.push(
-                &format!(" {ftxt}{} ", " ".repeat(fpad)),
+            rb.push(" ", Style::new().bg(f_bg));
+            fb.find_x0 = rb.used;
+            let f_inner_w = find_box_w.saturating_sub(2).max(4);
+            fb.query.render(
+                &mut rb,
+                f_inner_w,
+                !fb.focus_replace,
+                "",
                 Style::new().fg(t.heading_fg).bg(f_bg),
+                Style::new().fg(t.dim_fg).bg(f_bg),
+                Style::new().fg(t.accent_fg).bg(t.accent).bold(),
+                Style::new().fg(t.heading_fg).bg(t.sel_bg),
+                Style::new().fg(t.accent).bg(f_bg),
             );
+            let f_end = fx0 + find_box_w;
+            if rb.used < f_end {
+                rb.push(&" ".repeat(f_end - rb.used), Style::new().bg(f_bg));
+            }
             let fx1 = rb.used;
             self.hits.push(HitBox { row: row_idx, x0: fx0, x1: fx1, action: TabHit::FindBox });
 
@@ -2954,15 +2969,23 @@ impl EditorApp {
                 rb.push(" Repl ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
                 let r_bg = if fb.focus_replace { t.tab_active_bg } else { t.pill_bg };
                 let rx0 = rb.used;
-                let mut rtxt = truncate(&fb.replace, find_box_w.saturating_sub(3));
-                if fb.focus_replace {
-                    rtxt.push('▏');
-                }
-                let rpad = find_box_w.saturating_sub(str_width(&rtxt) + 2);
-                rb.push(
-                    &format!(" {rtxt}{} ", " ".repeat(rpad)),
+                rb.push(" ", Style::new().bg(r_bg));
+                fb.repl_x0 = rb.used;
+                fb.replace.render(
+                    &mut rb,
+                    f_inner_w,
+                    fb.focus_replace,
+                    "",
                     Style::new().fg(t.heading_fg).bg(r_bg),
+                    Style::new().fg(t.dim_fg).bg(r_bg),
+                    Style::new().fg(t.accent_fg).bg(t.accent).bold(),
+                    Style::new().fg(t.heading_fg).bg(t.sel_bg),
+                    Style::new().fg(t.accent).bg(r_bg),
                 );
+                let r_end = rx0 + find_box_w;
+                if rb.used < r_end {
+                    rb.push(&" ".repeat(r_end - rb.used), Style::new().bg(r_bg));
+                }
                 let rx1 = rb.used;
                 self.hits.push(HitBox { row: rrow, x0: rx0, x1: rx1, action: TabHit::ReplaceBox });
                 rb.push(" ", Style::new().bg(t.bar_bg));
@@ -2993,6 +3016,7 @@ impl EditorApp {
                 }
                 rows_out.push(rb.finish(t.bar_bg));
             }
+            self.find_bar = Some(fb);
             return;
         }
 
@@ -3149,11 +3173,9 @@ impl EditorApp {
             }
             Event::Paste(text) => {
                 if let Some(ref mut fb) = self.find_bar {
-                    let clean = text.replace('\n', " ");
                     if fb.focus_replace {
-                        fb.replace.push_str(&clean);
-                    } else {
-                        fb.query.push_str(&clean);
+                        fb.replace.insert_str(&text);
+                    } else if fb.query.insert_str(&text) {
                         self.find_next(true);
                     }
                 } else if let Some(doc) = self.cur_mut() {
@@ -3243,6 +3265,43 @@ impl EditorApp {
                             .find(|h| h.row == row && col >= h.x0 && col < h.x1)
                             .cloned()
                         {
+                            if matches!(hit.action, TabHit::FindBox | TabHit::ReplaceBox) {
+                                let now = Instant::now();
+                                let clicks = if self.last_click.0 == row
+                                    && self.last_click.1 == col
+                                    && now.duration_since(self.last_click.2) < Duration::from_millis(450)
+                                {
+                                    (self.last_click.3 % 3) + 1
+                                } else {
+                                    1
+                                };
+                                self.last_click = (row, col, now, clicks);
+                                if let Some(ref mut fb) = self.find_bar {
+                                    let is_repl = hit.action == TabHit::ReplaceBox;
+                                    if is_repl {
+                                        fb.show_replace = true;
+                                    }
+                                    fb.focus_replace = is_repl;
+                                    let x0 = if is_repl { fb.repl_x0 } else { fb.find_x0 };
+                                    let rel = col.saturating_sub(x0);
+                                    let inp = if is_repl { &mut fb.replace } else { &mut fb.query };
+                                    match clicks {
+                                        1 => {
+                                            inp.click(rel, mods.shift);
+                                            fb.dragging = true;
+                                        }
+                                        2 => {
+                                            inp.select_word_at(rel);
+                                            fb.dragging = false;
+                                        }
+                                        _ => {
+                                            inp.select_all();
+                                            fb.dragging = false;
+                                        }
+                                    }
+                                }
+                                return (true, true);
+                            }
                             self.run_hit(hit.action);
                             return (true, true);
                         }
@@ -3328,6 +3387,18 @@ impl EditorApp {
                         }
                     }
                     MouseKind::Drag(MouseBtn::Left) => {
+                        if let Some(ref mut fb) = self.find_bar {
+                            if fb.dragging {
+                                let x0 = if fb.focus_replace { fb.repl_x0 } else { fb.find_x0 };
+                                let rel = col.saturating_sub(x0);
+                                if fb.focus_replace {
+                                    fb.replace.drag(rel);
+                                } else {
+                                    fb.query.drag(rel);
+                                }
+                                return (true, true);
+                            }
+                        }
                         if self.dragging_hscrollbar && !self.docs.is_empty() {
                             self.jump_hscrollbar(col, sz);
                             return (true, true);
@@ -3352,6 +3423,9 @@ impl EditorApp {
                         self.dragging = false;
                         self.dragging_scrollbar = false;
                         self.dragging_hscrollbar = false;
+                        if let Some(ref mut fb) = self.find_bar {
+                            fb.dragging = false;
+                        }
                         return (true, was_hdrag);
                     }
                     _ => return (true, false),
@@ -3536,6 +3610,15 @@ impl EditorApp {
                 self.open_find_bar(true);
                 return true;
             }
+            if primary && matches!(key, Key::Char('c')) {
+                if let Some(ref fb) = self.find_bar {
+                    let inp = if fb.focus_replace { &fb.replace } else { &fb.query };
+                    if let Some(sel) = inp.selected_text() {
+                        clipboard_set(&sel);
+                    }
+                }
+                return true;
+            }
             match key {
                 Key::Esc => {
                     self.find_bar = None;
@@ -3562,35 +3645,20 @@ impl EditorApp {
                         self.find_next(!mods.shift);
                     }
                 }
-                Key::Backspace => {
+                _ => {
                     let mut search_changed = false;
                     if let Some(ref mut fb) = self.find_bar {
                         if fb.focus_replace {
-                            fb.replace.pop();
+                            let _ = fb.replace.handle_key(key, mods);
                         } else {
-                            fb.query.pop();
-                            search_changed = true;
+                            let (_, changed) = fb.query.handle_key(key, mods);
+                            search_changed = changed;
                         }
                     }
                     if search_changed {
                         self.find_next(true);
                     }
                 }
-                Key::Char(c) if !mods.ctrl && !mods.cmd && !mods.alt => {
-                    let mut search_changed = false;
-                    if let Some(ref mut fb) = self.find_bar {
-                        if fb.focus_replace {
-                            fb.replace.push(c);
-                        } else {
-                            fb.query.push(c);
-                            search_changed = true;
-                        }
-                    }
-                    if search_changed {
-                        self.find_next(true);
-                    }
-                }
-                _ => {}
             }
             return true;
         }

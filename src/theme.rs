@@ -4,6 +4,8 @@
 use std::fmt::Write as _;
 use unicode_width::UnicodeWidthChar;
 
+use crate::term::{Key, Modifiers};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
@@ -578,6 +580,428 @@ fn rewrite_row_prefix(row_str: &mut String, new_row_1based: usize) {
     }
 }
 
+/// Fast, zero-jitter single-line text input with full keyboard cursor movement,
+/// word jumping, selection, and mouse click/drag/double-click/triple-click support.
+#[derive(Debug, Clone, Default)]
+pub struct LineInput {
+    pub text: String,
+    /// Cursor position as a character index (`0..=char_len()`).
+    pub cursor: usize,
+    /// Selection anchor as a character index.
+    pub anchor: Option<usize>,
+    /// Horizontal viewport scroll offset in display columns.
+    pub scroll: usize,
+}
+
+impl LineInput {
+    pub fn new(initial: impl Into<String>) -> Self {
+        let text = initial.into();
+        let cursor = text.chars().count();
+        Self {
+            text,
+            cursor,
+            anchor: None,
+            scroll: 0,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.anchor = None;
+        self.scroll = 0;
+    }
+
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let a = self.anchor?;
+        if a == self.cursor {
+            None
+        } else if a < self.cursor {
+            Some((a, self.cursor))
+        } else {
+            Some((self.cursor, a))
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let (lo, hi) = self.selection()?;
+        let b0 = self.char_to_byte(lo);
+        let b1 = self.char_to_byte(hi);
+        Some(self.text[b0..b1].to_string())
+    }
+
+    fn char_to_byte(&self, ci: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(ci)
+            .map(|(b, _)| b)
+            .unwrap_or(self.text.len())
+    }
+
+    fn is_word_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    fn word_left(&self, from: usize) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut i = from.min(chars.len());
+        while i > 0 && !Self::is_word_char(chars[i - 1]) {
+            i -= 1;
+        }
+        while i > 0 && Self::is_word_char(chars[i - 1]) {
+            i -= 1;
+        }
+        i
+    }
+
+    fn word_right(&self, from: usize) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        let n = chars.len();
+        let mut i = from.min(n);
+        while i < n && !Self::is_word_char(chars[i]) {
+            i += 1;
+        }
+        while i < n && Self::is_word_char(chars[i]) {
+            i += 1;
+        }
+        i
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let Some((lo, hi)) = self.selection() else {
+            return false;
+        };
+        let b0 = self.char_to_byte(lo);
+        let b1 = self.char_to_byte(hi);
+        self.text.replace_range(b0..b1, "");
+        self.cursor = lo;
+        self.anchor = None;
+        true
+    }
+
+    fn move_cursor(&mut self, target: usize, extend: bool) {
+        let target = target.min(self.char_len());
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = target;
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+    }
+
+    pub fn insert_char(&mut self, ch: char) -> bool {
+        self.delete_selection();
+        let b = self.char_to_byte(self.cursor);
+        self.text.insert(b, ch);
+        self.cursor += 1;
+        true
+    }
+
+    pub fn insert_str(&mut self, raw: &str) -> bool {
+        let clean = raw.replace(['\r', '\n'], " ");
+        if clean.is_empty() && self.selection().is_none() {
+            return false;
+        }
+        self.delete_selection();
+        let b = self.char_to_byte(self.cursor);
+        self.text.insert_str(b, &clean);
+        self.cursor += clean.chars().count();
+        true
+    }
+
+    pub fn select_all(&mut self) {
+        let len = self.char_len();
+        if len > 0 {
+            self.anchor = Some(0);
+            self.cursor = len;
+        } else {
+            self.anchor = None;
+            self.cursor = 0;
+        }
+    }
+
+    /// Map a column offset relative to the start of the rendered input text to a char index.
+    pub fn col_to_char(&self, rel_col: usize) -> usize {
+        let target_col = self.scroll + rel_col;
+        let mut acc = 0usize;
+        for (i, ch) in self.text.chars().enumerate() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+            if target_col < acc + w {
+                return i;
+            }
+            acc += w;
+        }
+        self.char_len()
+    }
+
+    pub fn click(&mut self, rel_col: usize, extend: bool) {
+        let ci = self.col_to_char(rel_col);
+        self.move_cursor(ci, extend);
+    }
+
+    pub fn drag(&mut self, rel_col: usize) {
+        let ci = self.col_to_char(rel_col);
+        self.move_cursor(ci, true);
+    }
+
+    pub fn select_word_at(&mut self, rel_col: usize) {
+        let chars: Vec<char> = self.text.chars().collect();
+        if chars.is_empty() {
+            self.cursor = 0;
+            self.anchor = None;
+            return;
+        }
+        let idx = self.col_to_char(rel_col).min(chars.len().saturating_sub(1));
+        let is_w = Self::is_word_char(chars[idx]);
+        let mut lo = idx;
+        while lo > 0 && Self::is_word_char(chars[lo - 1]) == is_w {
+            lo -= 1;
+        }
+        let mut hi = idx + 1;
+        while hi < chars.len() && Self::is_word_char(chars[hi]) == is_w {
+            hi += 1;
+        }
+        self.anchor = Some(lo);
+        self.cursor = hi;
+    }
+
+    /// Handle a keyboard event. Returns `(handled, text_changed)`.
+    /// Cursor movement returns `(true, false)` so callers skip expensive re-searches!
+    pub fn handle_key(&mut self, key: Key, mods: Modifiers) -> (bool, bool) {
+        let len = self.char_len();
+        match key {
+            Key::Left => {
+                if !mods.shift && !mods.alt && !mods.ctrl && !mods.cmd {
+                    if let Some((lo, _)) = self.selection() {
+                        self.move_cursor(lo, false);
+                        return (true, false);
+                    }
+                }
+                let target = if mods.cmd {
+                    0
+                } else if mods.alt || mods.ctrl {
+                    self.word_left(self.cursor)
+                } else {
+                    self.cursor.saturating_sub(1)
+                };
+                self.move_cursor(target, mods.shift);
+                (true, false)
+            }
+            Key::Right => {
+                if !mods.shift && !mods.alt && !mods.ctrl && !mods.cmd {
+                    if let Some((_, hi)) = self.selection() {
+                        self.move_cursor(hi, false);
+                        return (true, false);
+                    }
+                }
+                let target = if mods.cmd {
+                    len
+                } else if mods.alt || mods.ctrl {
+                    self.word_right(self.cursor)
+                } else {
+                    (self.cursor + 1).min(len)
+                };
+                self.move_cursor(target, mods.shift);
+                (true, false)
+            }
+            Key::Home => {
+                self.move_cursor(0, mods.shift);
+                (true, false)
+            }
+            Key::End => {
+                self.move_cursor(len, mods.shift);
+                (true, false)
+            }
+            Key::Char('a') if mods.ctrl => {
+                self.move_cursor(0, mods.shift);
+                (true, false)
+            }
+            Key::Char('a') if mods.cmd => {
+                self.select_all();
+                (true, false)
+            }
+            Key::Char('e') if mods.ctrl => {
+                self.move_cursor(len, mods.shift);
+                (true, false)
+            }
+            Key::Backspace => {
+                if self.delete_selection() {
+                    return (true, true);
+                }
+                if self.cursor == 0 {
+                    return (true, false);
+                }
+                let start = if mods.cmd {
+                    0
+                } else if mods.alt || mods.ctrl {
+                    self.word_left(self.cursor)
+                } else {
+                    self.cursor - 1
+                };
+                let b0 = self.char_to_byte(start);
+                let b1 = self.char_to_byte(self.cursor);
+                self.text.replace_range(b0..b1, "");
+                self.cursor = start;
+                (true, true)
+            }
+            Key::Delete => {
+                if self.delete_selection() {
+                    return (true, true);
+                }
+                if self.cursor >= len {
+                    return (true, false);
+                }
+                let end = if mods.alt || mods.ctrl {
+                    self.word_right(self.cursor)
+                } else {
+                    self.cursor + 1
+                };
+                let b0 = self.char_to_byte(self.cursor);
+                let b1 = self.char_to_byte(end);
+                self.text.replace_range(b0..b1, "");
+                (true, true)
+            }
+            Key::Char('w') if mods.ctrl => {
+                if self.delete_selection() {
+                    return (true, true);
+                }
+                if self.cursor == 0 {
+                    return (true, false);
+                }
+                let start = self.word_left(self.cursor);
+                let b0 = self.char_to_byte(start);
+                let b1 = self.char_to_byte(self.cursor);
+                self.text.replace_range(b0..b1, "");
+                self.cursor = start;
+                (true, true)
+            }
+            Key::Char('u') if mods.ctrl => {
+                if self.text.is_empty() {
+                    return (true, false);
+                }
+                if self.cursor > 0 {
+                    let b1 = self.char_to_byte(self.cursor);
+                    self.text.replace_range(..b1, "");
+                    self.cursor = 0;
+                    self.anchor = None;
+                } else {
+                    self.clear();
+                }
+                (true, true)
+            }
+            Key::Char('k') if mods.ctrl => {
+                if self.cursor >= len {
+                    return (true, false);
+                }
+                let b0 = self.char_to_byte(self.cursor);
+                self.text.truncate(b0);
+                self.anchor = None;
+                (true, true)
+            }
+            Key::Char(ch) if !mods.ctrl && !mods.cmd && !mods.alt => {
+                self.insert_char(ch);
+                (true, true)
+            }
+            _ => (false, false),
+        }
+    }
+
+    /// Render the input into `rb` within `max_w` columns with zero-jitter cursor highlighting
+    /// (steady cell positions when moving left/right or clicking) and automatic horizontal scroll.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        rb: &mut RowBuf,
+        max_w: usize,
+        focused: bool,
+        placeholder: &str,
+        text_st: Style,
+        ph_st: Style,
+        cur_st: Style,
+        sel_st: Style,
+        bar_st: Style,
+    ) {
+        if max_w == 0 {
+            return;
+        }
+        if self.text.is_empty() {
+            self.scroll = 0;
+            let mut used = 0usize;
+            if focused {
+                rb.push("▏", bar_st);
+                used = 1;
+            }
+            if !placeholder.is_empty() && max_w > used {
+                rb.push(&truncate(placeholder, max_w - used), ph_st);
+            }
+            return;
+        }
+
+        // Compute display column of cursor and adjust horizontal scroll viewport
+        let mut cursor_col = 0usize;
+        for (i, ch) in self.text.chars().enumerate() {
+            if i == self.cursor {
+                break;
+            }
+            cursor_col += UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+        }
+        let vis_w = max_w.max(1);
+        if cursor_col < self.scroll {
+            self.scroll = cursor_col;
+        } else if cursor_col + 1 > self.scroll + vis_w {
+            self.scroll = cursor_col + 1 - vis_w;
+        }
+
+        let sel = self.selection();
+        let mut acc = 0usize;
+        let mut emitted = 0usize;
+        let mut buf = [0u8; 4];
+        for (i, ch) in self.text.chars().enumerate() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+            let next = acc + w;
+            if next <= self.scroll {
+                acc = next;
+                continue;
+            }
+            if emitted + w > vis_w {
+                break;
+            }
+            let in_sel = sel.is_some_and(|(lo, hi)| i >= lo && i < hi);
+            let is_cur = focused && i == self.cursor;
+            let st = if is_cur {
+                cur_st
+            } else if in_sel {
+                sel_st
+            } else {
+                text_st
+            };
+            rb.push(ch.encode_utf8(&mut buf), st);
+            emitted += w;
+            acc = next;
+        }
+        if focused && self.cursor == self.char_len() && emitted < vis_w {
+            rb.push("▏", bar_st);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,5 +1029,45 @@ mod tests {
         assert!(!second.contains("line 9"));
         assert!(second.contains("line 10"));
         assert!(second.contains("line 11"));
+    }
+
+    #[test]
+    fn test_line_input_cursor_selection_and_mouse() {
+        let mut inp = LineInput::new("hello world");
+        assert_eq!(inp.cursor, 11);
+
+        // Arrow left does NOT mutate text (text_changed == false)
+        assert_eq!(inp.handle_key(Key::Left, Modifiers::default()), (true, false));
+        assert_eq!(inp.cursor, 10);
+
+        // Option+Left jumps to start of "world"
+        assert_eq!(
+            inp.handle_key(Key::Left, Modifiers { alt: true, ..Default::default() }),
+            (true, false)
+        );
+        assert_eq!(inp.cursor, 6);
+
+        // Insert in the middle
+        assert_eq!(inp.handle_key(Key::Char('!'), Modifiers::default()), (true, true));
+        assert_eq!(inp.as_str(), "hello !world");
+        assert_eq!(inp.cursor, 7);
+
+        // Delete forward
+        assert_eq!(inp.handle_key(Key::Delete, Modifiers::default()), (true, true));
+        assert_eq!(inp.as_str(), "hello !orld");
+
+        // Mouse click & drag selection + replace
+        inp.click(0, false);
+        assert_eq!(inp.cursor, 0);
+        inp.drag(5);
+        assert_eq!(inp.selected_text().as_deref(), Some("hello"));
+        assert_eq!(inp.insert_str("hi"), true);
+        assert_eq!(inp.as_str(), "hi !orld");
+
+        // Double-click selects word cleanly
+        inp.select_word_at(0);
+        assert_eq!(inp.selected_text().as_deref(), Some("hi"));
+        assert_eq!(inp.handle_key(Key::Backspace, Modifiers::default()), (true, true));
+        assert_eq!(inp.as_str(), " !orld");
     }
 }
