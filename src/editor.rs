@@ -7,7 +7,7 @@
 //!   plain-English saved status, full mouse + Kitty-protocol `Cmd` shortcuts, and
 //!   per-pane Unix socket IPC.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -27,7 +27,9 @@ use crate::ipc::{
     IpcMsg, Settings, load_settings, pane_socket, save_current_file, save_focused_editor,
     save_settings, send_msg, spawn_socket_server,
 };
-use crate::lsp::{Diagnostic, LspClient, lint_python_file};
+use crate::lsp::{
+    Diagnostic, LspClient, find_symbol_definition, lint_python_file, server_label_for, word_at_col,
+};
 use crate::markdown::{RenderedLine, render_markdown};
 use crate::rex::{LABEL_SIDEBAR, session_view, whoami, window_blocks};
 use crate::syntax::{
@@ -1049,6 +1051,11 @@ struct EditorApp {
     dragging_scrollbar: bool,
     dragging_hscrollbar: bool,
     lsp_clients: HashMap<String, LspClient>,
+    lsp_starting: HashSet<String>,
+    lsp_failed: HashSet<String>,
+    lsp_tx: Sender<(String, Option<LspClient>)>,
+    lsp_rx: Receiver<(String, Option<LspClient>)>,
+    wake_fd: i32,
     ipc_rx: Receiver<IpcMsg>,
     lint_tx: Sender<PathBuf>,
     diag_rx: Receiver<(PathBuf, Vec<Diagnostic>)>,
@@ -1123,6 +1130,8 @@ impl EditorApp {
             }
         });
 
+        let (lsp_tx, lsp_rx) = mpsc::channel::<(String, Option<LspClient>)>();
+
         let mut app = Self {
             root,
             docs: Vec::new(),
@@ -1146,6 +1155,11 @@ impl EditorApp {
             dragging_scrollbar: false,
             dragging_hscrollbar: false,
             lsp_clients: HashMap::new(),
+            lsp_starting: HashSet::new(),
+            lsp_failed: HashSet::new(),
+            lsp_tx,
+            lsp_rx,
+            wake_fd,
             ipc_rx,
             lint_tx,
             diag_rx,
@@ -1178,6 +1192,37 @@ impl EditorApp {
         }
     }
 
+    fn warm_lsp_for(&mut self, path: &Path) {
+        if !self.is_trusted() {
+            return;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext.is_empty()
+            || self.lsp_clients.contains_key(&ext)
+            || self.lsp_starting.contains(&ext)
+            || self.lsp_failed.contains(&ext)
+            || server_label_for(&ext).is_none()
+        {
+            return;
+        }
+        self.lsp_starting.insert(ext.clone());
+        let root = self.root.clone();
+        let tx = self.lsp_tx.clone();
+        let wake_fd = self.wake_fd;
+        thread::spawn(move || {
+            let client = LspClient::start_for(&root, &ext);
+            let _ = tx.send((ext, client));
+            unsafe {
+                let b = 1u8;
+                libc::write(wake_fd, &b as *const u8 as *const libc::c_void, 1);
+            }
+        });
+    }
+
     fn trust_current_workspace(&mut self) {
         self.settings.trust_workspace(&self.root);
         // Notify sibling sidebar pane so its Restricted banner clears immediately
@@ -1195,8 +1240,9 @@ impl EditorApp {
         }
         if let Some((p, lang)) = self.cur().map(|d| (d.path.clone(), d.lang)) {
             self.queue_lint(&p, lang);
+            self.warm_lsp_for(&p);
         }
-        self.set_msg("Workspace trusted · LSP & linters enabled");
+        self.set_msg("Workspace trusted · LSP warming up in background");
     }
 
     fn set_msg(&mut self, m: impl Into<String>) {
@@ -1278,6 +1324,7 @@ impl EditorApp {
             self.active = self.docs.len() - 1;
             self.queue_git(&p, diff_base, want_diff);
             self.queue_lint(&p, lang);
+            self.warm_lsp_for(&p);
         }
         self.publish_active();
     }
@@ -1348,39 +1395,45 @@ impl EditorApp {
         let path = doc.path.clone();
         let line0 = doc.row;
         let col0 = doc.col;
+        let line_text = doc.line_str(line0);
         let text = doc.rope.to_string();
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if ext.is_empty() {
-            self.set_msg("Go to definition is not available for this file");
-            return;
-        }
         let lang_id = match ext.as_str() {
-            "py" => "python",
+            "py" | "pyi" => "python",
             "rs" => "rust",
             "go" => "go",
             "ts" | "tsx" => "typescript",
             "js" | "jsx" => "javascript",
+            "c" | "h" => "c",
+            "cc" | "cpp" | "hpp" => "cpp",
+            "lua" => "lua",
             _ => &ext,
         };
 
-        let root = self.root.clone();
-        if !self.lsp_clients.contains_key(&ext) {
-            if let Some(c) = LspClient::start_for(&root, &ext) {
-                self.lsp_clients.insert(ext.clone(), c);
-            } else {
-                self.set_msg(format!(
-                    "No language server installed for .{ext} (e.g. ty, rust-analyzer)"
-                ));
-                return;
+        // Ensure background LSP is warming up for this language
+        self.warm_lsp_for(&path);
+
+        // 1. Try semantic LSP if already warm and running
+        let mut loc = None;
+        let mut via_lsp = false;
+        if let Some(client) = self.lsp_clients.get_mut(&ext) {
+            client.sync_doc(&path, lang_id, &text);
+            if let Some(found) = client.goto_definition(&path, line0, col0) {
+                loc = Some(found);
+                via_lsp = true;
             }
         }
-        let client = self.lsp_clients.get_mut(&ext).unwrap();
-        client.sync_doc(&path, lang_id, &text);
-        let loc = client.goto_definition(&path, line0, col0);
+
+        // 2. Instant project-wide symbol-definition fallback (while LSP warms up or when no LSP installed)
+        if loc.is_none() {
+            if let Some(word) = word_at_col(&line_text, col0) {
+                loc = find_symbol_definition(&self.root, &path, line0, &word);
+            }
+        }
 
         if let Some(target) = loc {
             self.back_stack.push(BackSpot {
@@ -1392,7 +1445,13 @@ impl EditorApp {
                 self.back_stack.remove(0);
             }
             self.open_file(&target.path, Some(target.line), Some(target.col), Some("edit"), None);
-            self.set_msg("Jumped to definition · click ◀ Back (top right) or press Ctrl+B to return");
+            self.set_msg(if via_lsp {
+                "Jumped via LSP · click ◀ Back (top right) or press Ctrl+B to return"
+            } else {
+                "Jumped to definition · click ◀ Back (top right) or press Ctrl+B to return"
+            });
+        } else if self.lsp_starting.contains(&ext) {
+            self.set_msg("LSP is still indexing — try again in a second");
         } else {
             self.set_msg("No definition found under cursor");
         }
@@ -2916,12 +2975,28 @@ impl EditorApp {
             } else {
                 format!("{} sp", doc.indent_unit.len())
             };
+            let ext = doc
+                .path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let lsp_badge = if !self.is_trusted() {
+                " · Restricted".to_string()
+            } else if let Some(c) = self.lsp_clients.get(&ext) {
+                format!(" · LSP: {}", c.label)
+            } else if self.lsp_starting.contains(&ext) {
+                " · LSP…".to_string()
+            } else {
+                " · Def ✓".to_string()
+            };
             format!(
-                "Ln {}, Col {} · {} · {} ",
+                "Ln {}, Col {} · {} · {}{} ",
                 doc.row + 1,
                 doc.col + 1,
                 indent,
-                doc.lang.label()
+                doc.lang.label(),
+                lsp_badge
             )
         };
 
@@ -3143,7 +3218,7 @@ impl EditorApp {
                                 };
                                 self.last_click = (row, col, now, clicks);
                                 self.click_body_pos(row, col);
-                                if mods.ctrl || mods.cmd {
+                                if mods.ctrl || mods.cmd || mods.alt {
                                     self.goto_definition();
                                 } else if clicks == 2 {
                                     let r = self.docs[self.active].row;
@@ -3768,6 +3843,39 @@ pub fn run_editor(
     let mut last_input_at = Instant::now();
 
     loop {
+        while let Ok((ext, client_opt)) = app.lsp_rx.try_recv() {
+            app.lsp_starting.remove(&ext);
+            if let Some(mut client) = client_opt {
+                // Immediately open currently loaded docs of this ext so the LSP indexes them right away!
+                let lang_id = match ext.as_str() {
+                    "py" | "pyi" => "python",
+                    "rs" => "rust",
+                    "go" => "go",
+                    "ts" | "tsx" => "typescript",
+                    "js" | "jsx" => "javascript",
+                    "c" | "h" => "c",
+                    "cc" | "cpp" | "hpp" => "cpp",
+                    "lua" => "lua",
+                    _ => ext.as_str(),
+                };
+                for d in &app.docs {
+                    let dext = d
+                        .path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if dext == ext {
+                        client.sync_doc(&d.path, lang_id, &d.rope.to_string());
+                    }
+                }
+                app.lsp_clients.insert(ext, client);
+                dirty = true;
+            } else {
+                app.lsp_failed.insert(ext);
+                dirty = true;
+            }
+        }
         while let Ok((p, diags)) = app.diag_rx.try_recv() {
             for d in &mut app.docs {
                 if d.path == p {
@@ -3830,6 +3938,7 @@ pub fn run_editor(
                     app.settings = load_settings();
                     if let Some((p, lang)) = app.cur().map(|d| (d.path.clone(), d.lang)) {
                         app.queue_lint(&p, lang);
+                        app.warm_lsp_for(&p);
                     }
                     dirty = true;
                 }

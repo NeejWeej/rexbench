@@ -1,12 +1,15 @@
-//! Lightweight LSP JSON-RPC client (Go to Definition) and Python linter runner (`ruff` + `ty`).
-//! Zero async runtime bloat: one clean request/response thread per server on demand.
+//! Lightweight LSP JSON-RPC client (Go to Definition) + instant symbol-definition fallback
+//! + Python linter runner (`ruff` + `ty`).
+//! Zero async runtime bloat: clean stdio threads on demand + background warmup.
 
 use std::collections::HashMap;
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -17,11 +20,63 @@ pub struct Diagnostic {
     pub message: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Location {
     pub path: PathBuf,
     pub line: usize, // 1-based
     pub col: usize,  // 1-based
+}
+
+/// Resolve an executable across `PATH` plus common user install dirs (`~/.cargo/bin`, `~/.local/bin`, Homebrew).
+pub fn find_bin(name: &str) -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        for sub in [".cargo/bin", ".local/bin", ".local/share/mise/shims"] {
+            let cand = Path::new(&home).join(sub).join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let cand = Path::new(sys).join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Name of the LSP server binary available for `ext`, if any.
+pub fn server_label_for(ext: &str) -> Option<&'static str> {
+    match ext {
+        "py" | "pyi" => {
+            if find_bin("ty").is_some() {
+                Some("ty")
+            } else if find_bin("basedpyright-langserver").is_some() {
+                Some("basedpyright")
+            } else if find_bin("pyright-langserver").is_some() {
+                Some("pyright")
+            } else if find_bin("uvx").is_some() {
+                Some("ty (uvx)")
+            } else {
+                None
+            }
+        }
+        "rs" => find_bin("rust-analyzer").map(|_| "rust-analyzer"),
+        "go" => find_bin("gopls").map(|_| "gopls"),
+        "ts" | "tsx" | "js" | "jsx" => find_bin("typescript-language-server").map(|_| "tsserver"),
+        "c" | "h" | "cc" | "cpp" | "hpp" => find_bin("clangd").map(|_| "clangd"),
+        "lua" => find_bin("lua-language-server").map(|_| "lua-ls"),
+        _ => None,
+    }
 }
 
 /// Run `ruff` and `ty` (or `uvx` fallback) on a Python file and return line diagnostics.
@@ -47,17 +102,20 @@ pub fn lint_python_file(path: &Path) -> Vec<Diagnostic> {
 }
 
 fn run_pytool(tool: &str, args: &[&str]) -> Option<String> {
-    let direct = Command::new(tool)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    if let Ok(out) = direct {
-        return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+    if let Some(bin) = find_bin(tool) {
+        if let Ok(out) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
     }
+    let uvx = find_bin("uvx")?;
     let mut uv_args = vec!["--quiet", tool];
     uv_args.extend_from_slice(args);
-    let out = Command::new("uvx")
+    let out = Command::new(uvx)
         .args(&uv_args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -67,7 +125,6 @@ fn run_pytool(tool: &str, args: &[&str]) -> Option<String> {
 }
 
 fn parse_concise_diag(line: &str, tool: &str) -> Option<Diagnostic> {
-    // Format: path/to/file.py:12:5: E123 message
     let rest = line.split_once(".py:")?.1;
     let (line_s, after_line) = rest.split_once(':')?;
     let line_num = line_s.trim().parse::<usize>().ok()?.saturating_sub(1);
@@ -86,10 +143,11 @@ fn parse_concise_diag(line: &str, tool: &str) -> Option<Diagnostic> {
     })
 }
 
-/// Minimal stdio JSON-RPC client for Go to Definition (supports Python `ty server` and `rust-analyzer`).
+/// Minimal stdio JSON-RPC client for Go to Definition.
 pub struct LspClient {
+    pub label: &'static str,
     _child: Child,
-    stdin: ChildStdin,
+    stdin: Arc<Mutex<ChildStdin>>,
     next_id: i64,
     pending: Arc<Mutex<HashMap<i64, std::sync::mpsc::Sender<Value>>>>,
     opened: HashMap<PathBuf, i64>,
@@ -97,39 +155,29 @@ pub struct LspClient {
 
 impl LspClient {
     pub fn start_for(root: &Path, ext: &str) -> Option<Self> {
-        let (bin, args): (&str, Vec<&str>) = match ext {
-            "py" => {
-                if which("ty") {
-                    ("ty", vec!["server"])
-                } else if which("pyright-langserver") {
-                    ("pyright-langserver", vec!["--stdio"])
-                } else if which("uvx") {
-                    ("uvx", vec!["--quiet", "ty", "server"])
+        let (label, bin, args): (&'static str, PathBuf, Vec<&str>) = match ext {
+            "py" | "pyi" => {
+                if let Some(p) = find_bin("ty") {
+                    ("ty", p, vec!["server"])
+                } else if let Some(p) = find_bin("basedpyright-langserver") {
+                    ("basedpyright", p, vec!["--stdio"])
+                } else if let Some(p) = find_bin("pyright-langserver") {
+                    ("pyright", p, vec!["--stdio"])
+                } else if let Some(p) = find_bin("uvx") {
+                    ("ty", p, vec!["--quiet", "ty", "server"])
                 } else {
                     return None;
                 }
             }
-            "rs" => {
-                if which("rust-analyzer") {
-                    ("rust-analyzer", vec![])
-                } else {
-                    return None;
-                }
-            }
-            "go" => {
-                if which("gopls") {
-                    ("gopls", vec![])
-                } else {
-                    return None;
-                }
-            }
-            "ts" | "tsx" | "js" | "jsx" => {
-                if which("typescript-language-server") {
-                    ("typescript-language-server", vec!["--stdio"])
-                } else {
-                    return None;
-                }
-            }
+            "rs" => ("rust-analyzer", find_bin("rust-analyzer")?, vec![]),
+            "go" => ("gopls", find_bin("gopls")?, vec![]),
+            "ts" | "tsx" | "js" | "jsx" => (
+                "tsserver",
+                find_bin("typescript-language-server")?,
+                vec!["--stdio"],
+            ),
+            "c" | "h" | "cc" | "cpp" | "hpp" => ("clangd", find_bin("clangd")?, vec![]),
+            "lua" => ("lua-ls", find_bin("lua-language-server")?, vec![]),
             _ => return None,
         };
 
@@ -142,11 +190,12 @@ impl LspClient {
             .spawn()
             .ok()?;
 
-        let stdin = child.stdin.take()?;
+        let stdin = Arc::new(Mutex::new(child.stdin.take()?));
         let stdout = child.stdout.take()?;
         let pending: Arc<Mutex<HashMap<i64, std::sync::mpsc::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_reader = Arc::clone(&pending);
+        let stdin_reader = Arc::clone(&stdin);
 
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -156,15 +205,22 @@ impl LspClient {
                 loop {
                     header.clear();
                     match reader.read_line(&mut header) {
-                        Ok(0) | Err(_) => return,
+                        Ok(0) | Err(_) => {
+                            if let Ok(mut m) = pending_reader.lock() {
+                                m.clear();
+                            }
+                            return;
+                        }
                         Ok(_) => {}
                     }
                     let h = header.trim();
                     if h.is_empty() {
                         break;
                     }
-                    if let Some(v) = h.strip_prefix("Content-Length:") {
-                        content_len = v.trim().parse().unwrap_or(0);
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
                     }
                 }
                 if content_len == 0 || content_len > 16 * 1024 * 1024 {
@@ -172,10 +228,30 @@ impl LspClient {
                 }
                 let mut body = vec![0u8; content_len];
                 if reader.read_exact(&mut body).is_err() {
+                    if let Ok(mut m) = pending_reader.lock() {
+                        m.clear();
+                    }
                     return;
                 }
                 if let Ok(msg) = serde_json::from_slice::<Value>(&body) {
-                    if let Some(id) = msg.get("id").and_then(|v| v.as_i64()) {
+                    let has_method = msg.get("method").is_some();
+                    let has_id = msg.get("id").is_some();
+                    if has_method && has_id {
+                        // Reply to server-initiated requests (e.g. rust-analyzer's registerCapability /
+                        // workDoneProgress/create / workspace/configuration) so the server never stalls!
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": Value::Null,
+                        });
+                        if let Ok(s) = serde_json::to_string(&reply) {
+                            let frame = format!("Content-Length: {}\r\n\r\n{}", s.len(), s);
+                            if let Ok(mut w) = stdin_reader.lock() {
+                                let _ = w.write_all(frame.as_bytes());
+                                let _ = w.flush();
+                            }
+                        }
+                    } else if let Some(id) = msg.get("id").and_then(|v| v.as_i64()) {
                         if let Some(tx) = pending_reader.lock().ok().and_then(|mut m| m.remove(&id)) {
                             let _ = tx.send(msg);
                         }
@@ -185,6 +261,7 @@ impl LspClient {
         });
 
         let mut client = Self {
+            label,
             _child: child,
             stdin,
             next_id: 1,
@@ -193,18 +270,25 @@ impl LspClient {
         };
 
         let root_uri = path_to_uri(root);
+        let root_name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace");
         let _ = client.request(
             "initialize",
             json!({
                 "processId": std::process::id(),
                 "rootUri": root_uri,
+                "workspaceFolders": [{ "uri": root_uri, "name": root_name }],
                 "capabilities": {
+                    "workspace": { "workspaceFolders": true },
                     "textDocument": {
                         "definition": { "linkSupport": true }
                     }
                 }
             }),
-        );
+            Duration::from_secs(6),
+        )?;
         client.notify("initialized", json!({}));
         Some(client)
     }
@@ -214,7 +298,10 @@ impl LspClient {
             return false;
         };
         let frame = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
-        self.stdin.write_all(frame.as_bytes()).is_ok() && self.stdin.flush().is_ok()
+        let Ok(mut w) = self.stdin.lock() else {
+            return false;
+        };
+        w.write_all(frame.as_bytes()).is_ok() && w.flush().is_ok()
     }
 
     fn notify(&mut self, method: &str, params: Value) {
@@ -226,7 +313,7 @@ impl LspClient {
         let _ = self.write_msg(&msg);
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Option<Value> {
+    fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Option<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -240,7 +327,7 @@ impl LspClient {
         if !self.write_msg(&msg) {
             return None;
         }
-        rx.recv_timeout(std::time::Duration::from_secs(3)).ok()
+        rx.recv_timeout(timeout).ok()
     }
 
     pub fn sync_doc(&mut self, path: &Path, lang_id: &str, text: &str) {
@@ -278,6 +365,7 @@ impl LspClient {
                 "textDocument": { "uri": path_to_uri(path) },
                 "position": { "line": line0, "character": col0 }
             }),
+            Duration::from_secs(3),
         )?;
         let res = resp.get("result")?;
         let loc = if let Some(arr) = res.as_array() {
@@ -304,14 +392,155 @@ impl LspClient {
     }
 }
 
-fn which(bin: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+/// Extract identifier word under `col0` in `line`.
+pub fn word_at_col(line: &str, col0: usize) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let is_id = |c: char| c.is_alphanumeric() || c == '_';
+    let mut i = col0.min(chars.len().saturating_sub(1));
+    if !is_id(chars[i]) {
+        if i > 0 && is_id(chars[i - 1]) {
+            i -= 1;
+        } else {
+            return None;
+        }
+    }
+    let mut start = i;
+    while start > 0 && is_id(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = i + 1;
+    while end < chars.len() && is_id(chars[end]) {
+        end += 1;
+    }
+    let w: String = chars[start..end].iter().collect();
+    if w.len() >= 2 && !w.chars().all(|c| c.is_ascii_digit()) {
+        Some(w)
+    } else {
+        None
+    }
+}
+
+/// Fast project-wide symbol-definition fallback (used while an LSP is still indexing,
+/// or for languages without an installed language server).
+pub fn find_symbol_definition(
+    root: &Path,
+    cur_file: &Path,
+    cur_line0: usize,
+    symbol: &str,
+) -> Option<Location> {
+    if symbol.is_empty() {
+        return None;
+    }
+    // Regex matching common declarations across Rust, Python, JS/TS, Go, Lua, C/C++, Java/Kotlin
+    let escaped: String = symbol
+        .chars()
+        .map(|c| {
+            if matches!(c, '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\') {
+                format!("\\{c}")
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    let pattern = format!(
+        r"(^|\s)(pub(\([^)]*\))?\s+)?(async\s+|unsafe\s+|const\s+|export\s+|default\s+|local\s+|static\s+|abstract\s+)*(fn|struct|enum|trait|type|mod|const|static|macro_rules!|def|class|function|interface|func)\s+{escaped}\b"
+    );
+
+    // 1. Check current file first (instant)
+    if let Ok(text) = fs::read_to_string(cur_file) {
+        if let Some(loc) = scan_text_for_def(&text, cur_file, cur_line0, symbol) {
+            return Some(loc);
+        }
+    }
+
+    // 2. Project-wide `rg` search
+    if let Some(rg) = find_bin("rg") {
+        if let Ok(out) = Command::new(rg)
+            .args([
+                "--line-number",
+                "--column",
+                "--no-heading",
+                "--color=never",
+                "--max-count=10",
+                "--glob",
+                "!.git",
+                "--glob",
+                "!target",
+                "--glob",
+                "!node_modules",
+                "-e",
+                &pattern,
+            ])
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                let mut parts = line.splitn(4, ':');
+                if let (Some(f), Some(ln), Some(c), Some(_)) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                {
+                    if let (Ok(lnum), Ok(cnum)) = (ln.parse::<usize>(), c.parse::<usize>()) {
+                        let abs = fs::canonicalize(root.join(f)).unwrap_or_else(|_| root.join(f));
+                        if abs == cur_file && lnum == cur_line0 + 1 {
+                            continue;
+                        }
+                        return Some(Location {
+                            path: abs,
+                            line: lnum,
+                            col: cnum,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scan_text_for_def(text: &str, file: &Path, skip_line0: usize, sym: &str) -> Option<Location> {
+    let keywords = [
+        "fn ", "struct ", "enum ", "trait ", "type ", "mod ", "const ", "static ",
+        "def ", "class ", "function ", "interface ", "func ", "macro_rules! ",
+    ];
+    for (idx, line) in text.lines().enumerate() {
+        if idx == skip_line0 {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
+            continue;
+        }
+        for kw in keywords {
+            let needle = format!("{kw}{sym}");
+            if let Some(pos) = line.find(&needle) {
+                let after = pos + needle.len();
+                let ok_end = line[after..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                let ok_start = pos == 0
+                    || line[..pos]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                if ok_start && ok_end {
+                    let col = line[..pos + kw.len()].chars().count() + 1;
+                    return Some(Location {
+                        path: file.to_path_buf(),
+                        line: idx + 1,
+                        col,
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 fn path_to_uri(path: &Path) -> String {
@@ -337,4 +566,21 @@ fn uri_to_path(uri: &str) -> Option<PathBuf> {
         i += 1;
     }
     Some(PathBuf::from(String::from_utf8_lossy(&out).into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_word_at_col_and_symbol_fallback() {
+        assert_eq!(word_at_col("    self.goto_definition();", 12).as_deref(), Some("goto_definition"));
+        assert_eq!(word_at_col("let x = Foo::new();", 9).as_deref(), Some("Foo"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let main_rs = root.join("src/main.rs");
+        let loc = find_symbol_definition(root, &main_rs, 0, "run_editor")
+            .expect("expected fallback definition for run_editor");
+        assert!(loc.path.ends_with("src/editor.rs"), "got {:?}", loc.path);
+        assert!(loc.line > 100);
+    }
 }

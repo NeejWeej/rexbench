@@ -536,3 +536,31 @@ Removed `OTHER FOLDERS` / `↑ Up` from the sidebar per user feedback so a workb
   - Project Search (`Cmd+Shift+F`) supports `dir:<path>` (e.g. `dir:~/other-dir query`) to search another directory on demand without touching the sidebar root.
 - Verification: `cargo test --offline` (19/19 pass, including external read-only guard test), `cargo build --release --offline`, `./install.sh`, and a live temporary Rex tab E2E test verifying Restricted Mode -> 1-click Trust, external file read-only protection -> Unlock Edit, and `dir:` search outside the workspace.
 - Untested: real macOS client interaction, macOS Rex server, and SSH hosts.
+
+
+## Background LSP warmup, server-request replies, live LSP badge & instant symbol fallback (2026-12-06)
+
+Fixed Go-to-Definition reliability so jumping to definitions works immediately after trusting a workspace:
+- **`src/lsp.rs`**:
+  - Added `find_bin` checking `PATH` plus `~/.cargo/bin`, `~/.local/bin`, `~/.local/share/mise/shims`, `/opt/homebrew/bin`, and `/usr/local/bin` (so `rust-analyzer` and `uvx` are found even when Rex's inherited `PATH` is minimal).
+  - Replied to server-initiated JSON-RPC requests (`workspace/configuration`, `client/registerCapability`, `window/workDoneProgress/create`) and matched `Content-Length` case-insensitively so `rust-analyzer` never stalls.
+  - Added instant project-wide symbol-definition fallback (`word_at_col` + `find_symbol_definition`) so Go-to-Definition works in < 30 ms even while an LSP is still indexing or for languages without an installed language server.
+- **`src/editor.rs`**:
+  - Warms up the language server in a background thread as soon as a trusted workspace opens a file (or the instant you click `Trust`), and syncs open docs once ready.
+  - Clears pending JSON-RPC waiters immediately on server EOF/exit so missing or
+    rustup-shim LSP binaries fail in < 1 ms instead of stalling 6 s, and records
+    `lsp_failed` per extension so failed shims aren't retried on every open.
+  - Shows live **`LSP: <server>`** (or `Def ✓` when using built-in symbol jump /
+    `LSP…` while starting / `Restricted` before trusting) right in the
+    bottom-right status bar.
+  - Accepts **Right-click**, **`F12`**, **`Option+Click`**, **`Ctrl+Click`**,
+    and **`Cmd+Click`** to jump to definition (with `◀ Back` / `Ctrl+B` to return).
+- Verification: `cargo test --offline` (20/20 pass, including `word_at_col` +
+  `find_symbol_definition` test), `cargo build --release --offline`, `./install.sh`,
+  and live temporary Rex tab E2E test verifying fast-fail on the uninstalled
+  `rust-analyzer` rustup shim (`Def ✓`), right-click Go-to-Definition jumping
+  from `src/main.rs` to `pub fn run_editor` in `src/editor.rs`, and clicking
+  `◀ Back` returning cleanly.
+- Untested: real `rust-analyzer` component (not installed on host toolchain;
+  `rustup component add rust-analyzer` enables it), real macOS client
+  Option/Cmd-click behavior, macOS Rex server, and SSH hosts.
