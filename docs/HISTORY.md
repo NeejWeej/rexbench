@@ -196,3 +196,28 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   `test_expand_tilde_and_target_routing`), `cargo build --release --offline`,
   `rexbench --version`, and `sh -n install.sh uninstall.sh`. Untested on macOS
   physical hardware (validated via GitHub Actions CI).
+
+## v2.1.3: macOS `Rex Server.app` binary resolution for Lua shortcuts (2026-12-06)
+
+- **Root cause fixed**: On macOS, the local Rex server bundles `rex` inside
+  `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex`
+  (with spaces), which wasn't in `lua/rexbench.lua`'s `full_path()` or Rust's
+  `Command::new("rex")` lookup. As a result, Lua shortcuts spawning `rexbench`
+  via `rex.exec.start` (`Cmd+Shift+B`, `Cmd+Shift+F`, `Cmd+Shift+O`,
+  `Cmd+Shift+G`) silently failed to find `rex`.
+- **3-layer fix (`src/rex.rs`, `src/guard.rs`, `src/sidebar.rs`, `src/main.rs`,
+  `lua/rexbench.lua`, `install.sh`)**:
+  - Added cached `rex_bin()` / `rex_cmd()` in `src/rex.rs` checking
+    `REXBENCH_REX_BIN`, `PATH`, macOS `Rex Server.app` & `Rex.app` bundles,
+    `~/.local/bin`, and Homebrew, and routed all `rex` invocations through it.
+  - Added `M.rex_bin`, macOS `Rex Server.app` / `Rex.app` dirs in `full_path()`,
+    and `exec_env()` (passing `HOME`, `TMPDIR`, `REX_SESSION`, and
+    `REXBENCH_REX_BIN`) in `lua/rexbench.lua`.
+  - Updated `install.sh` to record `rb.rex_bin = "$(command -v rex)"` in
+    `~/.config/rex/rexbench.lua`.
+  - Bumped `Cargo.toml` to `2.1.3` (also ships PR #4's `rexbench FILE`,
+    `rexbench update`, and `--version`).
+- **Verified**: `cargo test --offline`, `cargo build --release --offline`,
+  `sh -n install.sh uninstall.sh`, isolated `install.sh` check verifying
+  `rb.rex_bin` written cleanly, and `rex config check` (0 warnings). Untested
+  on physical MacBook hardware until user updates to `v2.1.3`.

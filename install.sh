@@ -208,12 +208,17 @@ fi
 mkdir -p "$CONFIG_DIR"
 lua_plugin=$(printf '%s' "$PLUGIN" | sed 's/\\/\\\\/g; s/"/\\"/g')
 lua_bin=$(printf '%s' "$BIN_DIR/rexbench" | sed 's/\\/\\\\/g; s/"/\\"/g')
+rex_path=$(command -v rex 2>/dev/null || true)
+lua_rex=$(printf '%s' "$rex_path" | sed 's/\\/\\\\/g; s/"/\\"/g')
 cat > "$LOADER" <<EOF
 -- installed by rexbench; install.sh rewrites it
 local rb = dofile("$lua_plugin")
 rb.bin = "$lua_bin"
-return rb
 EOF
+if [ -n "$rex_path" ]; then
+    printf 'rb.rex_bin = "%s"\n' "$lua_rex" >> "$LOADER"
+fi
+printf 'return rb\n' >> "$LOADER"
 
 if [ -f "$INIT" ] && grep -q 'require("rexbench")' "$INIT"; then
     say "$INIT already loads rexbench"

@@ -2016,7 +2016,7 @@ fn wake_pipe(fd: RawFd) {
 }
 
 fn follow_terminal_events(block_id: String, tx: Sender<PathBuf>, wake_fd: RawFd) {
-    let Ok(mut child) = Command::new("rex")
+    let Ok(mut child) = crate::rex::rex_cmd()
         .args(["events", "-s", &block_id, "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
