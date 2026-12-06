@@ -139,3 +139,23 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   collapsed on `lua/rexbench.lua`), and toggle back ON (instant reveal).
 - **Untested**: physical macOS clicks and live split-pane focus switching on a
   macOS Rex client.
+
+## CI, multi-arch release builds & prebuilt installer (2026-12-06)
+
+- Added `.github/workflows/ci.yml` running `sh -n install.sh uninstall.sh`,
+  `cargo test --locked`, and `cargo build --release --locked` on `ubuntu-latest`,
+  `ubuntu-24.04-arm`, and `macos-latest` for every PR and `main` push.
+- Added `.github/workflows/release.yml` building release tarballs +
+  `SHA256SUMS.txt` on `v*` tags for `aarch64-apple-darwin`,
+  `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, and
+  `aarch64-unknown-linux-gnu` and publishing them to the GitHub Release.
+- Updated `install.sh` (and `uninstall.sh`) to download and SHA256-verify
+  prebuilt release tarballs (supporting standalone `curl ... | sh` installs,
+  `--version`, `--from-source`, and automatic local source fallback), copying
+  `lua/rexbench.lua` into `~/.config/rex/rexbench-plugin.lua` so the Rex plugin
+  does not depend on keeping a cloned directory.
+- Verified locally: `sh -n install.sh uninstall.sh`, `./install.sh --help`,
+  isolated `--from-source` install & `uninstall.sh` round-trip in `/tmp`, and
+  `cargo test --offline --locked`. Untested until PR CI completes: GitHub Actions
+  macOS & Linux arm64 runners and live prebuilt download once a tagged release
+  publishes tarballs.
