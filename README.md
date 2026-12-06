@@ -26,9 +26,9 @@ Works **both ways**:
 ## What it does
 
 - **Unified live theme (light & dark)**: reads Rex's exact background/foreground via OSC 10/11 and reacts live to Rex light/dark switches (`CSI ?997`). Every pane shares the same cohesive UI.
-- **Single sleek Sidebar**: collapsible hierarchical tree with Nerd Font icons, IntelliJ-style git status colors, dirty-folder propagation, deleted-file ghosts, clickable `All` / `Changed` / `vs main` / `▾` (**GitLens-style compare against any branch or commit**, also `B`), hover tooltips, active-file following, and terminal `cd` following.
+- **Single sleek Sidebar**: collapsible hierarchical tree with Nerd Font icons, IntelliJ-style git status colors, dirty-folder propagation, deleted-file ghosts, inline **New File / New Folder / Rename / Delete** (`+` or right-click; auto-snapshots files before delete), clickable `All` / `Changed` / `vs main` / `▾` (**GitLens-style compare against any branch or commit**, also `B`), hover tooltips, active-file following, and terminal `cd` following.
 - **Unified Editor & Viewer**:
-  - Ropey-backed editing with fast built-in syntax highlighting (20+ languages), autosave (1 s), plain-English `"✓ Saved HH:MM:SS"` / `"● NOT SAVED YET"` status, live git gutter, click/drag/double-click/triple-click selection, and real Mac `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` / `Cmd+F` / `Cmd+W` via Kitty keyboard protocol.
+  - Ropey-backed editing with stateful multiline syntax highlighting (20+ languages, `/* */`, `"""`, `` ` ``), autosave (1 s), plain-English `"✓ Saved HH:MM:SS"` / `"● NOT SAVED YET"` status, live git gutter with **clickable hunk peek & one-click revert**, inline **Find & Replace** (`Cmd+F` / `Cmd+H` with match count, `Aa`, `Replace`, `Replace All`), **Soft Word Wrap** (`Wrap` pill / `Alt+Z`), bottom + right clickable scrollbars, click/drag/double-click/triple-click selection, and real Mac `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` / `Cmd+F` / `Cmd+H` / `Cmd+W` via Kitty keyboard protocol.
   - Native rendered **Markdown** (`pulldown-cmark` headings, checkboxes, tables, highlighted code blocks) + inline **Kitty graphics images** in the exact same tabbed pane.
   - Unlimited **side-by-side editor splits** + one-click tab pop-out (`◫`).
   - Automatic **File History** snapshots with visual diff-and-restore.
@@ -76,7 +76,8 @@ Almost everything is a clickable button in the sidebar or tab bar. Keyboard shor
 | `Cmd+Shift+G` / `Ctrl+G` | Built-in Git changes, diff & commit |
 | `Ctrl+Cmd+←` / `Ctrl+Cmd+→` | Make sidebar narrower / wider |
 | `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` | Save / Undo / Redo inside Rexbench editors |
-| `Cmd+F` / `Cmd+W` / `Cmd+/` / `Cmd+D` | Find / Close tab / Comment / Duplicate |
+| `Cmd+F` / `Cmd+H` / `Cmd+W` / `Cmd+/` / `Cmd+D` | Find / Find & Replace / Close tab / Comment / Duplicate |
+| `Alt+Z` / `Wrap` pill | Toggle soft word wrap in the editor |
 | `F12` / Right-click / `Cmd+Click` | Go to definition (`Ctrl+B` or `◀ Back` returns) |
 
 From any terminal inside Rex:

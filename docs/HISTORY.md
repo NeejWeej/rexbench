@@ -470,3 +470,37 @@ Addressed accidental Rex sidebar opens during horizontal scrolling in wide files
   `rex config check`, `./install.sh`, and a live temporary Rex tab E2E test.
 - Untested: real macOS trackpad swipe gesture feel on physical MacBook
   hardware, macOS Rex server, and SSH hosts.
+
+
+## v2.1: Multiline syntax, Find & Replace, Soft Word Wrap, Hunk Peek/Revert & Sidebar File Ops (2026-12-06)
+
+Added the full daily-driver editing & file-management polish set:
+- **Stateful multiline syntax highlighting (`src/syntax.rs`, `src/editor.rs`)**:
+  - Added `LexState` (`Normal`, nested `BlockComment(depth)`, `HtmlComment`,
+    `TripleDouble`, `TripleSingle`, `Backtick`, `LuaBlockComment`),
+    `highlight_line_with_state`, and lazy per-document `syn_states` table so
+    block comments, Python docstrings, and JS/Go template strings highlight
+    accurately across lines with zero extra dependencies.
+- **Inline Find & Replace (`src/editor.rs`, `lua/rexbench.lua`)**:
+  - Upgraded `Cmd+F` / `Cmd+H` (and `Option+Cmd+F`, `Ctrl+F/H`) to a clickable
+    1-row/2-row Find & Replace bar pre-filled from the current selection, with
+    live `cur/total` match counter, `▲`/`▼` navigation, `Aa` case sensitivity,
+    `Replace ▾`, `Replace`, and single-undo `Replace All`.
+- **Soft Word Wrap (`src/editor.rs`, `lua/rexbench.lua`)**:
+  - Added clickable `Wrap` pill in the editor tab bar and `Alt+Z` toggle
+    (persisted in `Settings.soft_wrap`), with `↪` continuation gutters and exact
+    click/drag coordinate mapping across wrapped lines (`wrap_rows`).
+- **Clickable Git Gutter Hunk Peek & Revert (`src/git.rs`, `src/editor.rs`)**:
+  - Added `hunk_at_line` and `Doc::revert_hunk`. Clicking any git gutter mark
+    (`▎`/`▁`) opens a compact inline hunk peek panel showing `- old` / `+ new`
+    lines against `HEAD` or the active GitLens compare ref, with one-click
+    `↺ Revert hunk` (undoable via `Cmd+Z`) and `Copy old`.
+- **Sidebar File Operations (`src/sidebar.rs`)**:
+  - Added clickable `+` pill and right-click inline context bar (`+File`,
+    `+Dir`, `Rename`, `Del`, `Diff`, plus `a` / `A` / `R`/`F2` / `D`), safe
+    project-root path validation, confirmation prompt on delete, and automatic
+    File History snapshot before deleting files.
+- Verification: `cargo test --offline` (18/18 pass), `cargo build --release --offline`,
+  `./install.sh`, `rex config check`, and live temporary Rex tab E2E test
+  verifying Find & Replace, Word Wrap, Hunk Peek/Revert, and Sidebar create/rename/delete.
+- Untested: real macOS client Cmd+H / Alt+Z keypresses, macOS Rex server, and SSH hosts.

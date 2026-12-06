@@ -191,23 +191,67 @@ pub struct Span {
     pub style: Style,
 }
 
-/// Highlight one line of source code into styled spans.
+/// Cross-line lexer state for accurate multiline comments and strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LexState {
+    #[default]
+    Normal,
+    BlockComment(u8),
+    HtmlComment,
+    TripleDouble,
+    TripleSingle,
+    Backtick,
+    LuaBlockComment,
+}
+
+/// Highlight one line of source code starting from `LexState::Normal`.
 pub fn highlight_line(line: &str, lang: Lang, theme: &Theme) -> Vec<Span> {
+    highlight_line_with_state(line, lang, theme, LexState::Normal).0
+}
+
+/// Highlight one line of source code carrying `LexState` across lines.
+pub fn highlight_line_with_state(
+    line: &str,
+    lang: Lang,
+    theme: &Theme,
+    state: LexState,
+) -> (Vec<Span>, LexState) {
     if line.is_empty() {
-        return Vec::new();
+        return (Vec::new(), state);
     }
     match lang {
-        Lang::Plain => vec![Span {
-            text: line.to_string(),
-            style: Style::new().fg(theme.fg),
-        }],
-        Lang::Diff => highlight_diff_line(line, theme),
-        Lang::Json => highlight_json_line(line, theme),
-        Lang::Yaml | Lang::Toml => highlight_kv_line(line, lang, theme),
-        Lang::Markdown => highlight_md_source_line(line, theme),
-        Lang::HtmlXml => highlight_html_line(line, theme),
-        _ => highlight_code_line(line, lang, theme),
+        Lang::Plain => (
+            vec![Span {
+                text: line.to_string(),
+                style: Style::new().fg(theme.fg),
+            }],
+            LexState::Normal,
+        ),
+        Lang::Diff => (highlight_diff_line(line, theme), LexState::Normal),
+        Lang::Json => (highlight_json_line(line, theme), LexState::Normal),
+        Lang::Yaml | Lang::Toml => highlight_kv_line(line, lang, theme, state),
+        Lang::Markdown => (highlight_md_source_line(line, theme), LexState::Normal),
+        Lang::HtmlXml => highlight_html_line(line, theme, state),
+        _ => highlight_code_line(line, lang, theme, state),
     }
+}
+
+/// Fast state transition across a line without allocating highlighted spans (for line-state table).
+pub fn advance_lex_state(line: &str, lang: Lang, state: LexState) -> LexState {
+    if line.is_empty()
+        || matches!(
+            lang,
+            Lang::Plain | Lang::Diff | Lang::Json | Lang::Markdown | Lang::Yaml
+        )
+    {
+        return if matches!(lang, Lang::Plain | Lang::Diff | Lang::Json | Lang::Markdown | Lang::Yaml) {
+            LexState::Normal
+        } else {
+            state
+        };
+    }
+    let dummy = Theme::from_terminal(None, None, Some(false));
+    highlight_line_with_state(line, lang, &dummy, state).1
 }
 
 fn highlight_diff_line(line: &str, theme: &Theme) -> Vec<Span> {
@@ -320,19 +364,28 @@ fn highlight_json_line(line: &str, theme: &Theme) -> Vec<Span> {
     out
 }
 
-fn highlight_kv_line(line: &str, lang: Lang, theme: &Theme) -> Vec<Span> {
+fn highlight_kv_line(line: &str, lang: Lang, theme: &Theme, state: LexState) -> (Vec<Span>, LexState) {
+    if state != LexState::Normal {
+        return highlight_code_line(line, lang, theme, state);
+    }
     let trimmed = line.trim_start();
     if trimmed.starts_with('#') {
-        return vec![Span {
-            text: line.to_string(),
-            style: Style::new().fg(theme.syn_comment).italic(),
-        }];
+        return (
+            vec![Span {
+                text: line.to_string(),
+                style: Style::new().fg(theme.syn_comment).italic(),
+            }],
+            LexState::Normal,
+        );
     }
     if lang == Lang::Toml && trimmed.starts_with('[') {
-        return vec![Span {
-            text: line.to_string(),
-            style: Style::new().fg(theme.syn_attr).bold(),
-        }];
+        return (
+            vec![Span {
+                text: line.to_string(),
+                style: Style::new().fg(theme.syn_attr).bold(),
+            }],
+            LexState::Normal,
+        );
     }
     let sep = if lang == Lang::Toml { '=' } else { ':' };
     if let Some(pos) = line.find(sep) {
@@ -348,31 +401,63 @@ fn highlight_kv_line(line: &str, lang: Lang, theme: &Theme) -> Vec<Span> {
                     style: Style::new().fg(theme.dim_fg),
                 },
             ];
-            out.extend(highlight_code_line(&line[pos + 1..], lang, theme));
-            return out;
+            let (rest, next_st) = highlight_code_line(&line[pos + 1..], lang, theme, LexState::Normal);
+            out.extend(rest);
+            return (out, next_st);
         }
     }
-    highlight_code_line(line, lang, theme)
+    highlight_code_line(line, lang, theme, LexState::Normal)
 }
 
-fn highlight_html_line(line: &str, theme: &Theme) -> Vec<Span> {
+fn highlight_html_line(line: &str, theme: &Theme, mut state: LexState) -> (Vec<Span>, LexState) {
     let mut out = Vec::new();
     let mut i = 0;
     let bytes = line.as_bytes();
     while i < bytes.len() {
+        if state == LexState::HtmlComment {
+            if let Some(rel) = line[i..].find("-->") {
+                let end = i + rel + 3;
+                out.push(Span {
+                    text: line[i..end].to_string(),
+                    style: Style::new().fg(theme.syn_comment).italic(),
+                });
+                i = end;
+                state = LexState::Normal;
+            } else {
+                out.push(Span {
+                    text: line[i..].to_string(),
+                    style: Style::new().fg(theme.syn_comment).italic(),
+                });
+                break;
+            }
+            continue;
+        }
+        if line[i..].starts_with("<!--") {
+            if let Some(rel) = line[i + 4..].find("-->") {
+                let end = i + 4 + rel + 3;
+                out.push(Span {
+                    text: line[i..end].to_string(),
+                    style: Style::new().fg(theme.syn_comment).italic(),
+                });
+                i = end;
+            } else {
+                out.push(Span {
+                    text: line[i..].to_string(),
+                    style: Style::new().fg(theme.syn_comment).italic(),
+                });
+                state = LexState::HtmlComment;
+                break;
+            }
+            continue;
+        }
         if bytes[i] == b'<' {
             let start = i;
             if let Some(rel_end) = line[i..].find('>') {
                 let end = i + rel_end + 1;
                 let tag = &line[start..end];
-                let style = if tag.starts_with("<!--") {
-                    Style::new().fg(theme.syn_comment).italic()
-                } else {
-                    Style::new().fg(theme.syn_tag)
-                };
                 out.push(Span {
                     text: tag.to_string(),
-                    style,
+                    style: Style::new().fg(theme.syn_tag),
                 });
                 i = end;
                 continue;
@@ -383,18 +468,118 @@ fn highlight_html_line(line: &str, theme: &Theme) -> Vec<Span> {
         push_span(&mut out, &line[i..end], Style::new().fg(theme.fg));
         i = end;
     }
-    out
+    (out, state)
 }
 
-fn highlight_code_line(line: &str, lang: Lang, theme: &Theme) -> Vec<Span> {
+fn highlight_code_line(
+    line: &str,
+    lang: Lang,
+    theme: &Theme,
+    mut state: LexState,
+) -> (Vec<Span>, LexState) {
     let mut out = Vec::new();
     let bytes = line.as_bytes();
     let len = bytes.len();
     let comment = lang.line_comment();
     let keywords = lang.keywords();
+    let nested_block = lang == Lang::Rust;
     let mut i = 0;
 
     while i < len {
+        // Continue multiline states from previous line
+        match state {
+            LexState::BlockComment(mut depth) => {
+                let start = i;
+                while i < len && depth > 0 {
+                    if nested_block && line[i..].starts_with("/*") {
+                        depth = depth.saturating_add(1);
+                        i += 2;
+                    } else if line[i..].starts_with("*/") {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        let ch = line[i..].chars().next().unwrap();
+                        i += ch.len_utf8();
+                    }
+                }
+                out.push(Span {
+                    text: line[start..i].to_string(),
+                    style: Style::new().fg(theme.syn_comment).italic(),
+                });
+                state = if depth == 0 {
+                    LexState::Normal
+                } else {
+                    LexState::BlockComment(depth)
+                };
+                continue;
+            }
+            LexState::LuaBlockComment => {
+                let start = i;
+                if let Some(rel) = line[i..].find("]]") {
+                    i += rel + 2;
+                    state = LexState::Normal;
+                } else {
+                    i = len;
+                }
+                out.push(Span {
+                    text: line[start..i].to_string(),
+                    style: Style::new().fg(theme.syn_comment).italic(),
+                });
+                continue;
+            }
+            LexState::TripleDouble | LexState::TripleSingle => {
+                let delim = if state == LexState::TripleDouble { "\"\"\"" } else { "'''" };
+                let start = i;
+                if let Some(rel) = line[i..].find(delim) {
+                    i += rel + 3;
+                    state = LexState::Normal;
+                } else {
+                    i = len;
+                }
+                out.push(Span {
+                    text: line[start..i].to_string(),
+                    style: Style::new().fg(theme.syn_string),
+                });
+                continue;
+            }
+            LexState::Backtick => {
+                let start = i;
+                while i < len {
+                    if bytes[i] == b'\\' && lang != Lang::Go && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == b'`' {
+                        i += 1;
+                        state = LexState::Normal;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(Span {
+                    text: line[start..i].to_string(),
+                    style: Style::new().fg(theme.syn_string),
+                });
+                continue;
+            }
+            LexState::Normal | LexState::HtmlComment => {}
+        }
+
+        // Lua block comment --[[ ... ]]
+        if lang == Lang::Lua && line[i..].starts_with("--[[") {
+            let start = i;
+            i += 4;
+            if let Some(rel) = line[i..].find("]]") {
+                i += rel + 2;
+            } else {
+                i = len;
+                state = LexState::LuaBlockComment;
+            }
+            out.push(Span {
+                text: line[start..i].to_string(),
+                style: Style::new().fg(theme.syn_comment).italic(),
+            });
+            continue;
+        }
         // Line comment
         if let Some(c) = comment {
             if line[i..].starts_with(c) {
@@ -405,17 +590,56 @@ fn highlight_code_line(line: &str, lang: Lang, theme: &Theme) -> Vec<Span> {
                 break;
             }
         }
-        // Block comment on single line /* ... */
-        if line[i..].starts_with("/*") {
-            let end = line[i + 2..]
-                .find("*/")
-                .map(|p| i + 2 + p + 2)
-                .unwrap_or(len);
+        // Block comment /* ... */ (supports multiline and Rust nesting)
+        if !matches!(lang, Lang::Python | Lang::Shell | Lang::Yaml | Lang::Toml | Lang::Lua)
+            && line[i..].starts_with("/*")
+        {
+            let start = i;
+            i += 2;
+            let mut depth = 1u8;
+            while i < len && depth > 0 {
+                if nested_block && line[i..].starts_with("/*") {
+                    depth = depth.saturating_add(1);
+                    i += 2;
+                } else if line[i..].starts_with("*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    let ch = line[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
             out.push(Span {
-                text: line[i..end].to_string(),
+                text: line[start..i].to_string(),
                 style: Style::new().fg(theme.syn_comment).italic(),
             });
-            i = end;
+            if depth > 0 {
+                state = LexState::BlockComment(depth);
+            }
+            continue;
+        }
+        // Triple-quoted strings (Python / TOML / Kotlin)
+        if matches!(lang, Lang::Python | Lang::Toml | Lang::JavaKotlin)
+            && (line[i..].starts_with("\"\"\"") || line[i..].starts_with("'''"))
+        {
+            let is_double = bytes[i] == b'"';
+            let delim = if is_double { "\"\"\"" } else { "'''" };
+            let start = i;
+            i += 3;
+            if let Some(rel) = line[i..].find(delim) {
+                i += rel + 3;
+            } else {
+                i = len;
+                state = if is_double {
+                    LexState::TripleDouble
+                } else {
+                    LexState::TripleSingle
+                };
+            }
+            out.push(Span {
+                text: line[start..i].to_string(),
+                style: Style::new().fg(theme.syn_string),
+            });
             continue;
         }
         // Rust attribute / Python decorator / C preprocessor
@@ -461,15 +685,20 @@ fn highlight_code_line(line: &str, lang: Lang, theme: &Theme) -> Vec<Span> {
             let quote = bytes[i];
             let start = i;
             i += 1;
+            let mut closed = false;
             while i < len {
-                if bytes[i] == b'\\' && quote != b'`' && i + 1 < len {
+                if bytes[i] == b'\\' && (quote != b'`' || lang == Lang::JsTs) && i + 1 < len {
                     i += 2;
                 } else if bytes[i] == quote {
                     i += 1;
+                    closed = true;
                     break;
                 } else {
                     i += 1;
                 }
+            }
+            if !closed && quote == b'`' && matches!(lang, Lang::JsTs | Lang::Go | Lang::Sql) {
+                state = LexState::Backtick;
             }
             out.push(Span {
                 text: line[start..i].to_string(),
@@ -529,7 +758,7 @@ fn highlight_code_line(line: &str, lang: Lang, theme: &Theme) -> Vec<Span> {
         i = end;
     }
 
-    out
+    (out, state)
 }
 
 fn push_span(out: &mut Vec<Span>, text: &str, style: Style) {
@@ -558,5 +787,35 @@ mod tests {
         assert!(spans.iter().any(|s| s.text == "println!" && s.style.fg == Some(theme.syn_macro)));
         assert!(spans.iter().any(|s| s.text == "\"hi\"" && s.style.fg == Some(theme.syn_string)));
         assert!(spans.iter().any(|s| s.text == "// ok" && s.style.fg == Some(theme.syn_comment)));
+    }
+
+    #[test]
+    fn test_multiline_lex_states() {
+        let theme = Theme::from_terminal(None, None, Some(false));
+        // Nested Rust block comment
+        let (_, st1) = highlight_line_with_state("/* outer /* inner", Lang::Rust, &theme, LexState::Normal);
+        assert_eq!(st1, LexState::BlockComment(2));
+        let (sp2, st2) = highlight_line_with_state("still comment */ still outer", Lang::Rust, &theme, st1);
+        assert_eq!(st2, LexState::BlockComment(1));
+        assert!(sp2.iter().all(|s| s.style.fg == Some(theme.syn_comment)));
+        let (sp3, st3) = highlight_line_with_state("end */ let x = 1;", Lang::Rust, &theme, st2);
+        assert_eq!(st3, LexState::Normal);
+        assert!(sp3.iter().any(|s| s.text == "let" && s.style.fg == Some(theme.syn_keyword)));
+
+        // Python triple-quoted docstring
+        let (_, ps1) = highlight_line_with_state("    \"\"\"doc start", Lang::Python, &theme, LexState::Normal);
+        assert_eq!(ps1, LexState::TripleDouble);
+        let (psp2, ps2) = highlight_line_with_state("    inside def not_keyword", Lang::Python, &theme, ps1);
+        assert_eq!(ps2, LexState::TripleDouble);
+        assert!(psp2.iter().all(|s| s.style.fg == Some(theme.syn_string)));
+        let (_, ps3) = highlight_line_with_state("    end\"\"\"", Lang::Python, &theme, ps2);
+        assert_eq!(ps3, LexState::Normal);
+
+        // JS template literal across lines
+        let (_, js1) = highlight_line_with_state("const s = `hello", Lang::JsTs, &theme, LexState::Normal);
+        assert_eq!(js1, LexState::Backtick);
+        let (jsp2, js2) = highlight_line_with_state("world`; const y = 2;", Lang::JsTs, &theme, js1);
+        assert_eq!(js2, LexState::Normal);
+        assert!(jsp2.iter().any(|s| s.text == "const" && s.style.fg == Some(theme.syn_keyword)));
     }
 }

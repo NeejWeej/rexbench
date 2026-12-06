@@ -18,7 +18,9 @@ use std::time::{Duration, Instant, SystemTime};
 use ropey::Rope;
 use unicode_width::UnicodeWidthChar;
 
-use crate::git::{GutterMark, compute_gutter_marks, file_at_ref, file_diff, toplevel};
+use crate::git::{
+    DiffHunk, GutterMark, compute_gutter_marks, file_at_ref, file_diff, hunk_at_line, toplevel,
+};
 use crate::history::{format_time_hms, save_snapshot};
 use crate::image::{PreparedImage, is_image_path, prepare_image, render_kitty_image};
 use crate::ipc::{
@@ -28,7 +30,9 @@ use crate::ipc::{
 use crate::lsp::{Diagnostic, LspClient, lint_python_file};
 use crate::markdown::{RenderedLine, render_markdown};
 use crate::rex::{LABEL_SIDEBAR, session_view, whoami, window_blocks};
-use crate::syntax::{Lang, Span, highlight_line};
+use crate::syntax::{
+    Lang, LexState, Span, advance_lex_state, highlight_line, highlight_line_with_state,
+};
 use crate::term::{
     Event, Key, Modifiers, MouseBtn, MouseKind, RawTerminal, TermSize, clipboard_get,
     clipboard_set, drain_stdin, parse_events_opts, take_resized,
@@ -68,6 +72,7 @@ enum TabHit {
     SelectTab(usize),
     CloseTab(usize),
     GoBack,
+    ToggleWrap,
     TogglePreview,
     ToggleDiff,
     PopOut,
@@ -75,6 +80,36 @@ enum TabHit {
     WelcomeSearch,
     WelcomeGit,
     WelcomeHelp,
+    // Inline Find & Replace bar pills
+    FindBox,
+    ReplaceBox,
+    FindPrev,
+    FindNext,
+    FindToggleCase,
+    FindToggleReplace,
+    ReplaceOne,
+    ReplaceAll,
+    FindClose,
+    // Inline Git Gutter Hunk Peek pills
+    HunkRevert,
+    HunkCopyOld,
+    HunkClose,
+}
+
+#[derive(Debug, Clone)]
+struct FindBar {
+    query: String,
+    replace: String,
+    show_replace: bool,
+    focus_replace: bool,
+    case_sensitive: bool,
+}
+
+#[derive(Debug, Clone)]
+struct HunkPeek {
+    doc_path: PathBuf,
+    base_label: String,
+    hunk: DiffHunk,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +149,7 @@ pub struct Doc {
     pub diff_base: Option<String>,
     pub md_cache: Option<(usize, Rgb, Rgb, Vec<RenderedLine>)>,
     pub syn_cache: HashMap<usize, Vec<Span>>,
+    pub syn_states: Vec<LexState>,
     pub syn_theme_key: (Rgb, Rgb),
     pub image: Option<PreparedImage>,
     pub diagnostics: Vec<Diagnostic>,
@@ -220,6 +256,7 @@ impl Doc {
             diff_base,
             md_cache: None,
             syn_cache: HashMap::new(),
+            syn_states: Vec::new(),
             syn_theme_key: (Rgb(0, 0, 0), Rgb(0, 0, 0)),
             image,
             diagnostics,
@@ -310,6 +347,7 @@ impl Doc {
         self.last_edit = Some(Instant::now());
         self.md_cache = None;
         self.syn_cache.clear();
+        self.syn_states.truncate(self.row.min(self.syn_states.len()));
         let lw = vis_line_width(&self.line_str(self.row));
         if lw > self.max_line_w {
             self.max_line_w = lw;
@@ -317,6 +355,117 @@ impl Doc {
         if self.head_text.is_some() {
             self.gutter_dirty = true;
         }
+    }
+
+    pub fn lex_state_at(&mut self, line_idx: usize) -> LexState {
+        if self.syn_states.is_empty() {
+            self.syn_states.push(LexState::Normal);
+        }
+        let max_line = self.line_count();
+        let target = line_idx.min(max_line);
+        while self.syn_states.len() <= target {
+            let prev_idx = self.syn_states.len() - 1;
+            let prev_st = self.syn_states[prev_idx];
+            let line = self.line_str(prev_idx);
+            let next_st = advance_lex_state(&line, self.lang, prev_st);
+            self.syn_states.push(next_st);
+        }
+        self.syn_states.get(line_idx).copied().unwrap_or(LexState::Normal)
+    }
+
+    /// Replace all occurrences of `query` with `replacement` in a single undoable edit.
+    pub fn replace_all_matches(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> usize {
+        if query.is_empty() {
+            return 0;
+        }
+        let full = self.rope.to_string();
+        let mut out = String::with_capacity(full.len());
+        let mut count = 0usize;
+        if case_sensitive {
+            let mut rest = full.as_str();
+            while let Some(pos) = rest.find(query) {
+                out.push_str(&rest[..pos]);
+                out.push_str(replacement);
+                rest = &rest[pos + query.len()..];
+                count += 1;
+            }
+            out.push_str(rest);
+        } else {
+            let q_chars: Vec<char> = query.chars().map(|c| c.to_ascii_lowercase()).collect();
+            let q_len = q_chars.len();
+            let src: Vec<char> = full.chars().collect();
+            let mut i = 0usize;
+            while i < src.len() {
+                if i + q_len <= src.len()
+                    && (0..q_len).all(|k| src[i + k].to_ascii_lowercase() == q_chars[k])
+                {
+                    out.push_str(replacement);
+                    i += q_len;
+                    count += 1;
+                } else {
+                    out.push(src[i]);
+                    i += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return 0;
+        }
+        self.before_mutate(false);
+        self.rope = Rope::from_str(&out);
+        self.row = self.row.min(self.line_count().saturating_sub(1));
+        self.col = self.col.min(self.line_len_chars(self.row));
+        self.anchor = None;
+        self.max_line_w = compute_max_line_w(&self.rope);
+        self.after_mutate();
+        self.syn_states.clear();
+        count
+    }
+
+    /// Revert a single git diff hunk back to `hunk.old_lines` in one undoable edit.
+    pub fn revert_hunk(&mut self, hunk: &DiffHunk) -> bool {
+        let total = self.rope.len_lines();
+        let start_line = hunk.new_start.min(total);
+        let end_line = hunk.new_end.min(total);
+        let char_start = if start_line < total {
+            self.rope.line_to_char(start_line)
+        } else {
+            self.rope.len_chars()
+        };
+        let char_end = if end_line < total {
+            self.rope.line_to_char(end_line)
+        } else {
+            self.rope.len_chars()
+        };
+
+        let mut repl = String::new();
+        for (i, l) in hunk.old_lines.iter().enumerate() {
+            repl.push_str(l);
+            if i + 1 < hunk.old_lines.len() || end_line < total || self.final_nl {
+                repl.push('\n');
+            }
+        }
+        // If inserting at EOF after a line without trailing newline, prepend newline
+        if start_line == total && !repl.is_empty() && char_start > 0 {
+            if self.rope.char(char_start - 1) != '\n' {
+                repl.insert(0, '\n');
+            }
+        }
+
+        self.before_mutate(false);
+        if char_end > char_start {
+            self.rope.remove(char_start..char_end);
+        }
+        if !repl.is_empty() {
+            self.rope.insert(char_start, &repl);
+        }
+        self.row = start_line.min(self.line_count().saturating_sub(1));
+        self.col = 0;
+        self.anchor = None;
+        self.max_line_w = compute_max_line_w(&self.rope);
+        self.after_mutate();
+        self.syn_states.clear();
+        true
     }
 
     fn refresh_gutter_if_due(&mut self) -> bool {
@@ -879,7 +1028,9 @@ struct EditorApp {
     term_fg: Option<Rgb>,
     hits: Vec<HitBox>,
     hover: Option<(usize, usize)>,
-    find_query: Option<String>,
+    find_bar: Option<FindBar>,
+    hunk_peek: Option<HunkPeek>,
+    wrap_rows: Vec<(usize, usize)>,
     status_msg: Option<(String, Instant)>,
     rex_block: String,
     session_id: String,
@@ -974,7 +1125,9 @@ impl EditorApp {
             term_fg: None,
             hits: Vec::new(),
             hover: None,
-            find_query: None,
+            find_bar: None,
+            hunk_peek: None,
+            wrap_rows: Vec::new(),
             status_msg: None,
             rex_block,
             session_id,
@@ -1229,32 +1382,118 @@ impl EditorApp {
             .spawn();
     }
 
+    fn open_find_bar(&mut self, show_replace: bool) {
+        let sel = self
+            .cur()
+            .and_then(|d| d.selected_text())
+            .filter(|s| !s.is_empty() && !s.contains('\n') && s.len() <= 120);
+        if let Some(ref mut fb) = self.find_bar {
+            if let Some(s) = sel {
+                fb.query = s;
+            }
+            if show_replace {
+                fb.show_replace = true;
+                fb.focus_replace = !fb.query.is_empty();
+            } else {
+                fb.focus_replace = false;
+            }
+        } else {
+            let query = sel.unwrap_or_default();
+            let focus_replace = show_replace && !query.is_empty();
+            self.find_bar = Some(FindBar {
+                query,
+                replace: String::new(),
+                show_replace,
+                focus_replace,
+                case_sensitive: false,
+            });
+        }
+    }
+
+    fn count_find_matches(&self, q: &str, case_sensitive: bool) -> (usize, usize) {
+        if q.is_empty() {
+            return (0, 0);
+        }
+        let Some(doc) = self.cur() else {
+            return (0, 0);
+        };
+        let needle = if case_sensitive {
+            q.to_string()
+        } else {
+            q.to_ascii_lowercase()
+        };
+        let mut total = 0usize;
+        let mut cur_idx = 0usize;
+        for r in 0..doc.line_count().min(10_000) {
+            let raw = doc.line_str(r);
+            let hay = if case_sensitive {
+                raw
+            } else {
+                raw.to_ascii_lowercase()
+            };
+            let mut start = 0usize;
+            while let Some(pos) = hay[start..].find(needle.as_str()) {
+                let b = start + pos;
+                let c = hay[..b].chars().count();
+                total += 1;
+                if r == doc.row && c == doc.col {
+                    cur_idx = total;
+                }
+                start = b + needle.len().max(1);
+            }
+        }
+        (cur_idx, total)
+    }
+
     fn find_next(&mut self, forward: bool) {
-        let Some(q) = self.find_query.clone().filter(|s| !s.is_empty()) else {
+        let Some((q, case_sensitive)) = self
+            .find_bar
+            .as_ref()
+            .filter(|fb| !fb.query.is_empty())
+            .map(|fb| (fb.query.clone(), fb.case_sensitive))
+        else {
             return;
         };
-        let ql = q.to_ascii_lowercase();
+        let needle = if case_sensitive {
+            q.clone()
+        } else {
+            q.to_ascii_lowercase()
+        };
         let Some(doc) = self.cur_mut() else {
             return;
         };
         let total = doc.line_count();
-        for step in 0..total {
+        for step in 0..=total {
             let r = if forward {
                 (doc.row + step) % total
             } else {
-                (doc.row + total - step) % total
+                (doc.row + total - (step % total)) % total
             };
-            let line = doc.line_str(r).to_ascii_lowercase();
-            let search_from = if step == 0 && forward {
-                doc.col + 1
+            let raw = doc.line_str(r);
+            let hay = if case_sensitive {
+                raw
             } else {
-                0
+                raw.to_ascii_lowercase()
             };
-            let byte_from: usize = line.chars().take(search_from).map(|c| c.len_utf8()).sum();
-            if byte_from <= line.len() {
-                if let Some(rel) = line[byte_from..].find(&ql) {
-                    let match_byte = byte_from + rel;
-                    let match_col = line[..match_byte].chars().count();
+            if forward {
+                let search_from = if step == 0 { doc.col + 1 } else { 0 };
+                let byte_from: usize = hay.chars().take(search_from).map(|c| c.len_utf8()).sum();
+                if byte_from <= hay.len() {
+                    if let Some(rel) = hay[byte_from..].find(&needle) {
+                        let match_byte = byte_from + rel;
+                        let match_col = hay[..match_byte].chars().count();
+                        doc.row = r;
+                        doc.col = match_col;
+                        doc.anchor = Some((r, match_col + q.chars().count()));
+                        doc.follow_cursor = true;
+                        return;
+                    }
+                }
+            } else {
+                let limit_chars = if step == 0 { doc.col } else { usize::MAX };
+                let byte_end: usize = hay.chars().take(limit_chars).map(|c| c.len_utf8()).sum();
+                if let Some(match_byte) = hay[..byte_end].rfind(&needle) {
+                    let match_col = hay[..match_byte].chars().count();
                     doc.row = r;
                     doc.col = match_col;
                     doc.anchor = Some((r, match_col + q.chars().count()));
@@ -1266,17 +1505,135 @@ impl EditorApp {
         self.set_msg(format!("No match for '{q}'"));
     }
 
+    fn replace_current_match(&mut self) {
+        let Some((q, repl, case_sensitive)) = self
+            .find_bar
+            .as_ref()
+            .filter(|fb| !fb.query.is_empty())
+            .map(|fb| (fb.query.clone(), fb.replace.clone(), fb.case_sensitive))
+        else {
+            return;
+        };
+        let mut replaced = false;
+        if let Some(doc) = self.cur_mut() {
+            if doc.mode == DocMode::Edit {
+                let sel_matches = doc.selected_text().is_some_and(|s| {
+                    if case_sensitive {
+                        s == q
+                    } else {
+                        s.to_ascii_lowercase() == q.to_ascii_lowercase()
+                    }
+                });
+                if sel_matches {
+                    doc.insert_str(&repl);
+                    replaced = true;
+                }
+            }
+        }
+        if !replaced {
+            self.find_next(true);
+            return;
+        }
+        self.find_next(true);
+    }
+
+    fn replace_all_current(&mut self) {
+        let Some((q, repl, case_sensitive)) = self
+            .find_bar
+            .as_ref()
+            .filter(|fb| !fb.query.is_empty())
+            .map(|fb| (fb.query.clone(), fb.replace.clone(), fb.case_sensitive))
+        else {
+            return;
+        };
+        let n = if let Some(doc) = self.cur_mut() {
+            if doc.mode == DocMode::Edit {
+                doc.replace_all_matches(&q, &repl, case_sensitive)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if n > 0 {
+            self.set_msg(format!("Replaced {n} occurrence{}", if n == 1 { "" } else { "s" }));
+        } else {
+            self.set_msg(format!("No match for '{q}'"));
+        }
+    }
+
+    fn open_hunk_peek(&mut self, line_idx: usize) -> bool {
+        let Some(doc) = self.cur() else {
+            return false;
+        };
+        let Some(ref head) = doc.head_text else {
+            return false;
+        };
+        let cur_text = doc.rope.to_string();
+        let Some(hunk) = hunk_at_line(head, &cur_text, line_idx) else {
+            return false;
+        };
+        let base_label = doc
+            .diff_base
+            .clone()
+            .unwrap_or_else(|| "HEAD".to_string());
+        self.hunk_peek = Some(HunkPeek {
+            doc_path: doc.path.clone(),
+            base_label,
+            hunk,
+        });
+        true
+    }
+
+    fn revert_peeked_hunk(&mut self) {
+        let Some(peek) = self.hunk_peek.take() else {
+            return;
+        };
+        if let Some(doc) = self.cur_mut() {
+            if doc.path == peek.doc_path && doc.mode == DocMode::Edit {
+                doc.revert_hunk(&peek.hunk);
+                if let Some(ref head) = doc.head_text {
+                    doc.gutter_marks = compute_gutter_marks(head, &doc.rope.to_string());
+                    doc.gutter_dirty = false;
+                }
+                self.set_msg("Reverted hunk (Cmd+Z to undo)");
+            }
+        }
+    }
+
+    fn bottom_bar_rows(&self) -> usize {
+        if self.find_bar.as_ref().is_some_and(|fb| fb.show_replace) {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn peek_rows(&self, sz: TermSize) -> usize {
+        let Some(ref peek) = self.hunk_peek else {
+            return 0;
+        };
+        if self.cur().map(|d| &d.path) != Some(&peek.doc_path) {
+            return 0;
+        }
+        let content_lines = (peek.hunk.old_lines.len() + peek.hunk.new_lines.len()).max(1);
+        let max_peek = sz.rows.saturating_sub(self.bottom_bar_rows() + 5).min(8);
+        (1 + content_lines).min(max_peek)
+    }
+
     fn gutter_width(doc: &Doc) -> usize {
         let digits = doc.line_count().to_string().len().max(3);
         digits + 3 // " 123▌ "
     }
 
     fn hscroll_layout(&self, sz: TermSize) -> Option<(usize, usize, usize, usize, usize, usize)> {
-        if sz.rows < 4 || sz.cols < 12 {
+        if sz.rows < 4 || sz.cols < 12 || self.peek_rows(sz) > 0 {
             return None;
         }
         let doc = self.cur()?;
-        if doc.mode != DocMode::Edit && doc.mode != DocMode::Diff {
+        if (doc.mode == DocMode::Edit && self.settings.soft_wrap)
+            || (doc.mode != DocMode::Edit && doc.mode != DocMode::Diff)
+        {
             return None;
         }
         let gw = if doc.mode == DocMode::Edit {
@@ -1290,7 +1647,11 @@ impl EditorApp {
         if max_x == 0 && doc.scroll_x == 0 {
             return None;
         }
-        let hrow = sz.rows - 2;
+        let bbar = self.bottom_bar_rows();
+        if sz.rows <= 2 + bbar {
+            return None;
+        }
+        let hrow = sz.rows - bbar - 1;
         let left_x = gw.min(sz.cols.saturating_sub(2));
         let right_x = sz.cols.saturating_sub(1);
         let (track_x0, track_x1) = if right_x >= left_x + 6 {
@@ -1302,15 +1663,19 @@ impl EditorApp {
     }
 
     fn body_height(&self, sz: TermSize) -> usize {
+        let bbar = self.bottom_bar_rows();
+        let peek = self.peek_rows(sz);
         let h_extra = if self.hscroll_layout(sz).is_some() { 1 } else { 0 };
-        sz.rows.saturating_sub(2 + h_extra)
+        sz.rows.saturating_sub(1 + bbar + peek + h_extra)
     }
 
     fn max_scroll_x(&self, sz: TermSize) -> usize {
         let Some(doc) = self.cur() else {
             return 0;
         };
-        if doc.mode != DocMode::Edit && doc.mode != DocMode::Diff {
+        if (doc.mode == DocMode::Edit && self.settings.soft_wrap)
+            || (doc.mode != DocMode::Edit && doc.mode != DocMode::Diff)
+        {
             return 0;
         }
         let gw = if doc.mode == DocMode::Edit {
@@ -1362,6 +1727,9 @@ impl EditorApp {
                         " Preview "
                     };
                     right_pills.push((lbl.into(), TabHit::TogglePreview, false));
+                }
+                if d.mode == DocMode::Edit {
+                    right_pills.push((" Wrap ".into(), TabHit::ToggleWrap, self.settings.soft_wrap));
                 }
                 if d.mode != DocMode::Image && d.mode != DocMode::Binary {
                     let is_diff = d.mode == DocMode::Diff;
@@ -1450,11 +1818,14 @@ impl EditorApp {
             screen_rows.push(rb.finish(t.bar_bg));
         }
 
-        // Body rows: 1 .. 1 + body_h (reserving 1 row above status bar if horizontal scrollbar is active)
+        // Body rows: 1 .. 1 + body_h (reserving rows for bottom bar, optional hunk peek, or horizontal scrollbar)
+        let bbar_rows = self.bottom_bar_rows();
+        let peek_h = self.peek_rows(sz);
         let hscroll = self.hscroll_layout(sz);
         let has_hscroll = hscroll.is_some();
-        let body_h = rows.saturating_sub(2 + if has_hscroll { 1 } else { 0 });
+        let body_h = rows.saturating_sub(1 + bbar_rows + peek_h + if has_hscroll { 1 } else { 0 });
         let mut cursor_screen: Option<(usize, usize)> = None;
+        self.wrap_rows.clear();
 
         if self.docs.is_empty() {
             self.draw_welcome(&mut screen_rows, cols, body_h, &t);
@@ -1462,7 +1833,11 @@ impl EditorApp {
             let mode = self.docs[self.active].mode;
             match mode {
                 DocMode::Edit => {
-                    cursor_screen = self.draw_edit_body(&mut screen_rows, cols, body_h, &t);
+                    if self.settings.soft_wrap {
+                        cursor_screen = self.draw_edit_body_wrapped(&mut screen_rows, cols, body_h, &t);
+                    } else {
+                        cursor_screen = self.draw_edit_body(&mut screen_rows, cols, body_h, &t);
+                    }
                 }
                 DocMode::MarkdownPreview => {
                     self.draw_markdown_body(&mut screen_rows, cols, body_h, &t);
@@ -1488,20 +1863,33 @@ impl EditorApp {
             }
         }
 
-        // Bottom horizontal scrollbar (directly above status bar when document overflows horizontally)
+        // Inline Git Gutter Hunk Peek overlay (above bottom bar)
+        if peek_h > 0 {
+            let peek_start_row = 1 + body_h;
+            self.draw_hunk_peek(&mut screen_rows, peek_start_row, peek_h, cols, &t);
+        }
+
+        // Bottom horizontal scrollbar (directly above bottom bar when document overflows horizontally)
         if let Some(hl) = hscroll {
             self.draw_hscrollbar(&mut screen_rows, hl, cols, &t);
         }
 
-        // Bottom status bar (or Find prompt)
+        // Bottom status bar (or 1-row Find / 2-row Find & Replace bar)
         if rows >= 2 {
-            self.draw_status_bar(&mut screen_rows, rows - 1, cols, &t);
+            let bar_start = rows.saturating_sub(bbar_rows);
+            self.draw_status_bar(&mut screen_rows, bar_start, cols, &t);
         }
 
         // Hardware GPU scroll-region acceleration (DECSTBM) when vertically scrolling the same doc!
-        let cur_view = self
-            .cur()
-            .map(|d| (d.path.clone(), d.mode, d.scroll_y, d.scroll_x, has_hscroll));
+        let cur_view = self.cur().map(|d| {
+            (
+                d.path.clone(),
+                d.mode,
+                d.scroll_y,
+                d.scroll_x,
+                has_hscroll || self.settings.soft_wrap || peek_h > 0 || bbar_rows > 1,
+            )
+        });
         if let (Some((p0, m0, y0, x0, h0)), Some((p1, m1, y1, x1, h1))) =
             (&self.last_drawn_view, &cur_view)
         {
@@ -1509,6 +1897,7 @@ impl EditorApp {
                 && m0 == m1
                 && x0 == x1
                 && h0 == h1
+                && !self.settings.soft_wrap
                 && *m1 != DocMode::Image
                 && *m1 != DocMode::Binary
                 && y0 != y1
@@ -1615,7 +2004,14 @@ impl EditorApp {
         }
 
         let sel = doc.selection_ordered();
-        let find_q = self.find_query.as_deref().filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase());
+        let find_spec = self.find_bar.as_ref().filter(|fb| !fb.query.is_empty()).map(|fb| {
+            let needle = if fb.case_sensitive {
+                fb.query.clone()
+            } else {
+                fb.query.to_ascii_lowercase()
+            };
+            (needle, fb.case_sensitive)
+        });
         let mut cursor_pos = None;
 
         let thumb_h = if total <= body_h {
@@ -1647,12 +2043,16 @@ impl EditorApp {
             let mut rb = RowBuf::new(screen_row + 1, cols, t.fg, row_bg);
 
             if line_idx < total {
-                let diag = doc.diagnostics.iter().find(|d| d.line == line_idx);
-                if let Some(d) = diag {
+                let diag_err = doc
+                    .diagnostics
+                    .iter()
+                    .find(|d| d.line == line_idx)
+                    .map(|d| d.is_error);
+                if let Some(is_error) = diag_err {
                     rb.push(
                         "●",
                         Style::new()
-                            .fg(if d.is_error { t.err_fg } else { t.warn_fg })
+                            .fg(if is_error { t.err_fg } else { t.warn_fg })
                             .bg(row_bg),
                     );
                 } else {
@@ -1674,22 +2074,27 @@ impl EditorApp {
                 rb.push(" ", Style::new().bg(row_bg));
 
                 let mut find_ranges: Vec<(usize, usize)> = Vec::new();
-                if let Some(ref ql) = find_q {
+                if let Some((ref needle, case_sens)) = find_spec {
                     let raw_line = doc.line_str(line_idx);
-                    let lower = raw_line.to_ascii_lowercase();
+                    let hay = if case_sens {
+                        raw_line
+                    } else {
+                        raw_line.to_ascii_lowercase()
+                    };
                     let mut start = 0;
-                    while let Some(pos) = lower[start..].find(ql.as_str()) {
+                    while let Some(pos) = hay[start..].find(needle.as_str()) {
                         let byte_start = start + pos;
-                        let c0 = lower[..byte_start].chars().count();
-                        let c1 = c0 + ql.chars().count();
+                        let c0 = hay[..byte_start].chars().count();
+                        let c1 = c0 + needle.chars().count();
                         find_ranges.push((c0, c1));
-                        start = byte_start + ql.len();
+                        start = byte_start + needle.len().max(1);
                     }
                 }
 
                 if !doc.syn_cache.contains_key(&line_idx) {
+                    let st = doc.lex_state_at(line_idx);
                     let raw_line = doc.line_str(line_idx);
-                    let spans = highlight_line(&raw_line, doc.lang, t);
+                    let (spans, _) = highlight_line_with_state(&raw_line, doc.lang, t, st);
                     doc.syn_cache.insert(line_idx, spans);
                 }
                 let spans = doc.syn_cache.get(&line_idx).unwrap();
@@ -1709,7 +2114,7 @@ impl EditorApp {
 
                 for sp in spans {
                     // Fast path: whole ASCII span with no selection/find/tabs (supports scroll_x too!)
-                    let has_overlay = sel_range.is_some() || !find_ranges.is_empty() || diag.is_some();
+                    let has_overlay = sel_range.is_some() || !find_ranges.is_empty() || diag_err.is_some();
                     if !has_overlay && sp.text.is_ascii() && !sp.text.contains('\t') {
                         let len = sp.text.len();
                         if is_caret_row && doc.col >= char_i && doc.col <= char_i + len {
@@ -1752,8 +2157,8 @@ impl EditorApp {
                             t.sel_bg
                         } else if in_find {
                             t.find_bg
-                        } else if let Some(d) = diag {
-                            if d.is_error { t.err_bg } else { t.warn_bg }
+                        } else if let Some(is_error) = diag_err {
+                            if is_error { t.err_bg } else { t.warn_bg }
                         } else {
                             row_bg
                         });
@@ -1793,6 +2198,313 @@ impl EditorApp {
         }
 
         cursor_pos
+    }
+
+    fn draw_edit_body_wrapped(
+        &mut self,
+        rows_out: &mut Vec<String>,
+        cols: usize,
+        body_h: usize,
+        t: &Theme,
+    ) -> Option<(usize, usize)> {
+        let doc = &mut self.docs[self.active];
+        let gw = Self::gutter_width(doc);
+        let text_w = cols.saturating_sub(gw + 1).max(1);
+        let total = doc.line_count();
+        let max_scroll_y = total.saturating_sub(body_h.min(total).saturating_sub(3).max(1));
+        doc.scroll_x = 0;
+
+        if doc.follow_cursor {
+            if doc.row < doc.scroll_y {
+                doc.scroll_y = doc.row;
+            } else if body_h > 0 && doc.row >= doc.scroll_y + body_h {
+                doc.scroll_y = doc.row.saturating_sub(body_h / 2);
+            }
+        } else if doc.scroll_y > max_scroll_y {
+            doc.scroll_y = max_scroll_y;
+        }
+
+        let sel = doc.selection_ordered();
+        let find_spec = self
+            .find_bar
+            .as_ref()
+            .filter(|fb| !fb.query.is_empty())
+            .map(|fb| {
+                let needle = if fb.case_sensitive {
+                    fb.query.clone()
+                } else {
+                    fb.query.to_ascii_lowercase()
+                };
+                (needle, fb.case_sensitive)
+            });
+
+        let thumb_h = if total <= body_h {
+            0
+        } else {
+            ((body_h * body_h) / total).clamp(1, body_h)
+        };
+        let thumb_y = if total <= body_h || body_h <= thumb_h {
+            0
+        } else {
+            (doc.scroll_y * (body_h - thumb_h)) / (total - body_h).max(1)
+        };
+
+        let num_w = gw.saturating_sub(3);
+        let theme_key = (t.bg, t.fg);
+        if doc.syn_theme_key != theme_key {
+            doc.syn_cache.clear();
+            doc.syn_theme_key = theme_key;
+        }
+        if doc.syn_cache.len() > 2000 {
+            doc.syn_cache.clear();
+        }
+
+        let mut cursor_pos = None;
+        let mut screen_i = 0usize;
+        let mut line_idx = doc.scroll_y;
+
+        while screen_i < body_h {
+            if line_idx >= total {
+                let mut rb = RowBuf::new(screen_i + 2, cols, t.fg, t.bg);
+                if cols > 1 {
+                    let target_pad = cols - 1;
+                    rb.push(&" ".repeat(target_pad), Style::new().bg(t.bg));
+                    let on_thumb = thumb_h > 0 && screen_i >= thumb_y && screen_i < thumb_y + thumb_h;
+                    rb.push(
+                        if on_thumb { "┃" } else { " " },
+                        Style::new().fg(t.thumb_fg).bg(t.bg),
+                    );
+                }
+                rows_out.push(rb.finish(t.bg));
+                self.wrap_rows.push((total.saturating_sub(1), 0));
+                screen_i += 1;
+                continue;
+            }
+
+            let is_caret_row = line_idx == doc.row;
+            let row_bg = if is_caret_row { t.caret_row_bg } else { t.bg };
+            let diag_err = doc
+                .diagnostics
+                .iter()
+                .find(|d| d.line == line_idx)
+                .map(|d| d.is_error);
+
+            let mut find_ranges: Vec<(usize, usize)> = Vec::new();
+            if let Some((ref needle, case_sens)) = find_spec {
+                let raw_line = doc.line_str(line_idx);
+                let hay = if case_sens {
+                    raw_line
+                } else {
+                    raw_line.to_ascii_lowercase()
+                };
+                let mut start = 0;
+                while let Some(pos) = hay[start..].find(needle.as_str()) {
+                    let byte_start = start + pos;
+                    let c0 = hay[..byte_start].chars().count();
+                    let c1 = c0 + needle.chars().count();
+                    find_ranges.push((c0, c1));
+                    start = byte_start + needle.len().max(1);
+                }
+            }
+
+            if !doc.syn_cache.contains_key(&line_idx) {
+                let st = doc.lex_state_at(line_idx);
+                let raw_line = doc.line_str(line_idx);
+                let (spans, _) = highlight_line_with_state(&raw_line, doc.lang, t, st);
+                doc.syn_cache.insert(line_idx, spans);
+            }
+            let spans = doc.syn_cache.get(&line_idx).unwrap();
+            let sel_range = sel.and_then(|(a, b)| {
+                if line_idx < a.0 || line_idx > b.0 {
+                    return None;
+                }
+                let c0 = if line_idx == a.0 { a.1 } else { 0 };
+                let c1 = if line_idx == b.0 { b.1 } else { usize::MAX };
+                Some((c0, c1))
+            });
+
+            // Build wrapped chunks of (char_index_start, Vec<(String, Style, usize)>, char_count)
+            let mut chunks: Vec<(usize, Vec<(String, Style, usize)>)> = vec![(0, Vec::new())];
+            let mut cur_w = 0usize;
+            let mut char_i = 0usize;
+            for sp in spans {
+                for ch in sp.text.chars() {
+                    let ch_str = if ch == '\t' { "    ".to_string() } else { ch.to_string() };
+                    let cw = if ch == '\t' {
+                        4
+                    } else {
+                        UnicodeWidthChar::width(ch).unwrap_or(1)
+                    };
+                    let in_sel = sel_range.is_some_and(|(a, b)| char_i >= a && char_i < b);
+                    let in_find = find_ranges.iter().any(|&(a, b)| char_i >= a && char_i < b);
+                    let mut st = sp.style;
+                    st.bg = Some(if in_sel {
+                        t.sel_bg
+                    } else if in_find {
+                        t.find_bg
+                    } else if let Some(is_error) = diag_err {
+                        if is_error { t.err_bg } else { t.warn_bg }
+                    } else {
+                        row_bg
+                    });
+                    if cur_w + cw > text_w && cur_w > 0 {
+                        chunks.push((char_i, Vec::new()));
+                        cur_w = 0;
+                    }
+                    chunks.last_mut().unwrap().1.push((ch_str, st, cw));
+                    cur_w += cw;
+                    char_i += 1;
+                }
+            }
+
+            let total_chars = char_i;
+            for (sub_i, (c_start, cells)) in chunks.into_iter().enumerate() {
+                if screen_i >= body_h {
+                    break;
+                }
+                let screen_row = screen_i + 1;
+                let mut rb = RowBuf::new(screen_row + 1, cols, t.fg, row_bg);
+                if sub_i == 0 {
+                    if let Some(is_error) = diag_err {
+                        rb.push(
+                            "●",
+                            Style::new()
+                                .fg(if is_error { t.err_fg } else { t.warn_fg })
+                                .bg(row_bg),
+                        );
+                    } else {
+                        rb.push(" ", Style::new().bg(row_bg));
+                    }
+                    let num = format!("{:>width$}", line_idx + 1, width = num_w);
+                    rb.push(
+                        &num,
+                        Style::new()
+                            .fg(if is_caret_row { t.muted_fg } else { t.gutter_fg })
+                            .bg(row_bg),
+                    );
+                    match doc.gutter_marks.get(&line_idx) {
+                        Some(GutterMark::Added) => rb.push("▎", Style::new().fg(t.git_added).bg(row_bg)),
+                        Some(GutterMark::Modified) => rb.push("▎", Style::new().fg(t.git_modified).bg(row_bg)),
+                        Some(GutterMark::DeletedBelow) => rb.push("▁", Style::new().fg(t.git_untracked).bg(row_bg)),
+                        None => rb.push(" ", Style::new().bg(row_bg)),
+                    }
+                    rb.push(" ", Style::new().bg(row_bg));
+                } else {
+                    let pad = gw.saturating_sub(2);
+                    if pad > 0 {
+                        rb.push(&" ".repeat(pad), Style::new().bg(row_bg));
+                    }
+                    rb.push("↪ ", Style::new().fg(t.guide_fg).bg(row_bg));
+                }
+
+                let mut vis = 0usize;
+                let c_end = c_start + cells.len();
+                for (k, (txt, st, cw)) in cells.into_iter().enumerate() {
+                    if is_caret_row && c_start + k == doc.col {
+                        cursor_pos = Some((screen_row, (gw + vis).min(cols.saturating_sub(2))));
+                    }
+                    rb.push(&txt, st);
+                    vis += cw;
+                }
+                if is_caret_row && cursor_pos.is_none() && doc.col >= c_start && doc.col <= c_end && c_end == total_chars {
+                    cursor_pos = Some((screen_row, (gw + vis).min(cols.saturating_sub(2))));
+                }
+
+                if cols > 1 {
+                    let target_pad = cols - 1;
+                    if rb.used < target_pad {
+                        rb.push(&" ".repeat(target_pad - rb.used), Style::new().bg(row_bg));
+                    }
+                    let on_thumb = thumb_h > 0 && screen_i >= thumb_y && screen_i < thumb_y + thumb_h;
+                    rb.push(
+                        if on_thumb { "┃" } else { " " },
+                        Style::new().fg(t.thumb_fg).bg(t.bg),
+                    );
+                }
+                rows_out.push(rb.finish(t.bg));
+                self.wrap_rows.push((line_idx, c_start));
+                screen_i += 1;
+            }
+            line_idx += 1;
+        }
+
+        cursor_pos
+    }
+
+    fn draw_hunk_peek(
+        &mut self,
+        rows_out: &mut Vec<String>,
+        start_row: usize,
+        peek_h: usize,
+        cols: usize,
+        t: &Theme,
+    ) {
+        let Some(peek) = self.hunk_peek.clone() else {
+            return;
+        };
+        let mut rb = RowBuf::new(start_row + 1, cols, t.fg, t.bar_bg);
+        rb.push(" ▎ ", Style::new().fg(t.git_modified).bg(t.bar_bg).bold());
+        rb.push(
+            &format!(
+                "Git Hunk (vs {}) · -{} / +{} ",
+                truncate(&peek.base_label, 16),
+                peek.hunk.old_lines.len(),
+                peek.hunk.new_lines.len()
+            ),
+            Style::new().fg(t.heading_fg).bg(t.bar_bg).bold(),
+        );
+        let pills = [
+            (" ↺ Revert hunk ", TabHit::HunkRevert, true),
+            (" Copy old ", TabHit::HunkCopyOld, false),
+            (" × ", TabHit::HunkClose, false),
+        ];
+        let pw: usize = pills.iter().map(|(s, _, _)| str_width(s) + 1).sum();
+        if cols > rb.used + pw {
+            rb.push(&" ".repeat(cols - rb.used - pw), Style::new().bg(t.bar_bg));
+        }
+        for (lbl, act, accent) in pills {
+            let x0 = rb.used;
+            let st = if accent {
+                Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+            } else {
+                Style::new().fg(t.muted_fg).bg(t.pill_bg)
+            };
+            rb.push(lbl, st);
+            let x1 = rb.used;
+            self.hits.push(HitBox {
+                row: start_row,
+                x0,
+                x1,
+                action: act,
+            });
+            rb.push(" ", Style::new().bg(t.bar_bg));
+        }
+        rows_out.push(rb.finish(t.bar_bg));
+
+        let mut lines: Vec<(char, &str)> = Vec::new();
+        for l in &peek.hunk.old_lines {
+            lines.push(('-', l.as_str()));
+        }
+        for l in &peek.hunk.new_lines {
+            lines.push(('+', l.as_str()));
+        }
+        let body_rows = peek_h.saturating_sub(1);
+        for i in 0..body_rows {
+            let r = start_row + 1 + i;
+            let mut rb = RowBuf::new(r + 1, cols, t.fg, t.bg);
+            if let Some(&(sign, txt)) = lines.get(i) {
+                let (fg, bg) = if sign == '-' {
+                    (t.git_untracked, t.del_bg)
+                } else {
+                    (t.git_added, t.add_bg)
+                };
+                rb.push(&format!(" {sign} "), Style::new().fg(fg).bg(bg).bold());
+                rb.push(&truncate(txt, cols.saturating_sub(4)), Style::new().fg(fg).bg(bg));
+                rows_out.push(rb.finish(bg));
+            } else {
+                rows_out.push(rb.finish(t.bg));
+            }
+        }
     }
 
     fn draw_markdown_body(&mut self, rows_out: &mut Vec<String>, cols: usize, body_h: usize, t: &Theme) {
@@ -1974,20 +2686,123 @@ impl EditorApp {
         }
     }
 
-    fn draw_status_bar(&self, rows_out: &mut Vec<String>, row_idx: usize, cols: usize, t: &Theme) {
-        let mut rb = RowBuf::new(row_idx + 1, cols, t.fg, t.bar_bg);
+    fn draw_status_bar(&mut self, rows_out: &mut Vec<String>, row_idx: usize, cols: usize, t: &Theme) {
+        if let Some(fb) = self.find_bar.clone() {
+            let (cur_m, total_m) = self.count_find_matches(&fb.query, fb.case_sensitive);
+            let match_lbl = if fb.query.is_empty() {
+                String::new()
+            } else if total_m == 0 {
+                " 0/0 ".to_string()
+            } else {
+                format!(" {cur_m}/{total_m} ")
+            };
 
-        if let Some(ref q) = self.find_query {
-            rb.push(" Find: ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
-            rb.push(q, Style::new().fg(t.heading_fg).bg(t.bar_bg));
-            rb.push("▏", Style::new().fg(t.accent).bg(t.bar_bg));
+            // Row 1: Find bar
+            let mut rb = RowBuf::new(row_idx + 1, cols, t.fg, t.bar_bg);
+            rb.push(" Find ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
+            let find_box_w = (cols * 32 / 100).clamp(14, 34);
+            let f_bg = if !fb.focus_replace { t.tab_active_bg } else { t.pill_bg };
+            let fx0 = rb.used;
+            let mut ftxt = truncate(&fb.query, find_box_w.saturating_sub(3));
+            if !fb.focus_replace {
+                ftxt.push('▏');
+            }
+            let fpad = find_box_w.saturating_sub(str_width(&ftxt) + 2);
             rb.push(
-                "   Enter next · Esc close",
-                Style::new().fg(t.dim_fg).bg(t.bar_bg),
+                &format!(" {ftxt}{} ", " ".repeat(fpad)),
+                Style::new().fg(t.heading_fg).bg(f_bg),
             );
+            let fx1 = rb.used;
+            self.hits.push(HitBox { row: row_idx, x0: fx0, x1: fx1, action: TabHit::FindBox });
+
+            if !match_lbl.is_empty() {
+                rb.push(
+                    &match_lbl,
+                    Style::new()
+                        .fg(if total_m == 0 { t.err_fg } else { t.dim_fg })
+                        .bg(t.bar_bg),
+                );
+            } else {
+                rb.push(" ", Style::new().bg(t.bar_bg));
+            }
+
+            let fpills = [
+                (" ▲ ", TabHit::FindPrev, false),
+                (" ▼ ", TabHit::FindNext, false),
+                (" Aa ", TabHit::FindToggleCase, fb.case_sensitive),
+                (if fb.show_replace { " Replace ▴ " } else { " Replace ▾ " }, TabHit::FindToggleReplace, fb.show_replace),
+                (" × ", TabHit::FindClose, false),
+            ];
+            for (lbl, act, active) in fpills {
+                if rb.used + str_width(lbl) + 1 > cols {
+                    break;
+                }
+                let x0 = rb.used;
+                let st = if active {
+                    Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                } else {
+                    Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                };
+                rb.push(lbl, st);
+                let x1 = rb.used;
+                self.hits.push(HitBox { row: row_idx, x0, x1, action: act });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+            }
+            if cols > rb.used + 16 {
+                rb.push("Tab switch · Esc", Style::new().fg(t.dim_fg).bg(t.bar_bg));
+            }
             rows_out.push(rb.finish(t.bar_bg));
+
+            // Optional Row 2: Replace bar
+            if fb.show_replace {
+                let rrow = row_idx + 1;
+                let mut rb = RowBuf::new(rrow + 1, cols, t.fg, t.bar_bg);
+                rb.push(" Repl ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
+                let r_bg = if fb.focus_replace { t.tab_active_bg } else { t.pill_bg };
+                let rx0 = rb.used;
+                let mut rtxt = truncate(&fb.replace, find_box_w.saturating_sub(3));
+                if fb.focus_replace {
+                    rtxt.push('▏');
+                }
+                let rpad = find_box_w.saturating_sub(str_width(&rtxt) + 2);
+                rb.push(
+                    &format!(" {rtxt}{} ", " ".repeat(rpad)),
+                    Style::new().fg(t.heading_fg).bg(r_bg),
+                );
+                let rx1 = rb.used;
+                self.hits.push(HitBox { row: rrow, x0: rx0, x1: rx1, action: TabHit::ReplaceBox });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+
+                let rpills = [
+                    (" Replace ", TabHit::ReplaceOne, true),
+                    (" Replace All ", TabHit::ReplaceAll, false),
+                ];
+                for (lbl, act, accent) in rpills {
+                    if rb.used + str_width(lbl) + 1 > cols {
+                        break;
+                    }
+                    let x0 = rb.used;
+                    let st = if accent {
+                        Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                    } else {
+                        Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                    };
+                    rb.push(lbl, st);
+                    let x1 = rb.used;
+                    self.hits.push(HitBox { row: rrow, x0, x1, action: act });
+                    rb.push(" ", Style::new().bg(t.bar_bg));
+                }
+                if let Some((ref msg, exp)) = self.status_msg {
+                    if Instant::now() < exp && cols > rb.used + 4 {
+                        rb.push(&truncate(msg, cols - rb.used - 1), Style::new().fg(t.saved_fg).bg(t.bar_bg));
+                    }
+                }
+                rows_out.push(rb.finish(t.bar_bg));
+            }
             return;
         }
+
+        let mut rb = RowBuf::new(row_idx + 1, cols, t.fg, t.bar_bg);
 
         if let Some((ref msg, exp)) = self.status_msg {
             if Instant::now() < exp {
@@ -2111,9 +2926,14 @@ impl EditorApp {
                 self.screen.invalidate();
             }
             Event::Paste(text) => {
-                if let Some(ref mut q) = self.find_query {
-                    q.push_str(&text.replace('\n', " "));
-                    self.find_next(true);
+                if let Some(ref mut fb) = self.find_bar {
+                    let clean = text.replace('\n', " ");
+                    if fb.focus_replace {
+                        fb.replace.push_str(&clean);
+                    } else {
+                        fb.query.push_str(&clean);
+                        self.find_next(true);
+                    }
                 } else if let Some(doc) = self.cur_mut() {
                     if doc.mode == DocMode::Edit {
                         doc.insert_str(&text);
@@ -2235,6 +3055,24 @@ impl EditorApp {
                                 self.docs[self.active].mode = DocMode::Edit;
                             }
                             if self.docs[self.active].mode == DocMode::Edit {
+                                // Clicking a git gutter mark (`▎` / `▁`) opens inline Hunk Peek + Revert!
+                                let gw = Self::gutter_width(&self.docs[self.active]);
+                                if col < gw {
+                                    let clicked_line = if self.settings.soft_wrap {
+                                        self.wrap_rows
+                                            .get(row.saturating_sub(1))
+                                            .map(|(l, _)| *l)
+                                    } else {
+                                        Some(self.docs[self.active].scroll_y + row - 1)
+                                    };
+                                    if let Some(line_idx) = clicked_line {
+                                        if self.docs[self.active].gutter_marks.contains_key(&line_idx) {
+                                            if self.open_hunk_peek(line_idx) {
+                                                return (true, true);
+                                            }
+                                        }
+                                    }
+                                }
                                 let now = Instant::now();
                                 let clicks = if self.last_click.0 == row
                                     && self.last_click.1 == col
@@ -2274,12 +3112,12 @@ impl EditorApp {
                         }
                         let body_end = 1 + self.body_height(sz);
                         if self.dragging && row >= 1 && row < body_end && !self.docs.is_empty() {
-                            let doc = &mut self.docs[self.active];
-                            if doc.mode == DocMode::Edit {
-                                let gw = Self::gutter_width(doc);
-                                let target_r = (doc.scroll_y + row - 1).min(doc.line_count().saturating_sub(1));
-                                let target_c = doc.scroll_x + col.saturating_sub(gw);
-                                doc.move_to(target_r, target_c, true);
+                            let target = self.screen_to_doc_pos(row, col);
+                            if let Some((target_r, target_c)) = target {
+                                let doc = &mut self.docs[self.active];
+                                if doc.mode == DocMode::Edit {
+                                    doc.move_to(target_r, target_c, true);
+                                }
                             }
                         }
                     }
@@ -2333,12 +3171,27 @@ impl EditorApp {
         }
     }
 
+    fn screen_to_doc_pos(&self, row: usize, col: usize) -> Option<(usize, usize)> {
+        let doc = self.cur()?;
+        if doc.mode != DocMode::Edit {
+            return None;
+        }
+        let gw = Self::gutter_width(doc);
+        if self.settings.soft_wrap {
+            let &(line_idx, c_start) = self.wrap_rows.get(row.saturating_sub(1))?;
+            let target_r = line_idx.min(doc.line_count().saturating_sub(1));
+            let target_c = c_start + col.saturating_sub(gw);
+            Some((target_r, target_c))
+        } else {
+            let target_r = (doc.scroll_y + row - 1).min(doc.line_count().saturating_sub(1));
+            let target_c = doc.scroll_x + col.saturating_sub(gw);
+            Some((target_r, target_c))
+        }
+    }
+
     fn click_body_pos(&mut self, row: usize, col: usize) {
-        if let Some(doc) = self.cur_mut() {
-            if doc.mode == DocMode::Edit {
-                let gw = Self::gutter_width(doc);
-                let target_r = (doc.scroll_y + row - 1).min(doc.line_count().saturating_sub(1));
-                let target_c = doc.scroll_x + col.saturating_sub(gw);
+        if let Some((target_r, target_c)) = self.screen_to_doc_pos(row, col) {
+            if let Some(doc) = self.cur_mut() {
                 doc.move_to(target_r, target_c, false);
             }
         }
@@ -2349,11 +3202,22 @@ impl EditorApp {
             TabHit::SelectTab(i) => {
                 if i < self.docs.len() {
                     self.active = i;
+                    self.hunk_peek = None;
                     self.publish_active();
                 }
             }
             TabHit::CloseTab(i) => self.close_tab(i),
             TabHit::GoBack => self.go_back(),
+            TabHit::ToggleWrap => {
+                self.settings.soft_wrap = !self.settings.soft_wrap;
+                let _ = save_settings(&self.settings);
+                self.screen.invalidate();
+                self.set_msg(if self.settings.soft_wrap {
+                    "Word wrap ON (Alt+Z to toggle)"
+                } else {
+                    "Word wrap OFF (Alt+Z to toggle)"
+                });
+            }
             TabHit::TogglePreview => {
                 if let Some(doc) = self.cur_mut() {
                     doc.mode = if doc.mode == DocMode::MarkdownPreview {
@@ -2386,33 +3250,127 @@ impl EditorApp {
             TabHit::WelcomeSearch => self.spawn_cli(&["grep"]),
             TabHit::WelcomeGit => self.spawn_cli(&["git"]),
             TabHit::WelcomeHelp => self.spawn_cli(&["help"]),
+            TabHit::FindBox => {
+                if let Some(ref mut fb) = self.find_bar {
+                    fb.focus_replace = false;
+                }
+            }
+            TabHit::ReplaceBox => {
+                if let Some(ref mut fb) = self.find_bar {
+                    fb.show_replace = true;
+                    fb.focus_replace = true;
+                }
+            }
+            TabHit::FindPrev => self.find_next(false),
+            TabHit::FindNext => self.find_next(true),
+            TabHit::FindToggleCase => {
+                if let Some(ref mut fb) = self.find_bar {
+                    fb.case_sensitive = !fb.case_sensitive;
+                }
+                self.find_next(true);
+            }
+            TabHit::FindToggleReplace => {
+                if let Some(ref mut fb) = self.find_bar {
+                    fb.show_replace = !fb.show_replace;
+                    fb.focus_replace = fb.show_replace;
+                }
+            }
+            TabHit::ReplaceOne => self.replace_current_match(),
+            TabHit::ReplaceAll => self.replace_all_current(),
+            TabHit::FindClose => self.find_bar = None,
+            TabHit::HunkRevert => self.revert_peeked_hunk(),
+            TabHit::HunkCopyOld => {
+                if let Some(ref peek) = self.hunk_peek {
+                    clipboard_set(&peek.hunk.old_lines.join("\n"));
+                    self.set_msg("Copied old hunk lines to clipboard");
+                }
+            }
+            TabHit::HunkClose => self.hunk_peek = None,
         }
     }
 
     fn handle_key(&mut self, key: Key, mods: Modifiers, sz: TermSize) -> bool {
-        // Inline Find bar input
-        if let Some(ref mut q) = self.find_query {
+        let primary = mods.cmd || mods.ctrl;
+
+        // Inline Find & Replace bar input
+        if self.find_bar.is_some() {
+            if primary && matches!(key, Key::Char('f')) {
+                self.open_find_bar(false);
+                return true;
+            }
+            if primary && matches!(key, Key::Char('h')) {
+                self.open_find_bar(true);
+                return true;
+            }
             match key {
                 Key::Esc => {
-                    self.find_query = None;
+                    self.find_bar = None;
+                }
+                Key::Tab => {
+                    if let Some(ref mut fb) = self.find_bar {
+                        if !fb.show_replace {
+                            fb.show_replace = true;
+                            fb.focus_replace = true;
+                        } else {
+                            fb.focus_replace = !fb.focus_replace;
+                        }
+                    }
                 }
                 Key::Enter => {
-                    self.find_next(!mods.shift);
+                    let in_replace = self.find_bar.as_ref().is_some_and(|fb| fb.focus_replace);
+                    if in_replace {
+                        if mods.alt || mods.cmd {
+                            self.replace_all_current();
+                        } else {
+                            self.replace_current_match();
+                        }
+                    } else {
+                        self.find_next(!mods.shift);
+                    }
                 }
                 Key::Backspace => {
-                    q.pop();
-                    self.find_next(true);
+                    let mut search_changed = false;
+                    if let Some(ref mut fb) = self.find_bar {
+                        if fb.focus_replace {
+                            fb.replace.pop();
+                        } else {
+                            fb.query.pop();
+                            search_changed = true;
+                        }
+                    }
+                    if search_changed {
+                        self.find_next(true);
+                    }
                 }
                 Key::Char(c) if !mods.ctrl && !mods.cmd && !mods.alt => {
-                    q.push(c);
-                    self.find_next(true);
+                    let mut search_changed = false;
+                    if let Some(ref mut fb) = self.find_bar {
+                        if fb.focus_replace {
+                            fb.replace.push(c);
+                        } else {
+                            fb.query.push(c);
+                            search_changed = true;
+                        }
+                    }
+                    if search_changed {
+                        self.find_next(true);
+                    }
                 }
                 _ => {}
             }
             return true;
         }
 
-        let primary = mods.cmd || mods.ctrl;
+        // Alt+Z toggles soft word wrap (VS Code convention)
+        if mods.alt && !primary && matches!(key, Key::Char('z') | Key::Char('Z')) {
+            self.run_hit(TabHit::ToggleWrap);
+            return true;
+        }
+        // Esc dismisses inline Hunk Peek if open
+        if key == Key::Esc && self.hunk_peek.is_some() {
+            self.hunk_peek = None;
+            return true;
+        }
 
         // Global workbench shortcuts inside editor
         if primary {
@@ -2454,7 +3412,11 @@ impl EditorApp {
                     return true;
                 }
                 Key::Char('f') => {
-                    self.find_query = Some(String::new());
+                    self.open_find_bar(mods.alt);
+                    return true;
+                }
+                Key::Char('h') => {
+                    self.open_find_bar(true);
                     return true;
                 }
                 Key::Char('w') => {
@@ -3010,6 +3972,28 @@ mod tests {
         assert_eq!(big_doc.scroll_x, 90);
         big_doc.move_to(2, 0, false);
         assert!(big_doc.follow_cursor);
+
+        // Verify Find & Replace (case-insensitive + case-sensitive + single-step undo)
+        let rfile = dir.join("repl.txt");
+        fs::write(&rfile, "Foo foo FOO bar\nfoo\n").unwrap();
+        let mut rdoc = Doc::open(rfile, &dir, Some("edit"), None);
+        assert_eq!(rdoc.replace_all_matches("foo", "baz", true), 2);
+        assert_eq!(rdoc.rope.to_string(), "Foo baz FOO bar\nbaz\n");
+        assert!(rdoc.undo());
+        assert_eq!(rdoc.rope.to_string(), "Foo foo FOO bar\nfoo\n");
+        assert_eq!(rdoc.replace_all_matches("foo", "baz", false), 4);
+        assert_eq!(rdoc.rope.to_string(), "baz baz baz bar\nbaz\n");
+
+        // Verify inline git hunk revert + undo
+        let hfile = dir.join("hunk.txt");
+        let base = "alpha\nbeta\ngamma\ndelta\n";
+        fs::write(&hfile, "alpha\nBETA_EDITED\nEXTRA\ngamma\ndelta\n").unwrap();
+        let mut hdoc = Doc::open(hfile, &dir, Some("edit"), None);
+        let hunk = hunk_at_line(base, &hdoc.rope.to_string(), 1).unwrap();
+        assert!(hdoc.revert_hunk(&hunk));
+        assert_eq!(hdoc.rope.to_string(), base);
+        assert!(hdoc.undo());
+        assert!(hdoc.rope.to_string().contains("BETA_EDITED"));
 
         let _ = fs::remove_dir_all(&dir);
     }

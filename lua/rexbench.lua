@@ -305,9 +305,12 @@ function M.setup(opts)
       ["cmd+z"]       = { "key_z",     122, "super" },
       ["shift+cmd+z"] = { "key_z",     122, "shift+super" },
       ["cmd+f"]       = { "key_f",     102, "super" },
+      ["cmd+h"]       = { "key_h",     104, "super" },
+      ["alt+cmd+f"]   = { "key_h",     104, "super" },
       ["cmd+w"]       = { "key_w",     119, "super" },
       ["cmd+d"]       = { "key_d",     100, "super" },
       ["cmd+/"]       = { "key_slash",  47, "super" },
+      ["alt+z"]       = { "key_z",     122, "alt" },
     }
     for combo, k in pairs(editor_keys) do
       rex.bind(combo, function(ctx)

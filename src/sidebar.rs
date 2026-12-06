@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::git::{GitKind, GitStatus, toplevel};
+use crate::history::save_snapshot;
 use crate::ipc::{
     IpcMsg, Settings, load_focused_editor, load_settings, pane_socket, save_settings,
     send_msg_wait, spawn_socket_server,
@@ -47,10 +48,28 @@ enum BtnAction {
     FilterChanged,
     FilterBranch,
     ComparePick,
+    NewMenu,
     History,
     Terminal,
     Follow,
     Help,
+    // Inline context-menu / file-operation actions
+    CtxDiff,
+    CtxNewFile,
+    CtxNewDir,
+    CtxRename,
+    CtxDelete,
+    CtxConfirmDelete,
+    CtxCancel,
+}
+
+#[derive(Debug, Clone)]
+enum FileOp {
+    Menu(usize),
+    NewFile { dir: PathBuf, input: String },
+    NewDir { dir: PathBuf, input: String },
+    Rename { target: PathBuf, input: String },
+    ConfirmDelete { target: PathBuf, is_dir: bool },
 }
 
 impl BtnAction {
@@ -64,10 +83,18 @@ impl BtnAction {
             Self::FilterChanged => "Show only modified/untracked files",
             Self::FilterBranch => "Compare branch against main (PR view)",
             Self::ComparePick => "Compare working tree against any commit or branch (B)",
+            Self::NewMenu => "New file / folder, rename, or delete (right-click item, or a / A / R / D)",
             Self::History => "Earlier saved versions of current file",
             Self::Terminal => "Open or bring back terminal pane",
             Self::Follow => "Toggle tree following active editor file",
             Self::Help => "Show mouse & keyboard cheat sheet (?)",
+            Self::CtxDiff => "Open git diff for selected file",
+            Self::CtxNewFile => "Create a new file in this folder (a)",
+            Self::CtxNewDir => "Create a new folder here (A)",
+            Self::CtxRename => "Rename selected file or folder (R / F2)",
+            Self::CtxDelete => "Delete selected file or folder (D)",
+            Self::CtxConfirmDelete => "Confirm permanent delete (files saved to History first)",
+            Self::CtxCancel => "Cancel (Esc)",
         }
     }
 }
@@ -106,6 +133,7 @@ struct Sidebar {
     term_bg: Option<Rgb>,
     term_fg: Option<Rgb>,
     hits: Vec<HitBox>,
+    file_op: Option<FileOp>,
     status_msg: Option<(String, Instant)>,
     last_git_poll: Instant,
     git_tx: Sender<(PathBuf, Option<String>, bool)>,
@@ -188,6 +216,7 @@ impl Sidebar {
             term_bg: None,
             term_fg: None,
             hits: Vec::new(),
+            file_op: None,
             status_msg: None,
             last_git_poll: Instant::now(),
             git_tx: git_req_tx,
@@ -554,6 +583,183 @@ impl Sidebar {
                 self.request_git_refresh();
             }
             BtnAction::ComparePick => self.spawn_cli(&["compare"]),
+            BtnAction::NewMenu => {
+                if self.file_op.is_some() {
+                    self.file_op = None;
+                } else {
+                    self.file_op = Some(FileOp::Menu(self.sel));
+                }
+            }
+            BtnAction::CtxDiff => {
+                let idx = match self.file_op {
+                    Some(FileOp::Menu(i)) => i,
+                    _ => self.sel,
+                };
+                self.file_op = None;
+                self.open_row(idx, true, true);
+            }
+            BtnAction::CtxNewFile => self.start_new_file(),
+            BtnAction::CtxNewDir => self.start_new_dir(),
+            BtnAction::CtxRename => self.start_rename(),
+            BtnAction::CtxDelete => self.start_delete(),
+            BtnAction::CtxConfirmDelete => self.commit_file_op(),
+            BtnAction::CtxCancel => self.file_op = None,
+        }
+    }
+
+    fn target_dir_for_sel(&self) -> PathBuf {
+        if let Some(row) = self.rows.get(self.sel) {
+            if row.is_dir {
+                return row.path.clone();
+            }
+            if let Some(p) = row.path.parent() {
+                return p.to_path_buf();
+            }
+        }
+        self.root.clone()
+    }
+
+    fn start_new_file(&mut self) {
+        let dir = self.target_dir_for_sel();
+        self.file_op = Some(FileOp::NewFile {
+            dir,
+            input: String::new(),
+        });
+    }
+
+    fn start_new_dir(&mut self) {
+        let dir = self.target_dir_for_sel();
+        self.file_op = Some(FileOp::NewDir {
+            dir,
+            input: String::new(),
+        });
+    }
+
+    fn start_rename(&mut self) {
+        let Some(row) = self.rows.get(self.sel).cloned() else {
+            return;
+        };
+        if row.deleted {
+            self.set_msg("Cannot rename a deleted file");
+            self.file_op = None;
+            return;
+        }
+        self.file_op = Some(FileOp::Rename {
+            target: row.path,
+            input: row.name,
+        });
+    }
+
+    fn start_delete(&mut self) {
+        let Some(row) = self.rows.get(self.sel).cloned() else {
+            return;
+        };
+        if row.deleted {
+            self.set_msg("Already deleted on disk");
+            self.file_op = None;
+            return;
+        }
+        self.file_op = Some(FileOp::ConfirmDelete {
+            target: row.path,
+            is_dir: row.is_dir,
+        });
+    }
+
+    fn select_path_in_tree(&mut self, abs: &Path) {
+        if let Ok(rel) = abs.strip_prefix(&self.root) {
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            let parts: Vec<&str> = rel_s.split('/').collect();
+            let mut acc = String::new();
+            for p in &parts[..parts.len().saturating_sub(1)] {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(p);
+                self.expanded.insert(acc.clone());
+            }
+            self.rebuild_rows();
+            if let Some(idx) = self.rows.iter().position(|r| r.rel == rel_s) {
+                self.sel = idx;
+                self.follow_sel = true;
+            }
+        } else {
+            self.rebuild_rows();
+        }
+    }
+
+    fn commit_file_op(&mut self) {
+        let Some(op) = self.file_op.take() else {
+            return;
+        };
+        match op {
+            FileOp::Menu(_) => {}
+            FileOp::NewFile { dir, input } => match create_file_in(&self.root, &dir, &input) {
+                Ok(created) => {
+                    let name = created
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    self.select_path_in_tree(&created);
+                    self.request_git_refresh();
+                    self.set_msg(format!("Created {name}"));
+                    if let Some(idx) = self.rows.iter().position(|r| r.path == created) {
+                        self.open_row(idx, false, true);
+                    }
+                }
+                Err(e) => self.set_msg(e),
+            },
+            FileOp::NewDir { dir, input } => match create_dir_in(&self.root, &dir, &input) {
+                Ok(created) => {
+                    let name = created
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("folder")
+                        .to_string();
+                    self.select_path_in_tree(&created);
+                    self.request_git_refresh();
+                    self.set_msg(format!("Created {name}/"));
+                }
+                Err(e) => self.set_msg(e),
+            },
+            FileOp::Rename { target, input } => match rename_path_safe(&self.root, &target, &input) {
+                Ok(dest) => {
+                    let name = dest
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("item")
+                        .to_string();
+                    self.select_path_in_tree(&dest);
+                    self.request_git_refresh();
+                    self.set_msg(format!("Renamed to {name}"));
+                }
+                Err(e) => self.set_msg(e),
+            },
+            FileOp::ConfirmDelete { target, is_dir } => {
+                if !is_dir {
+                    let _ = save_snapshot(&target, None);
+                }
+                let name = target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("item")
+                    .to_string();
+                match delete_path_safe(&self.root, &target) {
+                    Ok(()) => {
+                        self.rebuild_rows();
+                        if !self.rows.is_empty() {
+                            self.sel = self.sel.min(self.rows.len() - 1);
+                        }
+                        self.request_git_refresh();
+                        self.set_msg(if is_dir {
+                            format!("Deleted {name}/")
+                        } else {
+                            format!("Deleted {name} (snapshot saved)")
+                        });
+                    }
+                    Err(e) => self.set_msg(e),
+                }
+            }
         }
     }
 
@@ -718,9 +924,10 @@ impl Sidebar {
             screen_rows.push(rb.finish(bg));
         }
 
-        // Tree viewport: rows 4 .. rows - 2
+        // Tree viewport: rows 4 .. rows - footer_rows
         let tree_start = 4usize;
-        let footer_rows = 2usize;
+        let has_op_bar = self.file_op.is_some();
+        let footer_rows = 2usize + if has_op_bar { 1 } else { 0 };
         let tree_h = rows.saturating_sub(tree_start + footer_rows);
 
         if self.follow_sel {
@@ -828,6 +1035,71 @@ impl Sidebar {
             }
         }
 
+        // Optional inline Context Menu / File-Operation prompt row right above the footer
+        if let Some(ref op) = self.file_op {
+            if rows >= tree_start + 3 {
+                let op_row = rows - 3;
+                match op {
+                    FileOp::Menu(_) => {
+                        let ctx_items: Vec<(&str, BtnAction, bool, bool)> = if compact {
+                            vec![
+                                ("+F", BtnAction::CtxNewFile, false, false),
+                                ("+D", BtnAction::CtxNewDir, false, false),
+                                ("Ren", BtnAction::CtxRename, false, false),
+                                ("Del", BtnAction::CtxDelete, false, true),
+                                ("Diff", BtnAction::CtxDiff, false, false),
+                                ("×", BtnAction::CtxCancel, false, false),
+                            ]
+                        } else {
+                            vec![
+                                ("+File", BtnAction::CtxNewFile, false, false),
+                                ("+Dir", BtnAction::CtxNewDir, false, false),
+                                ("Rename", BtnAction::CtxRename, false, false),
+                                ("Del", BtnAction::CtxDelete, false, true),
+                                ("Diff", BtnAction::CtxDiff, false, false),
+                                ("×", BtnAction::CtxCancel, false, false),
+                            ]
+                        };
+                        screen_rows.push(draw_pills(op_row, &ctx_items, t.bar_bg, &mut new_hits));
+                    }
+                    FileOp::NewFile { input, .. }
+                    | FileOp::NewDir { input, .. }
+                    | FileOp::Rename { input, .. } => {
+                        let prompt = match op {
+                            FileOp::NewFile { .. } => " +File: ",
+                            FileOp::NewDir { .. } => " +Dir: ",
+                            FileOp::Rename { .. } => " Ren: ",
+                            _ => " ",
+                        };
+                        let mut rb = RowBuf::new(op_row + 1, cols, t.fg, t.tab_active_bg);
+                        rb.push(prompt, Style::new().fg(t.accent).bg(t.tab_active_bg).bold());
+                        let avail = cols.saturating_sub(rb.used + 2);
+                        let shown = if input.len() > avail {
+                            &input[input.len() - avail..]
+                        } else {
+                            input.as_str()
+                        };
+                        rb.push(shown, Style::new().fg(t.heading_fg).bg(t.tab_active_bg));
+                        rb.push("▏", Style::new().fg(t.accent).bg(t.tab_active_bg));
+                        screen_rows.push(rb.finish(t.tab_active_bg));
+                    }
+                    FileOp::ConfirmDelete { target, is_dir } => {
+                        let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("item");
+                        let lbl = if *is_dir {
+                            format!("Del {}/?", truncate(name, 10))
+                        } else {
+                            format!("Del {}?", truncate(name, 11))
+                        };
+                        let items = [
+                            (lbl.as_str(), BtnAction::CtxConfirmDelete, false, true),
+                            ("No", BtnAction::CtxCancel, false, false),
+                        ];
+                        screen_rows.push(draw_pills(op_row, &items, t.bar_bg, &mut new_hits));
+                    }
+                }
+            }
+        }
+
         // Footer separator + bottom utility pills
         if rows >= tree_start + 2 {
             let sep_row = rows - 2;
@@ -844,6 +1116,7 @@ impl Sidebar {
             };
             let follow_label = if self.settings.follow_file { "◉" } else { "○" };
             let bot_items = [
+                ("+", BtnAction::NewMenu, self.file_op.is_some(), false),
                 (if compact { "Hist" } else { "History" }, BtnAction::History, false, false),
                 (term_label, BtnAction::Terminal, false, self.missing_term),
                 (follow_label, BtnAction::Follow, self.settings.follow_file, false),
@@ -915,7 +1188,9 @@ impl Sidebar {
                             self.trigger_action(hit.action);
                             return (true, true);
                         }
-                        if row >= 4 && row + 2 < sz.rows {
+                        let footer_rows = 2 + if self.file_op.is_some() { 1 } else { 0 };
+                        if row >= 4 && row + footer_rows < sz.rows {
+                            self.file_op = None;
                             let idx = self.top + (row - 4);
                             if idx < self.rows.len() {
                                 self.sel = idx;
@@ -924,11 +1199,12 @@ impl Sidebar {
                         }
                     }
                     MouseKind::Down(MouseBtn::Right) => {
-                        if row >= 4 && row + 2 < sz.rows {
+                        let footer_rows = 2 + if self.file_op.is_some() { 1 } else { 0 };
+                        if row >= 4 && row + footer_rows < sz.rows {
                             let idx = self.top + (row - 4);
                             if idx < self.rows.len() {
                                 self.sel = idx;
-                                self.open_row(idx, true, true);
+                                self.file_op = Some(FileOp::Menu(idx));
                             }
                         }
                     }
@@ -938,6 +1214,41 @@ impl Sidebar {
             Event::Key(key, mods) => {
                 if mods.ctrl && key == Key::Char('c') {
                     return (false, false);
+                }
+                // Handle active inline file-operation prompt/confirmation first
+                if let Some(op) = self.file_op.as_mut() {
+                    match op {
+                        FileOp::NewFile { input, .. }
+                        | FileOp::NewDir { input, .. }
+                        | FileOp::Rename { input, .. } => {
+                            match key {
+                                Key::Esc => self.file_op = None,
+                                Key::Enter => self.commit_file_op(),
+                                Key::Backspace => {
+                                    input.pop();
+                                }
+                                Key::Char(c) if !mods.ctrl && !mods.cmd && !mods.alt => {
+                                    input.push(c);
+                                }
+                                _ => {}
+                            }
+                            return (true, true);
+                        }
+                        FileOp::ConfirmDelete { .. } => {
+                            match key {
+                                Key::Enter | Key::Char('y') | Key::Char('Y') => self.commit_file_op(),
+                                Key::Esc | Key::Char('n') | Key::Char('N') => self.file_op = None,
+                                _ => {}
+                            }
+                            return (true, true);
+                        }
+                        FileOp::Menu(_) => {
+                            if key == Key::Esc {
+                                self.file_op = None;
+                                return (true, true);
+                            }
+                        }
+                    }
                 }
                 if (mods.ctrl || mods.cmd) && key == Key::Char('p') {
                     self.trigger_action(BtnAction::Find);
@@ -1003,6 +1314,10 @@ impl Sidebar {
                     Key::Char('o') | Key::Char(' ') if mods.none() => {
                         self.open_row(self.sel, false, false);
                     }
+                    Key::Char('a') if mods.none() => self.start_new_file(),
+                    Key::Char('A') => self.start_new_dir(),
+                    Key::Char('R') | Key::F(2) => self.start_rename(),
+                    Key::Char('D') | Key::Delete => self.start_delete(),
                     Key::Char('d') if mods.none() => self.open_row(self.sel, true, true),
                     Key::Char('/') if mods.none() => self.trigger_action(BtnAction::Find),
                     Key::Char('c') if mods.none() => {
@@ -1313,4 +1628,132 @@ pub fn run_sidebar(root: PathBuf, follow_term: Option<String>, open_finder: bool
         libc::close(pipe_fds[1]);
     }
     Ok(())
+}
+
+fn validate_rel_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Err("Name cannot be empty".into());
+    }
+    for part in trimmed.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains('\0') {
+            return Err(format!("Invalid path segment: {trimmed}"));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn ensure_within_root(root: &Path, path: &Path) -> Result<(), String> {
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let check_base = if path.exists() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else if let Some(parent) = path.parent() {
+        let cp = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        cp.join(path.file_name().unwrap_or_default())
+    } else {
+        path.to_path_buf()
+    };
+    if !check_base.starts_with(&canon_root) || check_base == canon_root {
+        return Err("Refusing operation outside project root".into());
+    }
+    Ok(())
+}
+
+fn create_file_in(root: &Path, dir: &Path, raw: &str) -> Result<PathBuf, String> {
+    let rel = validate_rel_name(raw)?;
+    let dest = dir.join(&rel);
+    if dest.exists() {
+        return Err(format!("Already exists: {rel}"));
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating folder: {e}"))?;
+    }
+    ensure_within_root(root, &dest)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .map_err(|e| format!("Failed creating file: {e}"))?;
+    Ok(dest)
+}
+
+fn create_dir_in(root: &Path, dir: &Path, raw: &str) -> Result<PathBuf, String> {
+    let rel = validate_rel_name(raw)?;
+    let dest = dir.join(&rel);
+    if dest.exists() {
+        return Err(format!("Already exists: {rel}"));
+    }
+    fs::create_dir_all(&dest).map_err(|e| format!("Failed creating folder: {e}"))?;
+    ensure_within_root(root, &dest)?;
+    Ok(dest)
+}
+
+fn rename_path_safe(root: &Path, target: &Path, raw: &str) -> Result<PathBuf, String> {
+    let rel = validate_rel_name(raw)?;
+    ensure_within_root(root, target)?;
+    let parent = target.parent().ok_or_else(|| "Invalid parent".to_string())?;
+    let dest = parent.join(&rel);
+    if dest == target {
+        return Ok(dest);
+    }
+    if dest.exists() {
+        return Err(format!("Already exists: {rel}"));
+    }
+    if let Some(dp) = dest.parent() {
+        fs::create_dir_all(dp).map_err(|e| format!("Failed creating folder: {e}"))?;
+    }
+    ensure_within_root(root, &dest)?;
+    fs::rename(target, &dest).map_err(|e| format!("Rename failed: {e}"))?;
+    Ok(dest)
+}
+
+fn delete_path_safe(root: &Path, target: &Path) -> Result<(), String> {
+    ensure_within_root(root, target)?;
+    if target.is_dir() {
+        fs::remove_dir_all(target).map_err(|e| format!("Delete folder failed: {e}"))?;
+    } else {
+        fs::remove_file(target).map_err(|e| format!("Delete file failed: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sidebar_file_ops_create_rename_delete() {
+        let root = std::env::temp_dir().join(format!("rexbench-sb-ops-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Reject traversal & empty names
+        assert!(create_file_in(&root, &root, "").is_err());
+        assert!(create_file_in(&root, &root, "../escape.txt").is_err());
+
+        // Create nested file
+        let f = create_file_in(&root, &root, "sub/hello.rs").unwrap();
+        assert!(f.is_file());
+        // Refuse overwrite
+        assert!(create_file_in(&root, &root, "sub/hello.rs").is_err());
+
+        // Create folder
+        let d = create_dir_in(&root, &root, "sub/nested").unwrap();
+        assert!(d.is_dir());
+
+        // Rename file
+        let f2 = rename_path_safe(&root, &f, "world.rs").unwrap();
+        assert!(f2.is_file() && !f.exists());
+
+        // Delete file and folder
+        delete_path_safe(&root, &f2).unwrap();
+        assert!(!f2.exists());
+        delete_path_safe(&root, &d).unwrap();
+        assert!(!d.exists());
+
+        // Never allow deleting project root
+        assert!(delete_path_safe(&root, &root).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

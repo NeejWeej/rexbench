@@ -559,6 +559,60 @@ pub fn compute_gutter_marks(base_text: &str, current_text: &str) -> HashMap<usiz
     marks
 }
 
+/// Contiguous changed hunk between base ref text and current buffer text, for inline gutter peek/revert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub new_start: usize,
+    pub new_end: usize,
+    pub old_lines: Vec<String>,
+    pub new_lines: Vec<String>,
+}
+
+/// Find the contiguous diff hunk touching `line_0based` (or immediately deleted below it).
+pub fn hunk_at_line(head_text: &str, cur_text: &str, line_0based: usize) -> Option<DiffHunk> {
+    let diff = TextDiff::from_lines(head_text, cur_text);
+    for group in diff.grouped_ops(0) {
+        let mut new_start = usize::MAX;
+        let mut new_end = 0usize;
+        let mut old_lines = Vec::new();
+        let mut new_lines = Vec::new();
+        let mut has_delete = false;
+        for op in &group {
+            let (tag, _old_r, new_r) = op.as_tag_tuple();
+            if tag == similar::DiffTag::Equal {
+                continue;
+            }
+            new_start = new_start.min(new_r.start);
+            new_end = new_end.max(new_r.end);
+            if tag == similar::DiffTag::Delete {
+                has_delete = true;
+            }
+            for ch in diff.iter_changes(op) {
+                let s = ch.value().trim_end_matches(['\r', '\n']).to_string();
+                match ch.tag() {
+                    ChangeTag::Delete => old_lines.push(s),
+                    ChangeTag::Insert => new_lines.push(s),
+                    ChangeTag::Equal => {}
+                }
+            }
+        }
+        if new_start == usize::MAX {
+            continue;
+        }
+        let touches = (line_0based >= new_start && line_0based < new_end)
+            || (has_delete && new_start == new_end && line_0based == new_start.saturating_sub(1));
+        if touches {
+            return Some(DiffHunk {
+                new_start,
+                new_end,
+                old_lines,
+                new_lines,
+            });
+        }
+    }
+    None
+}
+
 /// Format a clean unified diff between two in-memory strings (used for File History).
 pub fn diff_strings(old_text: &str, new_text: &str) -> Vec<(ChangeTag, String)> {
     let diff = TextDiff::from_lines(old_text, new_text);
@@ -592,6 +646,20 @@ mod tests {
         assert_eq!(m.get(&1), Some(&GutterMark::Modified));
         assert_eq!(m.get(&4), Some(&GutterMark::Added));
         assert_eq!(m.get(&0), None);
+
+        let h = hunk_at_line(base, cur, 1).expect("expected modified hunk at line 1");
+        assert_eq!(h.new_start, 1);
+        assert_eq!(h.new_end, 2);
+        assert_eq!(h.old_lines, vec!["b"]);
+        assert_eq!(h.new_lines, vec!["B"]);
+
+        let base_del = "a\nb\nc\n";
+        let cur_del = "a\nc\n";
+        let hd = hunk_at_line(base_del, cur_del, 0).expect("expected deleted hunk below line 0");
+        assert_eq!(hd.new_start, 1);
+        assert_eq!(hd.new_end, 1);
+        assert_eq!(hd.old_lines, vec!["b"]);
+        assert!(hd.new_lines.is_empty());
     }
 
     #[test]
