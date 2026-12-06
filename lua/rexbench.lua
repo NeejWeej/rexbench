@@ -9,7 +9,7 @@
 --   - Cmd+Shift+O : Quick Open file or > command
 --   - Cmd+Shift+F : Project-wide text search
 --   - Cmd+Shift+G : Built-in Git diff, stage & commit
---   - Cmd+S / Cmd+Z / Shift+Cmd+Z / Cmd+F / Cmd+W / Cmd+D / Cmd+/ inside Rexbench editors
+--   - Cmd+S / Cmd+Z / Shift+Cmd+Z / Cmd+F / Cmd+W / Shift+Cmd+T / Cmd+D / Cmd+/ inside Rexbench editors
 
 local M = {}
 M.bin = nil
@@ -308,6 +308,7 @@ function M.setup(opts)
       ["cmd+h"]       = { "key_h",     104, "super" },
       ["alt+cmd+f"]   = { "key_h",     104, "super" },
       ["cmd+w"]       = { "key_w",     119, "super" },
+      ["shift+cmd+t"] = { "key_t",     116, "shift+super" },
       ["cmd+d"]       = { "key_d",     100, "super" },
       ["cmd+/"]       = { "key_slash",  47, "super" },
       ["alt+z"]       = { "key_z",     122, "alt" },

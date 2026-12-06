@@ -159,3 +159,22 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   `cargo test --offline --locked`. Untested until PR CI completes: GitHub Actions
   macOS & Linux arm64 runners and live prebuilt download once a tagged release
   publishes tarballs.
+
+## Reopen closed editor tabs (`Cmd+Shift+T` & `↺ Reopen` pill) (2026-12-06)
+
+- Added a 25-entry LIFO `closed_tabs` history stack to `src/editor.rs` capturing
+  closed tab path, cursor row/col, scroll offset, and view mode (`Edit`, `Diff`,
+  `MarkdownPreview`) while excluding intentional tab pop-outs (`◫`).
+- Wired **`Cmd+Shift+T` / `Ctrl+Shift+T`** in `src/editor.rs` and forwarded
+  `shift+cmd+t` into focused `rb-editor` panes in `lua/rexbench.lua` (leaving
+  Rex's native Undo Close untouched in all other panes).
+- Added clickable **`↺ Reopen`** pills in both the editor tab bar (compact `↺`
+  on narrow panes) and prominently on the empty welcome screen (`↺ Reopen <file>`)
+  when the last tab is closed, plus status hint and `Help` modal / `README.md`
+  shortcut entry.
+- Verified: `cargo test --offline --locked` (22/22 passing, including
+  `test_reopen_closed_tab_restores_cursor_and_scroll`),
+  `cargo build --release --offline`, `sh -n install.sh uninstall.sh`, and
+  headless Rex E2E in an isolated temp tab (`Cmd+W` -> welcome `↺ Reopen` click
+  -> `Cmd+Shift+T` restoring cursor/line). Untested: physical macOS client
+  `Cmd+Shift+T` keypresses.

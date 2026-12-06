@@ -70,7 +70,7 @@ Almost everything is a clickable button in the sidebar or tab bar. Keyboard shor
 | `Cmd+Shift+G` / `Ctrl+G` | Built-in Git changes, diff & commit |
 | `Ctrl+Cmd+←` / `Ctrl+Cmd+→` | Make sidebar narrower / wider |
 | `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` | Save / Undo / Redo inside Rexbench editors |
-| `Cmd+F` / `Cmd+H` / `Cmd+W` / `Cmd+/` / `Cmd+D` | Find / Find & Replace / Close tab / Comment / Duplicate |
+| `Cmd+F` / `Cmd+H` / `Cmd+W` / `Cmd+Shift+T` / `Cmd+/` / `Cmd+D` | Find / Find & Replace / Close tab / Reopen closed tab / Comment / Duplicate |
 | `Alt+Z` / `Wrap` pill | Toggle soft word wrap in the editor |
 | `F12` / Right-click / `Option` or `Ctrl+Click` | Go to definition (`Ctrl+B` or `◀ Back` returns) |
 
