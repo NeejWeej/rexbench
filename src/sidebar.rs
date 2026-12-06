@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use crate::git::{GitKind, GitRefItem, GitStatus, recent_commits, toplevel};
 use crate::history::save_snapshot;
 use crate::ipc::{
-    IpcMsg, Settings, load_focused_editor, load_settings, pane_socket, save_settings,
-    send_msg_wait, spawn_socket_server,
+    IpcMsg, Settings, load_current_file, load_focused_editor, load_settings, pane_socket,
+    save_settings, send_msg_wait, spawn_socket_server,
 };
 use crate::rex::{
     LABEL_EDITOR, LABEL_TERM, focus_block, new_split, session_view, whoami, window_blocks,
@@ -119,6 +119,7 @@ enum BtnAction {
     Git,
     Split,
     TrustWorkspace,
+    ToggleFollow,
     ComparePick,
     CompareReset,
     NewMenu,
@@ -152,6 +153,7 @@ impl BtnAction {
             Self::Git => "Git stage, diff & commit (Cmd+Shift+G)",
             Self::Split => "Open a second editor pane side by side",
             Self::TrustWorkspace => "Trust this workspace to enable LSP Go-to-Definition & linters",
+            Self::ToggleFollow => "Toggle auto-reveal of active editor file in folder view (f)",
             Self::ComparePick => "Compare working tree against any commit or branch (B)",
             Self::CompareReset => "Reset comparison back to HEAD",
             Self::NewMenu => "Create file/folder, rename, or delete (right-click item, or a/A/R/D)",
@@ -317,6 +319,9 @@ impl Sidebar {
             ipc_rx,
         };
         sb.rebuild_rows();
+        if let Some(af) = load_focused_editor(&sb.window_id).and_then(|blk| load_current_file(&blk)) {
+            sb.reveal_path(&af);
+        }
         sb
     }
 
@@ -426,7 +431,15 @@ impl Sidebar {
             section: SectionId::Files,
             title: files_title,
             expanded: self.sec_files_open,
-            right_pill: None,
+            right_pill: Some((
+                if self.settings.follow_file {
+                    "● Follow".to_string()
+                } else {
+                    "Follow".to_string()
+                },
+                BtnAction::ToggleFollow,
+                self.settings.follow_file,
+            )),
             reset_pill: None,
         });
         if self.sec_files_open {
@@ -587,11 +600,17 @@ impl Sidebar {
     }
 
     fn reveal_path(&mut self, file: &Path) {
-        self.active_file = Some(file.to_path_buf());
-        if !self.settings.follow_file {
+        if file.as_os_str().is_empty() {
+            self.active_file = None;
             return;
         }
-        let Ok(rel) = file.strip_prefix(&self.root) else {
+        let canon = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        self.active_file = Some(canon.clone());
+        if !self.settings.follow_file || !self.sec_files_open {
+            return;
+        }
+        let root_canon = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let Ok(rel) = canon.strip_prefix(&root_canon) else {
             return;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -611,6 +630,23 @@ impl Sidebar {
         }) {
             self.sel = idx;
             self.follow_sel = true;
+        }
+    }
+
+    fn toggle_follow(&mut self) {
+        self.settings.follow_file = !self.settings.follow_file;
+        save_settings(&self.settings);
+        if self.settings.follow_file {
+            self.set_msg("Follow active file: ON — folder view tracks editor");
+            if let Some(af) = self.active_file.clone() {
+                self.sec_files_open = true;
+                self.reveal_path(&af);
+            } else {
+                self.rebuild_rows();
+            }
+        } else {
+            self.set_msg("Follow active file: OFF — folder view stays put");
+            self.rebuild_rows();
         }
     }
 
@@ -666,7 +702,8 @@ impl Sidebar {
     }
 
     fn open_file_in_editor(&mut self, path: &Path, diff_mode: bool, focus_editor: bool) {
-        self.active_file = Some(path.to_path_buf());
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.active_file = Some(canon);
         let mode = if diff_mode {
             Some("diff".to_string())
         } else {
@@ -833,6 +870,7 @@ impl Sidebar {
                 }
                 self.set_msg("Workspace trusted · LSP & linters enabled");
             }
+            BtnAction::ToggleFollow => self.toggle_follow(),
             BtnAction::ComparePick => self.spawn_cli(&["compare"]),
             BtnAction::CompareReset => {
                 self.compare_ref = None;
@@ -1320,7 +1358,7 @@ impl Sidebar {
                         let is_active = self.active_file.as_ref() == Some(path);
                         row_bg = if is_sel {
                             t.row_sel_bg
-                        } else if is_hover {
+                        } else if is_hover || is_active {
                             t.hover_bg
                         } else {
                             bg
@@ -1353,7 +1391,7 @@ impl Sidebar {
                         let is_active = self.active_file.as_ref() == Some(&tr.path);
                         row_bg = if is_sel {
                             t.row_sel_bg
-                        } else if is_hover {
+                        } else if is_hover || is_active {
                             t.hover_bg
                         } else {
                             bg
@@ -1919,13 +1957,7 @@ impl Sidebar {
                         });
                     }
                     Key::Char('f') if mods.none() => {
-                        self.settings.follow_file = !self.settings.follow_file;
-                        save_settings(&self.settings);
-                        self.set_msg(if self.settings.follow_file {
-                            "Auto-focus active file: ON"
-                        } else {
-                            "Auto-focus active file: OFF"
-                        });
+                        self.toggle_follow();
                     }
                     Key::Char('r') if mods.none() => {
                         self.request_git_refresh();
@@ -2140,6 +2172,10 @@ pub fn run_sidebar(
         }
         while let Ok(msg) = sb.ipc_rx.try_recv() {
             match msg {
+                IpcMsg::Reveal { path } => {
+                    sb.reveal_path(Path::new(&path));
+                    dirty = true;
+                }
                 IpcMsg::Notify {
                     active_file,
                     missing_term,
@@ -2438,6 +2474,49 @@ mod tests {
             _ => false,
         });
         assert!(has_compact, "expected compact single-child folder `a/b/c`");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_reveal_path_respects_follow_toggle() {
+        let root = std::env::temp_dir().join(format!("rexbench-sb-follow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let lsp_path = root.join("src/lsp.rs");
+        fs::write(&lsp_path, "// lsp\n").unwrap();
+        let readme_path = root.join("README.md");
+        fs::write(&readme_path, "# hi\n").unwrap();
+
+        let (_tx, rx) = mpsc::channel::<IpcMsg>();
+        let mut sb = Sidebar::new(root.clone(), None, rx, -1);
+        sb.settings.follow_file = false;
+        sb.expanded.remove("src");
+        sb.rebuild_rows();
+        let prev_sel = sb.sel;
+
+        // With follow_file OFF: active_file updates, but src/ stays collapsed and selection stays put.
+        sb.reveal_path(&lsp_path);
+        assert_eq!(
+            sb.active_file,
+            Some(fs::canonicalize(&lsp_path).unwrap())
+        );
+        assert!(!sb.expanded.contains("src"));
+        assert_eq!(sb.sel, prev_sel);
+
+        // With follow_file ON: src/ expands and selection jumps to src/lsp.rs.
+        sb.settings.follow_file = true;
+        sb.reveal_path(&lsp_path);
+        assert!(sb.expanded.contains("src"));
+        let selected_rel = match sb.rows.get(sb.sel) {
+            Some(SidebarRow::Tree(t)) => t.rel.as_str(),
+            _ => "",
+        };
+        assert_eq!(selected_rel, "src/lsp.rs");
+
+        // Empty path clears active_file.
+        sb.reveal_path(Path::new(""));
+        assert!(sb.active_file.is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

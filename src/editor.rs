@@ -1331,30 +1331,34 @@ impl EditorApp {
     }
 
     fn publish_active(&self) {
-        if let Some(doc) = self.cur() {
-            let rex_block = self.rex_block.clone();
-            let path = doc.path.clone();
-            let session_id = self.session_id.clone();
-            let window_id = self.window_id.clone();
-            // Run off the UI thread so switching/opening tabs has 0ms latency
-            thread::spawn(move || {
+        let rex_block = self.rex_block.clone();
+        let path = self.cur().map(|d| d.path.clone());
+        let session_id = self.session_id.clone();
+        let window_id = self.window_id.clone();
+        // Run off the UI thread so switching/opening tabs has 0ms latency
+        thread::spawn(move || {
+            if let Some(ref p) = path {
                 if !rex_block.is_empty() {
-                    save_current_file(&rex_block, &path);
+                    save_current_file(&rex_block, p);
                 }
-                if let Some(view) = session_view(&session_id) {
-                    for b in window_blocks(&view, &window_id) {
-                        if b.label == LABEL_SIDEBAR && b.placement == "placed" {
-                            let _ = send_msg(
-                                &pane_socket(&b.block_id),
-                                &IpcMsg::Reveal {
-                                    path: path.display().to_string(),
-                                },
-                            );
-                        }
+            }
+            let reveal_path = path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            if let Some(view) = session_view(&session_id) {
+                for b in window_blocks(&view, &window_id) {
+                    if b.label == LABEL_SIDEBAR && b.placement == "placed" {
+                        let _ = send_msg(
+                            &pane_socket(&b.block_id),
+                            &IpcMsg::Reveal {
+                                path: reveal_path.clone(),
+                            },
+                        );
                     }
                 }
-            });
-        }
+            }
+        });
     }
 
     fn close_tab(&mut self, idx: usize) {

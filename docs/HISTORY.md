@@ -114,3 +114,28 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
 - Verified: valid XML (`xml.etree.ElementTree`), zero remaining PUA glyphs,
   zero personal paths/names/IDs; untested visually on GitHub's live markdown
   renderer until viewed in browser.
+
+## v2.1.2: Active-file sidebar sync & clickable `Follow` toggle (2026-12-06)
+
+- **Root cause fixed (`src/sidebar.rs`)**: `rb-editor` was sending
+  `IpcMsg::Reveal { path }` on tab open/switch, but `rb-files`'s IPC match loop
+  only handled `IpcMsg::Notify` and silently ignored `Reveal`, so switching
+  editor tabs never updated the sidebar highlight.
+- **Active-file highlight + `Follow` toggle (`src/sidebar.rs`, `src/editor.rs`, `src/guard.rs`)**:
+  - Handled `IpcMsg::Reveal` in `rb-files` (with path canonicalization and empty
+    path clear when closing the last tab), initialized `active_file` on sidebar
+    startup/reload from the focused editor's saved file, and synced sidebar
+    highlight in `guard.rs` when switching focus between split editor panes.
+  - Added a clickable **`● Follow`** / **`Follow`** pill right on the `FILES`
+    section header (also `f` in sidebar, persisted in `settings.json` as
+    `follow_file`): when **ON**, switching files highlights, auto-expands parent
+    folders, and scrolls to the active file; when **OFF**, the folder tree stays
+    put while still subtly marking the active file (`▎` + tint) if visible.
+- **Verified**: `cargo test --offline` (21/21 passing, including new
+  `test_reveal_path_respects_follow_toggle`), `cargo build --release --offline`
+  (0 warnings), `sh -n install.sh uninstall.sh`, and headless Rex E2E in an
+  isolated temp tab (`REXBENCH_STATE=/tmp/...`) verifying `lsp.rs` auto-reveal,
+  synthetic SGR click toggle OFF (`settings.json` persistence + folder stays
+  collapsed on `lua/rexbench.lua`), and toggle back ON (instant reveal).
+- **Untested**: physical macOS clicks and live split-pane focus switching on a
+  macOS Rex client.

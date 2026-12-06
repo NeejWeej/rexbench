@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::ipc::{IpcMsg, pane_socket, save_focused_editor, send_msg};
+use crate::ipc::{IpcMsg, load_current_file, pane_socket, save_focused_editor, send_msg};
 use crate::rex::{
     LABEL_COMPARE, LABEL_EDITOR, LABEL_GIT, LABEL_HISTORY, LABEL_SEARCH, LABEL_SIDEBAR, LABEL_TERM,
     active_window_id, close_block, focused_block_in_window, is_rexbench_label, list_sessions,
@@ -33,6 +33,7 @@ struct Guard {
     heal_after: Option<Instant>,
     last_heal: Instant,
     last_missing_term: Option<bool>,
+    last_focused_editor: Option<String>,
     anchor: Option<String>,
     swipe_disabled: bool,
     swipe_backoff_until: Option<Instant>,
@@ -48,6 +49,7 @@ impl Guard {
             heal_after: None,
             last_heal: Instant::now() - Duration::from_secs(10),
             last_missing_term: None,
+            last_focused_editor: None,
             anchor: None,
             swipe_disabled: false,
             swipe_backoff_until: None,
@@ -125,10 +127,15 @@ impl Guard {
 
         let mut in_scrollable_editor = false;
         let is_active_tab = active_window_id(&view).as_deref() == Some(self.window.as_str());
+        let mut newly_focused_editor: Option<String> = None;
         if let Some(focused) = focused_block_in_window(&view, &self.window) {
             let flabel = labels.get(&focused).map(|s| s.as_str());
             if flabel == Some(LABEL_EDITOR) {
                 save_focused_editor(&self.window, &focused);
+                if self.last_focused_editor.as_deref() != Some(focused.as_str()) {
+                    self.last_focused_editor = Some(focused.clone());
+                    newly_focused_editor = Some(focused.clone());
+                }
             }
             if is_active_tab
                 && matches!(
@@ -184,6 +191,20 @@ impl Guard {
         let has_term = blocks
             .iter()
             .any(|b| b.label == LABEL_TERM && b.placement == "placed");
+
+        // Sync sidebar active-file highlight when switching focus between split editor panes
+        if let Some(ed_blk) = newly_focused_editor {
+            if let Some(path) = load_current_file(&ed_blk) {
+                if let Some(sb) = sidebars.first() {
+                    let _ = send_msg(
+                        &pane_socket(sb),
+                        &IpcMsg::Reveal {
+                            path: path.display().to_string(),
+                        },
+                    );
+                }
+            }
+        }
 
         let missing_term = !has_term;
         if self.last_missing_term != Some(missing_term) {
