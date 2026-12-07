@@ -286,3 +286,50 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
 - **Verified**: `cargo test --offline` (24/24), `rex config check` (13 bindings,
   0 warnings), `client.keymap` confirms `cmd+w`/`cmd+d`/`cmd+f`/`shift+cmd+t`
   are completely absent from Rexbench's bindings.
+
+## v2.2.0: `rexbench doctor`, `@symbol` Quick Open, LSP Hover/Diagnostic Peek, Hunk Navigation & Modular Modals (2026-12-07)
+
+- **Environment & keymap health check (`src/doctor.rs`, `src/main.rs`)**:
+  - Added `rexbench doctor` to inspect binary version/state, resolved `rex` CLI
+    (`rex version`), live Rex server status, `init.lua`/`rexbench-plugin.lua`
+    wiring, `client.keymap` diagnostics and native-shortcut conflict audit
+    (verifying `cmd+w`/`cmd+d`/`cmd+f`/`shift+cmd+t`/`cmd+h`/`alt+z` are never
+    shadowed), plus `git`, `rg`, `lazygit`, and detected language servers.
+- **Smarter updates & macOS install (`install.sh`, `src/main.rs`)**:
+  - `install.sh` now resolves `rex` inside macOS `Rex Server.app`/`Rex.app`
+    bundles even when `rex` is not on `PATH`, hashes `rexbench-plugin.lua`
+    before/after update, and prints a restart (`Cmd+Q`) heads-up whenever Lua
+    keybindings changed.
+  - Added `rexbench update --reload` to refresh open workbench panes with the
+    newly installed binary automatically.
+- **Go to Symbol (`@` in Quick Open) & pure-Rust symbol extractor (`src/lsp.rs`, `src/modals/palette.rs`, `src/main.rs`)**:
+  - Added `extract_file_symbols` (Rust, Python, JS/TS, Go, Lua, Zig, C/C++,
+    Shell, TOML, Markdown headings) and wired `@symbol` filtering + live
+    highlighted code preview directly into Quick Open (`Cmd+Shift+O` / `Ctrl+P`,
+    `> Go to symbol in current file (@)`, and `rexbench symbols`).
+- **LSP Hover & Diagnostic Inspection Peek (`src/lsp.rs`, `src/editor.rs`)**:
+  - Added `LspClient::hover` (`textDocument/hover` + `parse_hover_value`) and
+    docked `InfoPeek` overlay triggered via `Alt+K`, clicking the clickable
+    status-bar diagnostic count badge (`✗ N ⚠ M`), clicking diagnostic gutter
+    lines, or jumping between diagnostics with `F8` / `Shift+F8` (with clickable
+    `▲ Prev` / `▼ Next` / `×` pills and symbol-definition fallback when no LSP
+    is attached).
+- **Next/Prev Git Hunk navigation & block indent polish (`src/git.rs`, `src/editor.rs`)**:
+  - Added `list_hunks`, `Alt+]` / `Alt+[` (`F7` / `Shift+F7`), and clickable
+    `▲` / `▼` pills in both the editor tab bar and inline Hunk Peek (working in
+    both Edit and Diff views).
+  - Polished multi-line `Tab` / `Shift+Tab` block indent/unindent to preserve
+    selection anchor + cursor columns cleanly and exclude trailing column-0
+    lines.
+- **Maintainability (`src/modals/`)**:
+  - Split monolithic `src/modals.rs` (2,417 lines) into `src/modals/{mod,palette,search,git,history,help}.rs`
+    and updated `README.md` and Help modal.
+- **Verified**: `cargo test --offline` (27/27 passing, 0 warnings),
+  `cargo build --release --offline` (1.9 MB binary), `sh -n install.sh uninstall.sh`,
+  and live headless Rex E2E in isolated temporary tabs (`REXBENCH_STATE=/tmp/...`)
+  verifying `rexbench doctor` (0 diagnostics, 0 native conflicts), live
+  `rb-editor` RSS (4.2 MB), `Alt+]` / `F7` / synthetic SGR mouse `▲` hunk
+  navigation, `Alt+K` info peek, and `@symbol` Quick Open outline & fuzzy
+  filtering.
+- **Untested**: physical macOS `Rex Server.app` client clicks/Cmd presses on
+  v2.2.0 until released and updated on macOS, and SSH remote hosts.

@@ -17,14 +17,14 @@ Works **both ways**:
 - **Accordion Sidebar (`CHANGED` · `FILES` · `COMMITS`) + Workspace Trust**: strictly scoped to the current workspace with a clean 1-row header, VS Code-style Workspace Trust (`Restricted (LSP off)` until you click **`Trust`**), a flat `CHANGED` file list (`Compare ▾` against `HEAD` or any branch/commit), compact single-child folder folding (`a/b/c`), a clickable **`● Follow`** toggle on `FILES` (sync or lock folder view when switching editor files), clickable `COMMITS` history, vertical + horizontal scrolling (right & bottom scrollbars + `Shift+wheel`), inline `+File` / `+Dir` / `Rename` / `Del` (snapshots files to File History before delete), and a plain-English footer (`+ New`, `History`, `+ Shell`, `Help`).
 - **Safe External File Access**: type `~/path`, `/path`, or `../path` in Quick Open (`Cmd+Shift+O`), or `dir:~/other` in Project Search (`Cmd+Shift+F`), to intentionally search or inspect files outside your workspace — external files automatically open in **read-only** mode with a one-click **`Unlock Edit`** pill.
 - **Unified Editor & Viewer**:
-  - Ropey-backed editing with stateful multiline syntax highlighting (20+ languages, `/* */`, `"""`, `` ` ``), autosave (1 s), plain-English `"✓ Saved HH:MM:SS"` / `"● NOT SAVED YET"` status, live git gutter with **clickable hunk peek & one-click revert**, inline **Find & Replace** (`Ctrl+F` / `Option+Cmd+F` / `Ctrl+H` with match count, `Aa`, `Replace`, `Replace All`), **Soft Word Wrap** (`Wrap` pill / `Alt+Z`), bottom + right clickable scrollbars, click/drag/double-click/triple-click selection, and non-conflicting Mac `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` / `Option+Cmd+F` / `Cmd+/` via Kitty keyboard protocol (never overriding Rex's native `Cmd+W`, `Cmd+D`, `Cmd+F`, or `Cmd+Shift+T`).
+  - Ropey-backed editing with stateful multiline syntax highlighting (20+ languages, `/* */`, `"""`, `` ` ``), autosave (1 s), plain-English `"✓ Saved HH:MM:SS"` / `"● NOT SAVED YET"` status, live git gutter with **clickable hunk peek, `▲`/`▼` hunk navigation & one-click revert**, multi-line block indent/unindent (`Tab`/`Shift+Tab`), inline **Find & Replace** (`Ctrl+F` / `Option+Cmd+F` / `Ctrl+H` with match count, `Aa`, `Replace`, `Replace All`), **Soft Word Wrap** (`Wrap` pill / `Alt+Z`), bottom + right clickable scrollbars, click/drag/double-click/triple-click selection, and non-conflicting Mac `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` / `Option+Cmd+F` / `Cmd+/` via Kitty keyboard protocol (never overriding Rex's native `Cmd+W`, `Cmd+D`, `Cmd+F`, or `Cmd+Shift+T`).
   - Hardware `DECSTBM` scroll regions and BCE (`\x1b[K`) diff rendering to keep terminal traffic light on vertical scroll.
   - Native rendered **Markdown** (`pulldown-cmark` headings, checkboxes, tables, highlighted code blocks) + inline **Kitty graphics images** in the same tabbed pane.
   - Unlimited **side-by-side editor splits** + one-click tab pop-out (`◫`).
   - Automatic **File History** snapshots with visual diff-and-restore.
-  - **Go to definition** (`F12`, right-click, `Option/Ctrl/Cmd+Click`) via built-in LSP (`ty` / `basedpyright` / `pyright` / `pylsp` / `uvx ty server` for Python, `rust-analyzer`, `gopls`, `typescript-language-server`, `clangd`, `lua-language-server`, `zls`, plus custom `lsp_servers` overrides in `~/.local/state/rexbench/settings.json` and an instant symbol fallback) with a clickable `◀ Back` pill, plus background Python `ruff`/`ty` diagnostics.
+  - **Go to definition & LSP hover/diagnostics** (`F12`, right-click, `Option/Ctrl/Cmd+Click` for definitions with clickable `◀ Back`; `Alt+K` / clickable status-bar diagnostic pill / `F8` for LSP hover docs & diagnostic inspection) via built-in LSP (`ty` / `basedpyright` / `pyright` / `pylsp` / `uvx ty server` for Python, `rust-analyzer`, `gopls`, `typescript-language-server`, `clangd`, `lua-language-server`, `zls`, plus custom `lsp_servers` overrides in `~/.local/state/rexbench/settings.json` and an instant symbol fallback), plus background Python `ruff`/`ty` diagnostics.
 - **Built-in floating modals**:
-  - **Quick Open & Commands (`Cmd+Shift+O` / `Ctrl+P`)**: fuzzy file finder (`file.rs:42`), external path browsing (`~/...`, `/...`, `../...`), `> commands`, live preview.
+  - **Quick Open, `@` Symbols & Commands (`Cmd+Shift+O` / `Ctrl+P`)**: fuzzy file finder (`file.rs:42`), **`@symbol`** outline jump in the active file, external path browsing (`~/...`, `/...`, `../...`), `> commands`, live preview.
   - **Project Search (`Cmd+Shift+F`)**: powered by `rg` (with pure-Rust fallback), clickable file-extension, Match case, Whole word, and Regex pills, plus `in:` / `not:` / `dir:` filters.
   - **Built-in Git (`Cmd+Shift+G`)**: stage, unstage, discard (with confirmation), inspect live diffs, compare against **any branch or commit** (`Compare… ▾` / `b`), commit inline — plus a one-click `lazygit ↗` button if installed.
   - **File History** & **Help (`?` / `F1`)**.
@@ -71,19 +71,23 @@ Almost everything is a clickable button in the sidebar or tab bar. Keyboard shor
 |---|---|
 | `Cmd+Shift+E` | Open, focus, or hide the file tree in **any** Rex tab |
 | `Cmd+Shift+B` | Toggle full workbench on/off in **this** tab (keeps your running terminal intact) |
-| `Cmd+Shift+O` / `Ctrl+P` | Quick Open file (`name:42`, `~/path`) or `> command` |
+| `Cmd+Shift+O` / `Ctrl+P` | Quick Open file (`name:42`, `~/path`), `@symbol` in current file, or `> command` |
 | `Cmd+Shift+F` / `Ctrl+Shift+F` | Search text across the project (or `dir:~/other`) |
 | `Cmd+Shift+G` / `Ctrl+G` | Built-in Git changes, diff & commit |
 | `Ctrl+Cmd+←` / `Ctrl+Cmd+→` | Make sidebar narrower / wider |
 | `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` | Save / Undo / Redo inside Rexbench editors |
 | `Ctrl+F` / `Option+Cmd+F` (`Ctrl+H`) / `Ctrl+W` / `Ctrl+Shift+T` / `Cmd+/` / `Ctrl+D` | Editor Find / Find & Replace / Close file tab (or `×`) / Reopen tab (or `↺ Reopen`) / Comment / Duplicate *(Rex's native `Cmd+W/D/F/Shift+T` are never shadowed)* |
 | `Alt+Z` / `Wrap` pill | Toggle soft word wrap in the editor |
+| `Alt+]` / `Alt+[` (`F7` / `▲` `▼`) | Jump to next / previous git change in editor or Diff view |
+| `Alt+K` / `F8` / diag badge | Inspect LSP hover docs & jump diagnostics |
 | `F12` / Right-click / `Option` or `Ctrl+Click` | Go to definition (`Ctrl+B` or `◀ Back` returns) |
 
 From any terminal inside Rex:
 - `rexbench [DIR]` — wrap the current tab or open a workbench tab
 - `rexbench FILE[:LINE[:COL]]` (or `rexbench open FILE`) — open any file (e.g. `rexbench ~/.ssh/config`) in an editor pane right above your terminal
-- `rexbench update` — download and install the latest prebuilt GitHub release
+- `rexbench symbols` — open Quick Open straight into `@symbol` outline mode for the active file
+- `rexbench doctor` — verify Rex CLI, Lua plugin wiring, `client.keymap` conflicts, and detected LSPs/tools
+- `rexbench update [--reload]` — download and install the latest prebuilt GitHub release (pass `--reload` to refresh open panes)
 - `rexbench reload` — restart sidebar/editor panes on a new binary without touching your terminal
 - `rexbench compare` — open the branch/commit picker to compare working tree against any ref
 - `rexbench whereami` — tells scripts/agents whether they're inside a Rexbench tab
@@ -109,7 +113,7 @@ If two-finger sideways scrolling inside wide files triggers Rex's native sidebar
 
 ## Status
 
-Early release — developed and tested primarily on a Linux Rex server with the Rex macOS client. Feedback and PRs for macOS Rex servers, SSH hosts, and other setups are welcome.
+Verified on both **Linux (x86_64/arm64)** and **macOS (Apple Silicon `Rex Server.app` + Rex Mac App)**. Feedback and PRs for Intel macOS, SSH hosts, and additional LSPs are welcome.
 
 ## Development & Tests
 

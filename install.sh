@@ -93,6 +93,27 @@ sha256_file() {
     fi
 }
 
+detect_rex() {
+    if command -v rex >/dev/null 2>&1; then
+        command -v rex
+        return 0
+    fi
+    for cand in \
+        "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex" \
+        "/Applications/Rex.app/Contents/MacOS/rex" \
+        "/Applications/Rex.app/Contents/Resources/bin/rex" \
+        "$HOME/.local/bin/rex" \
+        "/opt/homebrew/bin/rex" \
+        "/usr/local/bin/rex"
+    do
+        if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    printf ''
+}
+
 install_prebuilt() {
     target=$(detect_target)
     if [ -z "$target" ]; then
@@ -179,6 +200,11 @@ install_from_source() {
     fi
 }
 
+OLD_PLUGIN_HASH=""
+if [ -f "$PLUGIN" ]; then
+    OLD_PLUGIN_HASH=$(sha256_file "$PLUGIN")
+fi
+
 command -v git >/dev/null 2>&1 || say "note: git not found on PATH (recommended for sidebar git features)"
 
 if [ "$FROM_SOURCE" = 1 ]; then
@@ -208,7 +234,7 @@ fi
 mkdir -p "$CONFIG_DIR"
 lua_plugin=$(printf '%s' "$PLUGIN" | sed 's/\\/\\\\/g; s/"/\\"/g')
 lua_bin=$(printf '%s' "$BIN_DIR/rexbench" | sed 's/\\/\\\\/g; s/"/\\"/g')
-rex_path=$(command -v rex 2>/dev/null || true)
+rex_path=$(detect_rex)
 lua_rex=$(printf '%s' "$rex_path" | sed 's/\\/\\\\/g; s/"/\\"/g')
 cat > "$LOADER" <<EOF
 -- installed by rexbench; install.sh rewrites it
@@ -233,10 +259,14 @@ EOF
     say "added rexbench to $INIT"
 fi
 
-if command -v rex >/dev/null 2>&1 && rex config reload >/dev/null 2>&1; then
+if [ -n "$rex_path" ] && "$rex_path" config reload >/dev/null 2>&1; then
     say "Rex config reloaded"
 else
     say "run 'rex config reload' (or restart Rex) to activate shortcuts"
+fi
+NEW_PLUGIN_HASH=$(sha256_file "$PLUGIN")
+if [ -n "$OLD_PLUGIN_HASH" ] && [ -n "$NEW_PLUGIN_HASH" ] && [ "$OLD_PLUGIN_HASH" != "$NEW_PLUGIN_HASH" ]; then
+    say "note: Rex Lua plugin changed — if shortcuts updated on macOS, restart Rex (Cmd+Q) to refresh menu bindings."
 fi
 case ":${PATH:-}:" in
     *":$BIN_DIR:"*) ;;

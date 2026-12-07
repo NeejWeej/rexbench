@@ -27,6 +27,14 @@ pub struct Location {
     pub col: usize,  // 1-based
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSymbol {
+    pub kind: &'static str,
+    pub name: String,
+    pub line: usize, // 1-based
+    pub col: usize,  // 1-based
+}
+
 /// Resolve an executable, checking `<root>/.venv/bin` first (for Python venvs),
 /// then `PATH`, then common user install dirs (`~/.cargo/bin`, `~/.local/bin`, Homebrew).
 pub fn find_bin_in(root: Option<&Path>, name: &str) -> Option<PathBuf> {
@@ -316,7 +324,8 @@ impl LspClient {
                 "capabilities": {
                     "workspace": { "workspaceFolders": true },
                     "textDocument": {
-                        "definition": { "linkSupport": true }
+                        "definition": { "linkSupport": true },
+                        "hover": { "contentFormat": ["plaintext", "markdown"] }
                     }
                 }
             }),
@@ -423,6 +432,329 @@ impl LspClient {
             col,
         })
     }
+
+    pub fn hover(&mut self, path: &Path, line0: usize, col0: usize) -> Option<String> {
+        let resp = self.request(
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line0, "character": col0 }
+            }),
+            Duration::from_secs(2),
+        )?;
+        parse_hover_value(resp.get("result")?)
+    }
+}
+
+/// Extract readable plain text from an LSP `textDocument/hover` result object.
+pub fn parse_hover_value(res: &Value) -> Option<String> {
+    if res.is_null() {
+        return None;
+    }
+    let contents = res.get("contents")?;
+    let mut parts: Vec<String> = Vec::new();
+    fn collect_item(v: &Value, out: &mut Vec<String>) {
+        if let Some(s) = v.as_str() {
+            if !s.trim().is_empty() {
+                out.push(s.trim().to_string());
+            }
+        } else if let Some(val) = v.get("value").and_then(|x| x.as_str()) {
+            if !val.trim().is_empty() {
+                out.push(val.trim().to_string());
+            }
+        }
+    }
+    if let Some(arr) = contents.as_array() {
+        for item in arr {
+            collect_item(item, &mut parts);
+        }
+    } else {
+        collect_item(contents, &mut parts);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for part in parts {
+        for l in part.lines() {
+            let tr = l.trim();
+            if tr.starts_with("```") {
+                continue;
+            }
+            lines.push(l.trim_end().to_string());
+        }
+    }
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+/// Extract structural symbols (functions, structs, classes, impls, headings) from a file for `@` Quick Open.
+pub fn extract_file_symbols(text: &str, ext: &str) -> Vec<FileSymbol> {
+    let ext = ext.to_ascii_lowercase();
+    let mut out = Vec::new();
+
+    let take_ident = |s: &str| -> Option<String> {
+        let s = s.trim_start();
+        let name: String = s
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':' || *c == '.')
+            .collect();
+        if name.is_empty() { None } else { Some(name) }
+    };
+
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw.trim_start();
+        let indent_cols = raw.len() - trimmed.len();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        match ext.as_str() {
+            "md" | "markdown" => {
+                let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+                if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
+                    let title = trimmed[hashes..].trim().trim_end_matches('#').trim();
+                    if !title.is_empty() {
+                        let kind = match hashes {
+                            1 => "H1",
+                            2 => "H2",
+                            3 => "H3",
+                            4 => "H4",
+                            5 => "H5",
+                            _ => "H6",
+                        };
+                        out.push(FileSymbol {
+                            kind,
+                            name: title.to_string(),
+                            line: line_no,
+                            col: indent_cols + 1,
+                        });
+                    }
+                }
+            }
+            "toml" => {
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    let inner = trimmed.trim_matches(|c| c == '[' || c == ']').trim();
+                    if !inner.is_empty() {
+                        out.push(FileSymbol {
+                            kind: "sec",
+                            name: inner.to_string(),
+                            line: line_no,
+                            col: indent_cols + 1,
+                        });
+                    }
+                }
+            }
+            "rs" => {
+                if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+                    continue;
+                }
+                let mut rest = trimmed;
+                loop {
+                    if let Some(r) = rest.strip_prefix("pub(") {
+                        if let Some((_, after)) = r.split_once(')') {
+                            rest = after.trim_start();
+                            continue;
+                        }
+                    }
+                    let mut advanced = false;
+                    for qual in ["pub ", "async ", "unsafe ", "const ", "default "] {
+                        if let Some(r) = rest.strip_prefix(qual) {
+                            if qual == "const "
+                                && !r.trim_start().starts_with("fn ")
+                                && !r.trim_start().starts_with("unsafe ")
+                            {
+                                break;
+                            }
+                            rest = r.trim_start();
+                            advanced = true;
+                            break;
+                        }
+                    }
+                    if !advanced {
+                        break;
+                    }
+                }
+                let patterns: &[(&str, &str)] = &[
+                    ("fn ", "fn"),
+                    ("struct ", "struct"),
+                    ("enum ", "enum"),
+                    ("trait ", "trait"),
+                    ("type ", "type"),
+                    ("mod ", "mod"),
+                    ("const ", "const"),
+                    ("static ", "static"),
+                    ("macro_rules! ", "macro"),
+                ];
+                let mut matched = false;
+                for &(pat, kind) in patterns {
+                    if let Some(after) = rest.strip_prefix(pat) {
+                        if let Some(name) = take_ident(after) {
+                            let name = name
+                                .split(['<', '(', ':', '{', ';'])
+                                .next()
+                                .unwrap_or(&name)
+                                .to_string();
+                            if !name.is_empty() {
+                                out.push(FileSymbol {
+                                    kind,
+                                    name,
+                                    line: line_no,
+                                    col: indent_cols + 1,
+                                });
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !matched {
+                    if let Some(after) = rest.strip_prefix("impl") {
+                        if after.starts_with(' ') || after.starts_with('<') {
+                            let header = after
+                                .split('{')
+                                .next()
+                                .unwrap_or("")
+                                .split(" where ")
+                                .next()
+                                .unwrap_or("")
+                                .trim();
+                            if !header.is_empty() {
+                                out.push(FileSymbol {
+                                    kind: "impl",
+                                    name: header.to_string(),
+                                    line: line_no,
+                                    col: indent_cols + 1,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            "py" | "pyi" => {
+                if trimmed.starts_with('#') {
+                    continue;
+                }
+                let rest = trimmed.strip_prefix("async ").unwrap_or(trimmed);
+                for (pat, kind) in [("def ", "def"), ("class ", "class")] {
+                    if let Some(after) = rest.strip_prefix(pat) {
+                        if let Some(name) = take_ident(after) {
+                            let name = name.split(['(', ':']).next().unwrap_or(&name).to_string();
+                            if !name.is_empty() {
+                                out.push(FileSymbol {
+                                    kind,
+                                    name,
+                                    line: line_no,
+                                    col: indent_cols + 1,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            "go" => {
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if let Some(after) = trimmed.strip_prefix("func ") {
+                    let after = if after.starts_with('(') {
+                        after.split_once(')').map(|(_, r)| r.trim_start()).unwrap_or(after)
+                    } else {
+                        after
+                    };
+                    if let Some(name) = take_ident(after) {
+                        out.push(FileSymbol { kind: "func", name, line: line_no, col: indent_cols + 1 });
+                    }
+                } else if let Some(after) = trimmed.strip_prefix("type ") {
+                    if let Some(name) = take_ident(after) {
+                        let kind = if after.contains(" interface") {
+                            "iface"
+                        } else if after.contains(" struct") {
+                            "struct"
+                        } else {
+                            "type"
+                        };
+                        out.push(FileSymbol { kind, name, line: line_no, col: indent_cols + 1 });
+                    }
+                }
+            }
+            "lua" => {
+                if trimmed.starts_with("--") {
+                    continue;
+                }
+                let rest = trimmed.strip_prefix("local ").unwrap_or(trimmed);
+                if let Some(after) = rest.strip_prefix("function ") {
+                    if let Some(name) = take_ident(after) {
+                        out.push(FileSymbol { kind: "fn", name, line: line_no, col: indent_cols + 1 });
+                    }
+                }
+            }
+            "sh" | "bash" | "zsh" => {
+                if trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some(after) = trimmed.strip_prefix("function ") {
+                    if let Some(name) = take_ident(after) {
+                        out.push(FileSymbol { kind: "fn", name, line: line_no, col: indent_cols + 1 });
+                    }
+                } else if let Some((left, _)) = trimmed.split_once("()") {
+                    let name = left.trim();
+                    if !name.is_empty()
+                        && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                        && trimmed.contains('{')
+                    {
+                        out.push(FileSymbol {
+                            kind: "fn",
+                            name: name.to_string(),
+                            line: line_no,
+                            col: indent_cols + 1,
+                        });
+                    }
+                }
+            }
+            _ => {
+                if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("/*") {
+                    continue;
+                }
+                let mut rest = trimmed;
+                for qual in ["export ", "default ", "public ", "private ", "protected ", "async ", "pub "] {
+                    if let Some(r) = rest.strip_prefix(qual) {
+                        rest = r.trim_start();
+                    }
+                }
+                for (pat, kind) in [
+                    ("function ", "fn"),
+                    ("fn ", "fn"),
+                    ("func ", "fn"),
+                    ("def ", "def"),
+                    ("class ", "class"),
+                    ("interface ", "iface"),
+                    ("struct ", "struct"),
+                    ("enum ", "enum"),
+                    ("type ", "type"),
+                ] {
+                    if let Some(after) = rest.strip_prefix(pat) {
+                        if let Some(name) = take_ident(after) {
+                            out.push(FileSymbol { kind, name, line: line_no, col: indent_cols + 1 });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Extract identifier word under `col0` in `line`.
@@ -700,5 +1032,51 @@ mod tests {
         assert_eq!(lbl, "sh");
         assert!(bin.is_file());
         assert_eq!(args, vec!["-c"]);
+    }
+
+    #[test]
+    fn test_extract_file_symbols_and_hover_parser() {
+        let rs = "pub struct Foo;\nimpl Foo {\n    pub async fn bar_baz(&self) {}\n}\nconst MAX: usize = 1;\n";
+        let syms = extract_file_symbols(rs, "rs");
+        let names: Vec<(&str, &str, usize)> = syms.iter().map(|s| (s.kind, s.name.as_str(), s.line)).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("struct", "Foo", 1),
+                ("impl", "Foo", 2),
+                ("fn", "bar_baz", 3),
+                ("const", "MAX", 5),
+            ]
+        );
+
+        let py = "class App:\n    async def run(self):\n        pass\n";
+        let psyms = extract_file_symbols(py, "py");
+        assert_eq!(psyms.len(), 2);
+        assert_eq!((psyms[0].kind, psyms[0].name.as_str()), ("class", "App"));
+        assert_eq!((psyms[1].kind, psyms[1].name.as_str()), ("def", "run"));
+
+        let md = "# Title\n## Setup\n### Keys\n";
+        let msyms = extract_file_symbols(md, "md");
+        assert_eq!(msyms.len(), 3);
+        assert_eq!((msyms[1].kind, msyms[1].name.as_str(), msyms[1].line), ("H2", "Setup", 2));
+
+        let hover_md = json!({
+            "contents": { "kind": "markdown", "value": "```rust\nfn foo() -> i32\n```\nReturns 42." }
+        });
+        assert_eq!(
+            parse_hover_value(&hover_md).as_deref(),
+            Some("fn foo() -> i32\nReturns 42.")
+        );
+        let hover_arr = json!({
+            "contents": [
+                { "language": "python", "value": "def bar(x: int) -> str" },
+                "Format x."
+            ]
+        });
+        assert_eq!(
+            parse_hover_value(&hover_arr).as_deref(),
+            Some("def bar(x: int) -> str\nFormat x.")
+        );
+        assert_eq!(parse_hover_value(&Value::Null), None);
     }
 }

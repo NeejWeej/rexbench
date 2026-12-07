@@ -1,5 +1,6 @@
 //! Rexbench v2 — single-binary Rust workbench for Rex.
 
+mod doctor;
 mod editor;
 mod fuzzy;
 mod git;
@@ -44,7 +45,8 @@ Usage:
   rexbench unwrap              Close workbench panes and keep your running terminal full-screen
   rexbench toggle [DIR]        Toggle workbench wrap/unwrap in THIS tab (Cmd+Shift+B)
   rexbench reload              Restart sidebar & editor with the latest binary (keeps terminal!)
-  rexbench update              Download and install the latest prebuilt GitHub release
+  rexbench update [--reload]   Download and install the latest prebuilt GitHub release
+  rexbench doctor              Check Rex CLI, Lua plugin, keymap conflicts, and LSPs
   rexbench new [DIR]           Open a brand-new workbench tab
   rexbench DIR                 Open a workbench tab for DIR
   rexbench FILE[:L[:C]]        Open a file directly in this tab's editor (alias for `open`)
@@ -475,6 +477,16 @@ fn is_dir_target(spec: &str) -> bool {
 }
 
 fn cmd_update(extra_args: &[String]) {
+    let mut want_reload = false;
+    let mut pass_args: Vec<&str> = Vec::new();
+    for a in extra_args {
+        if a == "--reload" {
+            want_reload = true;
+        } else {
+            pass_args.push(a.as_str());
+        }
+    }
+
     let repo = std::env::var("REXBENCH_REPO")
         .ok()
         .filter(|s| !s.is_empty())
@@ -506,7 +518,7 @@ fn cmd_update(extra_args: &[String]) {
     sh_cmd
         .arg("-s")
         .arg("--")
-        .args(extra_args)
+        .args(&pass_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -533,7 +545,14 @@ fn cmd_update(extra_args: &[String]) {
         if let Some(view) = session_view(&who.session_id) {
             let blocks = window_blocks(&view, &who.window_id);
             if blocks.iter().any(|b| is_rexbench_label(&b.label)) {
-                eprintln!("rexbench: tip — run 'rexbench reload' to refresh this workbench tab's panes.");
+                if want_reload {
+                    eprintln!("rexbench: reloading workbench panes with the new binary...");
+                    let _ = Command::new(self_bin()).arg("reload").status();
+                } else {
+                    eprintln!(
+                        "rexbench: tip — run 'rexbench reload' to refresh open panes (or pass --reload)."
+                    );
+                }
             }
         }
     }
@@ -778,6 +797,21 @@ fn cmd_compare() {
     cmd_modal(LABEL_COMPARE, [0.08, 0.08, 0.84, 0.78], false, "_compare", &extra);
 }
 
+fn cmd_palette(initial_query: &str) {
+    let Some(who) = whoami() else {
+        eprintln!("rexbench: run this inside a Rex terminal");
+        exit(1);
+    };
+    let editor = target_editor(&who.session_id, &who.window_id, &who.block_id);
+    let file = editor
+        .as_deref()
+        .and_then(load_current_file)
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let extra = vec![file, initial_query.to_string()];
+    cmd_modal(LABEL_PALETTE, [0.10, 0.08, 0.80, 0.72], false, "_palette", &extra);
+}
+
 fn cmd_history() {
     let Some(who) = whoami() else {
         exit(1);
@@ -836,6 +870,7 @@ fn main() {
             println!("rexbench {}", env!("CARGO_PKG_VERSION"));
         }
         "whereami" => exit(cmd_whereami()),
+        "doctor" => exit(doctor::run_doctor()),
         "update" | "upgrade" => cmd_update(&args[1..]),
         "open" => {
             if let Some(spec) = args.get(1) {
@@ -845,7 +880,8 @@ fn main() {
                 exit(1);
             }
         }
-        "palette" => cmd_modal(LABEL_PALETTE, [0.10, 0.08, 0.80, 0.72], false, "_palette", &[]),
+        "palette" => cmd_palette(&args[1..].join(" ")),
+        "symbols" => cmd_palette("@"),
         "grep" | "search" => {
             let q = args[1..].join(" ");
             cmd_modal(LABEL_SEARCH, [0.05, 0.05, 0.90, 0.88], false, "_search", &[q]);
@@ -921,7 +957,12 @@ fn main() {
                 .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            let _ = modals::run_palette(root);
+            let active_file = args
+                .get(2)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let initial_query = args.get(3).cloned().unwrap_or_default();
+            let _ = modals::run_palette(root, active_file, initial_query);
         }
         "_search" => {
             let root = args
