@@ -44,6 +44,8 @@ pub fn run_help_modal() -> std::io::Result<()> {
         ("Ctrl+D", "Duplicate current line or selection (Cmd+D stays native Rex split)"),
         ("F12 / Right-click / Cmd+Click", "Go to definition (click ◀ Back or Ctrl+B to return)"),
         ("Preview / Edit / Diff / ◫", "Top-right pills: Markdown preview, git diff, pop tab to split"),
+        ("Live ↗ / ● :PORT ↗ / ■ Stop", "Built-in localhost Live Server (auto-reloads on save, auto-stops on close)"),
+        ("Unified File + Terminal Tabs", "Row 0 shows files & embedded ❯ terminals side by side (+/Ctrl+T new, ×/Ctrl+W close, ⬓ split)"),
         ("Horizontal scroll", "Drag bottom scrollbar (◂━▸), Shift+wheel, or swipe (Rex sidebar swipe auto-pauses in editor)"),
         ("", ""),
         ("POP-UPS (WORK ANYWHERE IN REXBENCH)", ""),

@@ -477,6 +477,23 @@ impl RowBuf {
         }
     }
 
+    /// Push styled text wrapped in a safe OSC 8 terminal hyperlink (`http://` or `https://` only).
+    /// Allows native Rex Cmd/Ctrl+Click link opening to target the exact URL (e.g. a file path).
+    pub fn push_link(&mut self, text: &str, url: &str, style: Style) {
+        if self.used >= self.cols {
+            return;
+        }
+        let valid_url = (url.starts_with("http://") || url.starts_with("https://"))
+            && !url.chars().any(|c| c.is_control() || c.is_whitespace());
+        if !valid_url {
+            self.push(text, style);
+            return;
+        }
+        let _ = write!(self.out, "\x1b]8;;{url}\x1b\\");
+        self.push(text, style);
+        self.out.push_str("\x1b]8;;\x1b\\");
+    }
+
     pub fn pad(&mut self, bg: Rgb) {
         if self.used < self.cols {
             let st = Style::new().bg(bg);
@@ -999,6 +1016,23 @@ impl LineInput {
         if focused && self.cursor == self.char_len() && emitted < vis_w {
             rb.push("▏", bar_st);
         }
+    }
+
+    /// Visual column offset (0-based) of the caret inside the rendered viewport of width `max_w`.
+    pub fn cursor_screen_offset(&self, max_w: usize) -> usize {
+        if self.text.is_empty() || max_w == 0 {
+            return 0;
+        }
+        let mut cursor_col = 0usize;
+        for (i, ch) in self.text.chars().enumerate() {
+            if i == self.cursor {
+                break;
+            }
+            cursor_col += UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+        }
+        cursor_col
+            .saturating_sub(self.scroll)
+            .min(max_w.saturating_sub(1))
     }
 }
 

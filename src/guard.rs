@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::ipc::{IpcMsg, load_current_file, pane_socket, save_focused_editor, send_msg};
 use crate::rex::{
-    LABEL_COMPARE, LABEL_EDITOR, LABEL_GIT, LABEL_HISTORY, LABEL_SEARCH, LABEL_SIDEBAR, LABEL_TERM,
+    LABEL_COMPARE, LABEL_EDITOR, LABEL_GIT, LABEL_HISTORY, LABEL_SEARCH, LABEL_SIDEBAR,
     active_window_id, close_block, focused_block_in_window, is_rexbench_label, list_sessions,
     session_view, set_mac_sidebar_swipe, window_blocks, window_exists,
 };
@@ -32,7 +32,6 @@ struct Guard {
     seen: Option<HashSet<String>>,
     heal_after: Option<Instant>,
     last_heal: Instant,
-    last_missing_term: Option<bool>,
     last_focused_editor: Option<String>,
     anchor: Option<String>,
     swipe_disabled: bool,
@@ -48,7 +47,6 @@ impl Guard {
             seen: None,
             heal_after: None,
             last_heal: Instant::now() - Duration::from_secs(10),
-            last_missing_term: None,
             last_focused_editor: None,
             anchor: None,
             swipe_disabled: false,
@@ -188,9 +186,6 @@ impl Guard {
         let has_editor = blocks
             .iter()
             .any(|b| b.label == LABEL_EDITOR && b.placement == "placed");
-        let has_term = blocks
-            .iter()
-            .any(|b| b.label == LABEL_TERM && b.placement == "placed");
 
         // Sync sidebar active-file highlight when switching focus between split editor panes
         if let Some(ed_blk) = newly_focused_editor {
@@ -203,20 +198,6 @@ impl Guard {
                         },
                     );
                 }
-            }
-        }
-
-        let missing_term = !has_term;
-        if self.last_missing_term != Some(missing_term) {
-            self.last_missing_term = Some(missing_term);
-            if let Some(sb) = sidebars.first() {
-                let _ = send_msg(
-                    &pane_socket(sb),
-                    &IpcMsg::Notify {
-                        active_file: None,
-                        missing_term: Some(missing_term),
-                    },
-                );
             }
         }
 

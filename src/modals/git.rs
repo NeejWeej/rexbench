@@ -12,7 +12,10 @@ use crate::syntax::{Lang, highlight_line};
 use crate::term::{Event, Key, MouseBtn, MouseKind, RawTerminal, TermSize, take_resized};
 use crate::theme::{LineInput, RowBuf, ScreenDiff, Style, Theme, str_width, truncate};
 
-use super::{InputMouseState, git_kind_color, read_event_batch, spawn_self};
+use super::{
+    InputMouseState, git_kind_color, open_diff_in_browser_from_modal, open_file_from_modal,
+    read_event_batch,
+};
 
 // ---------------------------------------------------------------------------
 // 3. Built-in Git Stage / Diff / Commit Modal (+ optional lazygit button)
@@ -32,6 +35,7 @@ enum GitBtn {
     StageAll,
     Discard,
     OpenFile,
+    OpenBrowser,
     CommitBox,
     DoCommit,
     BranchMode,
@@ -257,6 +261,7 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                 );
                 add_btn(&mut rb, 0, "Open", false, false, GitBtn::OpenFile);
             }
+            add_btn(&mut rb, 0, "Browser ↗", false, false, GitBtn::OpenBrowser);
             let cmp_lbl = match &compare_ref {
                 Some(r) => format!("vs {} ▾", truncate(r, 12)),
                 None => "Compare… ▾".to_string(),
@@ -529,11 +534,20 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                                     }
                                     GitBtn::OpenFile => {
                                         if let Some(e) = entries.get(sel) {
-                                            let p = root.join(&e.path).display().to_string();
+                                            let p = root.join(&e.path);
                                             drop(term);
-                                            spawn_self(&root, &["open", &p]);
+                                            open_file_from_modal(&root, &p, None, None, Some("edit"));
                                             return Ok(());
                                         }
+                                    }
+                                    GitBtn::OpenBrowser => {
+                                        let sel_path = entries.get(sel).map(|e| e.path.as_str());
+                                        let base = compare_ref.as_deref();
+                                        open_diff_in_browser_from_modal(sel_path, base);
+                                        notice = Some((
+                                            "Opening Git diff in browser…".into(),
+                                            Instant::now() + Duration::from_secs(3),
+                                        ));
                                     }
                                     GitBtn::StageToggle => {
                                         confirm_discard = false;
@@ -697,11 +711,19 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                                 diff_lines = refresh_diff(&entries, sel, &status, compare_ref.as_deref());
                             }
                         }
-                        Key::Char('e') | Key::Enter => {
+                        Key::Char('e') => {
                             if let Some(e) = entries.get(sel) {
-                                let p = root.join(&e.path).display().to_string();
+                                let p = root.join(&e.path);
                                 drop(term);
-                                spawn_self(&root, &["open", &p]);
+                                open_file_from_modal(&root, &p, None, None, Some("edit"));
+                                return Ok(());
+                            }
+                        }
+                        Key::Enter => {
+                            if let Some(e) = entries.get(sel) {
+                                let p = root.join(&e.path);
+                                drop(term);
+                                open_file_from_modal(&root, &p, None, None, Some("diff"));
                                 return Ok(());
                             }
                         }

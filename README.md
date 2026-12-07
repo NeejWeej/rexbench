@@ -20,6 +20,8 @@ Works **both ways**:
   - Ropey-backed editing with stateful multiline syntax highlighting (20+ languages, `/* */`, `"""`, `` ` ``), autosave (1 s), plain-English `"✓ Saved HH:MM:SS"` / `"● NOT SAVED YET"` status, live git gutter with **clickable hunk peek, `▲`/`▼` hunk navigation & one-click revert**, multi-line block indent/unindent (`Tab`/`Shift+Tab`), inline **Find & Replace** (`Ctrl+F` / `Option+Cmd+F` / `Ctrl+H` with match count, `Aa`, `Replace`, `Replace All`), **Soft Word Wrap** (`Wrap` pill / `Alt+Z`), bottom + right clickable scrollbars, click/drag/double-click/triple-click selection, and non-conflicting Mac `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` / `Option+Cmd+F` / `Cmd+/` via Kitty keyboard protocol (never overriding Rex's native `Cmd+W`, `Cmd+D`, `Cmd+F`, or `Cmd+Shift+T`).
   - Hardware `DECSTBM` scroll regions and BCE (`\x1b[K`) diff rendering to keep terminal traffic light on vertical scroll.
   - Native rendered **Markdown** (`pulldown-cmark` headings, checkboxes, tables, highlighted code blocks) + inline **Kitty graphics images** in the same tabbed pane.
+  - **Built-in 1-click Live Server** (`Live ↗` pill on `.html`/`.htm`/`.svg`, `> Live Server`, or `rexbench live`): hardened loopback-only (`127.0.0.1`) server with auto-reload on save, workspace root jail, dotfile/secret blocking, Workspace Trust gating, automatic shutdown on Stop or tab close, and seamless SSH localhost forwarding via `rex open`.
+  - **Normal VS Code-style Unified Tabs (Files + Embedded Terminals)**: Files and real PTY-backed integrated terminals live side by side in the same Row 0 tab bar (`▎ main.rs ×  live-demo.html ×  ❯ bash ×  +  ⬓`), with horizontal tab scrolling (`◀`/`▶` + wheel) so multiple files and terminals stay visible even on narrow iPad viewports. Switching between any file and terminal is **0ms in-memory** (zero Rex layout thrashing, tab bar never disappears). Press `Ctrl+T` / `+` for a new terminal tab, `Ctrl+W` / `×` to close, or click **`⬓`** anytime for a smooth mouse-draggable VS Code bottom split terminal right inside the editor pane.
   - Unlimited **side-by-side editor splits** + one-click tab pop-out (`◫`).
   - Automatic **File History** snapshots with visual diff-and-restore.
   - **Go to definition & LSP hover/diagnostics** (`F12`, right-click, `Option/Ctrl/Cmd+Click` for definitions with clickable `◀ Back`; `Alt+K` / clickable status-bar diagnostic pill / `F8` for LSP hover docs & diagnostic inspection) via built-in LSP (`ty` / `basedpyright` / `pyright` / `pylsp` / `uvx ty server` for Python, `rust-analyzer`, `gopls`, `typescript-language-server`, `clangd`, `lua-language-server`, `zls`, plus custom `lsp_servers` overrides in `~/.local/state/rexbench/settings.json` and an instant symbol fallback), plus background Python `ruff`/`ty` diagnostics.
@@ -29,6 +31,12 @@ Works **both ways**:
   - **Built-in Git (`Cmd+Shift+G`)**: stage, unstage, discard (with confirmation), inspect live diffs, compare against **any branch or commit** (`Compare… ▾` / `b`), commit inline — plus a one-click `lazygit ↗` button if installed.
   - **File History** & **Help (`?` / `F1`)**.
 - **Self-healing & lightweight**: per-pane Unix-socket IPC and a cross-platform self-healing guard (no `/proc`).
+
+### Live Server & Integrated Terminal Tabs
+
+![Rexbench built-in Live Server auto-reloading examples/live-demo.html alongside integrated terminal tabs](docs/live-server-demo.gif)
+
+Try it on the included playground file — open [examples/live-demo.html](examples/live-demo.html) in Rexbench (make sure the workspace is trusted), click **`Live ↗`**, edit `--accent` or the headline, and save to watch your browser auto-reload (including over SSH from the Rex Mac app via `rex open`).
 
 ## Install
 
@@ -76,7 +84,7 @@ Almost everything is a clickable button in the sidebar or tab bar. Keyboard shor
 | `Cmd+Shift+G` / `Ctrl+G` | Built-in Git changes, diff & commit |
 | `Ctrl+Cmd+←` / `Ctrl+Cmd+→` | Make sidebar narrower / wider |
 | `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` | Save / Undo / Redo inside Rexbench editors |
-| `Ctrl+F` / `Option+Cmd+F` (`Ctrl+H`) / `Ctrl+W` / `Ctrl+Shift+T` / `Cmd+/` / `Ctrl+D` | Editor Find / Find & Replace / Close file tab (or `×`) / Reopen tab (or `↺ Reopen`) / Comment / Duplicate *(Rex's native `Cmd+W/D/F/Shift+T` are never shadowed)* |
+| `Ctrl+F` / `Option+Cmd+F` (`Ctrl+H`) / `Ctrl+W` / `Ctrl+T` / `Ctrl+Shift+T` / `Cmd+/` / `Ctrl+D` | Editor Find / Find & Replace / Close file or terminal tab (or `×`) / New terminal tab (in `rb-term`) / Reopen tab / Comment / Duplicate *(Rex's native `Cmd+W/D/F/Shift+T` are never shadowed)* |
 | `Alt+Z` / `Wrap` pill | Toggle soft word wrap in the editor |
 | `Alt+]` / `Alt+[` (`F7` / `▲` `▼`) | Jump to next / previous git change in editor or Diff view |
 | `Alt+K` / `F8` / diag badge | Inspect LSP hover docs & jump diagnostics |
@@ -85,6 +93,8 @@ Almost everything is a clickable button in the sidebar or tab bar. Keyboard shor
 From any terminal inside Rex:
 - `rexbench [DIR]` — wrap the current tab or open a workbench tab
 - `rexbench FILE[:LINE[:COL]]` (or `rexbench open FILE`) — open any file (e.g. `rexbench ~/.ssh/config`) in an editor pane right above your terminal
+- `rexbench live [FILE|stop]` — start/open (or stop) the built-in localhost Live Server
+- `rexbench term-tab new` — open a new integrated terminal tab (keeps existing shells running in the background)
 - `rexbench symbols` — open Quick Open straight into `@symbol` outline mode for the active file
 - `rexbench doctor` — verify Rex CLI, Lua plugin wiring, `client.keymap` conflicts, and detected LSPs/tools
 - `rexbench update [--reload]` — download and install the latest prebuilt GitHub release (pass `--reload` to refresh open panes)

@@ -333,3 +333,171 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   filtering.
 - **Untested**: physical macOS `Rex Server.app` client clicks/Cmd presses on
   v2.2.0 until released and updated on macOS, and SSH remote hosts.
+
+## Built-in Live Server & Integrated Terminal Tabs (2026-12-07)
+
+- **Hardened Built-in Live Server (`src/liveserver.rs`, `src/editor.rs`, `src/main.rs`, `src/rex.rs`, `src/modals/{palette,help}.rs`)**:
+  - Added a zero-dependency (`std::net::TcpListener` only) localhost Live Server
+    bound strictly to `127.0.0.1:0` with automatic browser reload on save and
+    file-mtime changes (`/__rexbench_reload`), triggered via the clickable
+    `Live ↗` pill on `.html`/`.htm`/`.svg` tabs (`● :PORT ↗` + `■ Stop` when
+    running), Command Palette (`> Live Server`), or `rexbench live [FILE|stop]`.
+  - Uses `rex open -C <client> -- <url>` (auto-resolving the block's owning /
+    desktop Rex app client so multi-device sessions like macOS + iPad never fail
+    as ambiguous) so Rex automatically forwards localhost over SSH to remote
+    macOS clients while keeping both ends loopback-only. Also renders a
+    clickable underlined `↗ http://127.0.0.1:PORT` link in the editor status bar
+    and surfaces any `rex open` error instead of failing silently. Shuts down
+    immediately, releases the port, and auto-closes any matching Rex port
+    forwards (`rex forward close`) on Stop or when `rb-editor` exits.
+  - Security hardening (verified via an adversarial security audit): Workspace
+    Trust gated; `GET`/`HEAD` only; strict RFC 9110/9112 header parsing;
+    loopback `Host` validation (SSH-forward port compatible); `Origin` must
+    match `http://<Host>`; `Sec-Fetch-Site` allowlisted (`same-origin`/`none`);
+    `Cross-Origin-Resource-Policy: same-origin` (no `CORS: *`); canonicalized
+    workspace root jail blocking `..`, symlinks escaping root, dotfiles
+    (`.env`, `.git`), and key/secret files; `O_NOFOLLOW | O_NONBLOCK` +
+    `fstat` checks against TOCTOU/FIFO hangs; bounded concurrency (32) and
+    total header deadline (anti-Slowloris).
+- **True Embedded PTY Integrated Terminal Tabs & Scrollable VS Code Tab Bar (`src/vterm.rs`, `src/editor.rs`, `src/sidebar.rs`, `src/guard.rs`, `src/main.rs`, `lua/rexbench.lua`)**:
+  - Replaced Rex `detach_block`/`move_block` swapping with a zero-dependency
+    embedded POSIX PTY + VT100/xterm-256color/truecolor terminal emulator
+    (`src/vterm.rs`: `posix_openpt` + async-signal-safe `CommandExt::pre_exec`,
+    4,000-line scrollback, alternate screen `?1049h`, UTF-8 wide chars, SGR
+    256/truecolor, OSC 0/2 live titles, OSC 8 links, OSC 10/11 theme sync,
+    OSC 52 clipboard, DSR/DA1 replies, bracketed paste, child TUI mouse,
+    click+drag copy, and clean `SIGHUP` + reap on close).
+  - Unified files and embedded terminals into one normal VS Code Row 0 tab bar
+    (`tab_order: Vec<UnifiedTab>`) with `◀`/`▶` + mouse-wheel horizontal
+    scrolling (`tab_follow_active`) and lean right-side pills (moving `Wrap`,
+    `Diff`, `▲`/`▼`, `◫`, `↺` to the status bar) so 3-4+ tabs stay visible
+    simultaneously even on narrow 68-column iPad panes and active tabs are
+    never clipped off.
+  - Switching between files and terminals is 0ms in-memory (tab bar stays
+    visible at all times, zero Rex layout mutations), `Ctrl+T`/`+` opens a new
+    terminal tab, `Ctrl+W`/`×` closes the active tab, and **`⬓`** toggles a
+    0ms VS Code-style bottom split terminal with a smooth 60fps draggable
+    divider right inside `rb-editor`. `rexbench new` opens a clean 2-pane
+    (`rb-files` | `rb-editor`) workbench with an initial `❯ shell` tab ready.
+  - **VS Code-style Inline Sidebar Find & Search + SIGHUP-Proof Modals (`src/sidebar.rs`, `src/modals/{mod,search,palette}.rs`, `src/editor.rs`, `src/theme.rs`, `src/rex.rs`)**:
+    - Clicking **`Find`** in `rb-files` now toggles a live inline fuzzy file
+      finder directly inside the left sidebar (`file:line` jump, glowing
+      hardware cursor, 1-click open into `rb-editor`, zero floating-layer focus
+      issues on iPad).
+    - Clicking **`Search`** in `rb-files` toggles a live VS Code-style inline
+      search panel directly in the left sidebar (background `rg` + pure-Rust
+      fallback, `Aa`/`ab`/`.*` pills, 1-tap `.ext` file-type filter strip,
+      collapsible `▾`/`▸` file groups, 1-click jump to `file:line:col`, `Esc`/
+      `×` to return to Explorer).
+    - Fixed a `SIGHUP` race in `modals/mod.rs::spawn_self` (`setsid()` in
+      `pre_exec` + direct in-process `open_file_from_modal` Unix-socket IPC)
+      where closing `rb-palette`/`rb-search` could kill the spawned `open`
+      command before opening the file, and restricted `palette.rs` row clicks
+      to the left list column so tapping the preview pane never closes it.
+    - Exposed `LineInput::cursor_screen_offset`, enabled Rex's real glowing
+      hardware bar cursor (`\x1b[5 q\x1b[?25h`) across inline sidebar Search,
+      floating Project Search (`Cmd+Shift+F`), Quick Open (`Cmd+Shift+O`), and
+      editor Find & Replace (`Ctrl+F`/`Ctrl+H`), and explicitly called
+      `focus_block` after `new_float`/`set_layer_state("normal")` so floating
+      modals immediately receive keyboard focus.
+    - Split top-bar vs bottom-split terminal actions (`TermNew`/`TermSelect`
+      open in the top pane even during split; `SplitTermNew`/`SplitTermSelect`
+      target the bottom split), added iPad-friendly `▲`/`▼` resize pills and
+      swipe-on-divider resizing, and added a visible `Welcome` tab on Row 0
+      when `rb-editor` starts empty (e.g. `Cmd+Shift+B`).
+  - **VS Code-style Inline Sidebar Git, `⤢ Full` Modal, & Formatted Syntax-Highlighted Git Diff (`src/sidebar.rs`, `src/editor.rs`, `src/modals/git.rs`)**:
+    - Clicking **`Git`** in `rb-files` now toggles a live inline Source Control
+      panel right in the left sidebar: Commit message box (click or `c` for
+      glowing cursor, `Enter` to commit, `Esc` to unfocus), `Commit` / `+All` /
+      **`⤢ Full`** (opens the full-screen `rb-git` overlay) / `×` pills, branch
+      summary, and collapsible `STAGED` / `CHANGES` file sections with 1-click
+      `+`/`-` stage/unstage pills (`Space` via keyboard).
+    - Pressing `Enter` or clicking any file in either the inline sidebar `Git`
+      panel or the full-screen `rb-git` modal (`e` opens normal Edit mode) now
+      opens the file in `rb-editor` in a formatted Git Diff view: summary header
+      (`⎇ file  +adds -dels  vs base`), clean `── Line N · ctx ──` hunk
+      separators, dual-column old/new line-number gutters, and full syntax
+      highlighting painted over add/delete diff backgrounds, with automatic
+      fallback from unstaged -> staged -> synthesized `+` diff for untracked
+      new files.
+    - Fixed `rb-files` passing `kitty_kbd = false` to `RawTerminal::enter`
+      while parsing with `kitty_kbd = true` (which swallowed bare `\x1b` Esc
+      presses) and added a 30ms lone-`\x1b` flush in both `rb-files` and
+      `rb-editor` so `Esc` works cleanly across Kitty, iPad, and legacy clients
+      without tearing split CSI sequences.
+  - **Browser GIF/Media Viewer & Browser Git Diff Viewer (`src/webdiff.rs`, `src/liveserver.rs`, `src/editor.rs`, `src/sidebar.rs`, `src/modals/git.rs`, `src/ipc.rs`)**:
+    - Expanded `LiveServer` (still zero extra crates, 2.2 MB binary) with two
+      strictly HTML-escaped, CSP-hardened, read-only localhost endpoints:
+      - `/__rexbench_view?path=<rel>`: dark/light responsive viewer for
+        animated GIFs, PNG/JPG/WebP/AVIF/SVG/BMP/ICO, and MP4/WebM with native
+        animation playback, PNG/GIF header dimensions, Fit/100%/200% zoom,
+        Auto/Dark/Light/Checkerboard grid background toggle, raw file link,
+        and live auto-reload on disk updates (rejects `..`, dotfiles, symlinks,
+        and secret files).
+      - `/__rexbench_diff` (with optional `?file=<rel>&base=<ref>`): GitHub-style
+        Side-by-Side (`Split`) & `Unified` Git diff viewer with coalesced
+        token-level word diff highlights (`similar`), collapsible file cards,
+        file jump chips, `Wrap` and `Auto/Dark/Light` theme toggles, scroll
+        preservation across auto-reloads (watches changed files + `.git/index`
+        & `.git/HEAD`), inline `Preview ↗` links for changed GIFs/images, and
+        strict secret/flag-injection filtering (never leaks `.env`, `.git`,
+        `.pem`, `.key`, `id_rsa`, or accepts `--...` git refs).
+    - Wired 1-tap `↗ Browser` / `↗ Web` pills across `rb-editor` (Row 0,
+      status bar, and fallback image view when ImageMagick/sips is absent),
+      inline sidebar `Git` panel (`IpcMsg::OpenBrowserDiff`), and full-screen
+      `rb-git` modal (`Browser ↗`). Also fixed status-bar budget reservation so
+      `live_remote_control_off` hint never crowds out right-side action pills
+      (`↗ Web`, `Diff`, `Wrap`, `◫`).
+  - **Pre-merge Security & Portability Audit Hardening**:
+    - Jailed `/__rexbench_diff` against symlink escapes, FIFOs/devices, secret
+      canonical targets, and unbounded `git diff` memory usage (`symlink_metadata`
+      + `canonicalize` + `starts_with` + bounded `Stdio::piped().take(2 MB)` +
+      `--no-textconv` + `O_NOFOLLOW | O_NONBLOCK` fallback + expanded secret
+      blocklist covering `*.env`, `*.tfvars`, `*.secret`, `.envrc`, `.htpasswd`,
+      `.pgpass`, `.my.cnf`, `.vault-token`, `.secrets`, `.credentials`).
+    - Eliminated `master_fd`/`wake_fd` use-after-close FD races via shared
+      `Arc<OwnedFd>` + `AtomicBool` stop + `poll()` in `EmbeddedTerm`, set
+      `FD_CLOEXEC` on wake pipes and `O_CLOEXEC` on PTY slave open (guarded by
+      `PTY_OPEN_LOCK`), made PTY master writes non-blocking (`O_NONBLOCK` +
+      bounded poll), capped `VTerm::pending_replies` at 512 B, added bounded
+      `sync_channel(64)` + 32-chunk/tick PTY drain for backpressure, clamped CSI
+      numeric params + saturating arithmetic, and disabled untrusted child
+      OSC 52 silent clipboard overwrites.
+    - Eliminated double full-file reads in `/__rexbench_view` (reads only 24
+      header bytes from the already-opened `O_NOFOLLOW` fd), added sandbox CSP
+      on raw `image/svg+xml`, verified `/tmp/rexbench-u{uid}` ownership/mode,
+      filtered UTF-8 C1 controls (`is_control()`) in `push_link`/`open_url`,
+      capped editor untracked diff fallback at 512 KB, and fixed palette
+      `term-tab toggle-split` / `term-tab split` commands.
+  - Hardened IPC sockets (`src/ipc.rs`) into a `0o700` user-private directory
+    with bounded per-connection reads and unique atomic temp files.
+- **Interactive Demo & README Example (`examples/live-demo.html`, `docs/live-server-demo.gif`, `README.md`)**:
+  - Added a self-contained HTML/CSS/JS playground (`examples/live-demo.html`)
+    and a synthetically rendered, zero-metadata `GIF89a` demo
+    (`docs/live-server-demo.gif`, verified to contain zero comment/XMP/EXIF
+    blocks and zero personal data).
+- **Verified**: `cargo test --offline` (41/41 passing, 0 warnings, including
+  live PTY echo roundtrip, malformed CSI overflow + reply flood test, unified
+  multi-file + terminal tabs, and `/__rexbench_view` + `/__rexbench_diff`
+  security/XSS/symlink/SVG-CSP/GIF/diff tests), `cargo build --release --offline`
+  (2.2 MB binary), `sh -n install.sh uninstall.sh`, full-repo privacy/metadata
+  scan (zero personal paths, usernames, hostnames, IDs, or GIF metadata), and
+  live headless Rex E2E + SGR mouse dogfooding in isolated temporary tabs
+  (`REXBENCH_STATE=/tmp/...`) verifying: (1) 68×24 iPad width 2-pane layout,
+  live PTY execution, 5 simultaneous files + `◀` tab scroll, 59ms file↔term
+  switching, `Ctrl+T`/`Ctrl+W`, `⬓` bottom split + SGR divider drag, Live Server
+  200 OK + shutdown on tab close, and live RSS (`rb-editor` 4.64 MB, `rb-files`
+  4.21 MB); (2) inline sidebar `Find` + `Search` (glowing hardware cursor,
+  `.ext` file-type filter pills, `▾`/`▸` collapse, 1-click jump) and floating
+  `rb-palette`/`rb-search` SIGHUP-free open; (3) inline sidebar `Git`
+  (`CHANGES`/`STAGED`, `+` staging, Commit box glowing cursor ON + bare `Esc`
+  OFF, `Enter` -> formatted dual-gutter Diff in `rb-editor`, and `⤢ Full` ->
+  full-screen `rb-git` -> `Enter` opening formatted untracked new-file Diff);
+  and (4) 7/7 Browser GIF + Browser Git Diff checks (GIF `↗ Browser` pill ->
+  `/__rexbench_view?path=demo.gif` 64×32 + raw `image/gif` + CSP; inline Git
+  `↗ Web` + editor Diff `↗ Web` -> `/__rexbench_diff` Split & Unified + `<mark>`
+  word diff + XSS escaping + GIF `Preview ↗` link + zero `.env` leak; live file
+  edit bumping `/__rexbench_reload`; clicking `■ Stop` closing the port cleanly).
+- **Untested**: physical iPad/macOS Rex client touch/trackpad gestures, live
+  Safari rendering of `/__rexbench_view` and `/__rexbench_diff` via `rex open`
+  over SSH, and macOS arm64 compilation (will be validated by CI on PR).

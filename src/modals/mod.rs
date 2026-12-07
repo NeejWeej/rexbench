@@ -17,11 +17,14 @@ pub use history::run_history_modal;
 pub use palette::run_palette;
 pub use search::run_search;
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::git::GitKind;
+use crate::ipc::{IpcMsg, load_focused_editor, pane_socket, send_msg};
+use crate::rex::{focus_block, whoami};
 use crate::term::{Event, drain_stdin, parse_events};
 use crate::theme::{LineInput, Rgb, Theme};
 
@@ -93,7 +96,62 @@ pub(super) fn spawn_self(root: &Path, args: &[&str]) {
             cmd.env("REX_BLOCK", origin);
         }
     }
+    // Detach into a new session so Rex's SIGHUP on modal exit NEVER kills the spawned command!
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
     let _ = cmd.spawn();
+}
+
+/// Fast, SIGHUP-proof file open from any modal: tries direct Unix socket IPC to the active
+/// `rb-editor` first (<1ms, zero subprocess race), falling back to detached `spawn_self open`.
+pub(super) fn open_file_from_modal(
+    root: &Path,
+    abs_path: &Path,
+    line: Option<usize>,
+    col: Option<usize>,
+    mode: Option<&str>,
+) {
+    if let Some(who) = whoami() {
+        if let Some(ed_blk) = load_focused_editor(&who.window_id) {
+            let msg = IpcMsg::Open {
+                path: abs_path.display().to_string(),
+                line,
+                col,
+                mode: mode.map(String::from),
+                diff_base: None,
+                focus: true,
+            };
+            if send_msg(&pane_socket(&ed_blk), &msg) {
+                focus_block(&ed_blk);
+                return;
+            }
+        }
+    }
+    let mut spec = abs_path.display().to_string();
+    if let Some(l) = line {
+        spec.push_str(&format!(":{l}"));
+        if let Some(c) = col {
+            spec.push_str(&format!(":{c}"));
+        }
+    }
+    spawn_self(root, &["open", &spec]);
+}
+
+/// Ask the active `rb-editor` to open the Git Diff viewer in the browser via Live Server.
+pub(super) fn open_diff_in_browser_from_modal(file: Option<&str>, base: Option<&str>) {
+    if let Some(who) = whoami() {
+        if let Some(ed_blk) = load_focused_editor(&who.window_id) {
+            let msg = IpcMsg::OpenBrowserDiff {
+                file: file.map(String::from),
+                base: base.map(String::from),
+            };
+            let _ = send_msg(&pane_socket(&ed_blk), &msg);
+        }
+    }
 }
 
 pub(super) fn read_event_batch(buf: &mut Vec<u8>, timeout_ms: i32) -> Option<Vec<Event>> {

@@ -9,7 +9,10 @@ use crate::syntax::{Lang, highlight_line};
 use crate::term::{Event, Key, MouseBtn, MouseKind, RawTerminal, TermSize, take_resized};
 use crate::theme::{LineInput, RowBuf, ScreenDiff, Style, Theme, icon_for, truncate};
 
-use super::{InputMouseState, expand_path_arg, git_kind_color, read_event_batch, spawn_self};
+use super::{
+    InputMouseState, expand_path_arg, git_kind_color, open_file_from_modal, read_event_batch,
+    spawn_self,
+};
 
 // ---------------------------------------------------------------------------
 // 1. Quick Open & Command Palette
@@ -17,12 +20,16 @@ use super::{InputMouseState, expand_path_arg, git_kind_color, read_event_batch, 
 
 const PALETTE_CMDS: &[(&str, &str)] = &[
     ("> Go to symbol in current file (@)", "@"),
+    ("> Live Server: Start / Open in Browser", "live"),
+    ("> Live Server: Stop", "live stop"),
     ("> Search text in all files", "grep"),
     ("> Git changes & commit", "git"),
     ("> Compare against any branch or commit (GitLens)", "compare"),
     ("> File history (earlier versions)", "history"),
     ("> Side-by-side editor split", "split"),
-    ("> New terminal pane", "term"),
+    ("> Terminal: New tab (Ctrl+T)", "term-tab new"),
+    ("> Terminal: Toggle Bottom Split Drawer", "term-tab toggle-split"),
+    ("> Terminal: Split external shell side by side", "term-tab split"),
     ("> Bring back closed panes", "fix"),
     ("> Help & shortcuts", "help"),
 ];
@@ -250,6 +257,7 @@ pub fn run_palette(
                 Style::new().fg(theme.heading_fg).bg(theme.sel_bg).bold(),
                 Style::new().fg(theme.accent).bg(theme.bar_bg),
             );
+            let cur_x = (input_x0 + query.cursor_screen_offset(max_in_w)).min(cols.saturating_sub(1));
             if cols > rb.used + count.len() {
                 rb.push(&" ".repeat(cols - rb.used - count.len()), Style::new().bg(theme.bar_bg));
                 rb.push(&count, Style::new().fg(theme.dim_fg).bg(theme.bar_bg));
@@ -425,9 +433,10 @@ pub fn run_palette(
             }
 
             let diff = screen.diff(cols, screen_rows);
-            if !diff.is_empty() {
-                let _ = term.write_all(&diff);
-            }
+            let mut frame = String::with_capacity(diff.len() + 32);
+            frame.push_str(&diff);
+            frame.push_str(&format!("\x1b[1;{}H\x1b[5 q\x1b[?25h", cur_x + 1));
+            let _ = term.write_all(&frame);
             dirty = false;
         }
 
@@ -477,9 +486,10 @@ pub fn run_palette(
                             }
                         }
                         MouseKind::Down(MouseBtn::Left) => {
+                            let list_w = if sz.cols >= 56 { sz.cols * 52 / 100 } else { sz.cols };
                             if row == 0 {
                                 imouse.down(&mut query, col.saturating_sub(input_x0), mods.shift);
-                            } else if row >= 2 && row + 1 < sz.rows {
+                            } else if row >= 2 && row + 1 < sz.rows && col < list_w {
                                 let idx = top + (row - 2);
                                 if let Some(it) = items.get(idx).cloned() {
                                     if it.is_cmd && it.cmd_arg == "@" {
@@ -495,20 +505,15 @@ pub fn run_palette(
                                     } else {
                                         drop(term);
                                         if it.is_cmd {
-                                            spawn_self(&root, &[it.cmd_arg]);
+                                            let parts: Vec<&str> =
+                                                it.cmd_arg.split_whitespace().collect();
+                                            spawn_self(&root, &parts);
                                         } else {
                                             let (_, q_line, q_col) = parse_query(query.as_str());
                                             let line = it.jump_line.or(q_line);
                                             let col = it.jump_col.or(q_col);
                                             let target = it.full_path.unwrap_or_else(|| root.join(&it.label));
-                                            let mut spec = target.display().to_string();
-                                            if let Some(l) = line {
-                                                spec.push_str(&format!(":{l}"));
-                                                if let Some(c) = col {
-                                                    spec.push_str(&format!(":{c}"));
-                                                }
-                                            }
-                                            spawn_self(&root, &["open", &spec]);
+                                            open_file_from_modal(&root, &target, line, col, None);
                                         }
                                         return Ok(());
                                     }
@@ -544,20 +549,14 @@ pub fn run_palette(
                             } else {
                                 drop(term);
                                 if it.is_cmd {
-                                    spawn_self(&root, &[it.cmd_arg]);
+                                    let parts: Vec<&str> = it.cmd_arg.split_whitespace().collect();
+                                    spawn_self(&root, &parts);
                                 } else {
                                     let (_, q_line, q_col) = parse_query(query.as_str());
                                     let line = it.jump_line.or(q_line);
                                     let col = it.jump_col.or(q_col);
                                     let target = it.full_path.unwrap_or_else(|| root.join(&it.label));
-                                    let mut spec = target.display().to_string();
-                                    if let Some(l) = line {
-                                        spec.push_str(&format!(":{l}"));
-                                        if let Some(c) = col {
-                                            spec.push_str(&format!(":{c}"));
-                                        }
-                                    }
-                                    spawn_self(&root, &["open", &spec]);
+                                    open_file_from_modal(&root, &target, line, col, None);
                                 }
                                 return Ok(());
                             }

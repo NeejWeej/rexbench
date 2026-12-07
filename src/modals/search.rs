@@ -9,19 +9,19 @@ use crate::syntax::{Lang, highlight_line};
 use crate::term::{Event, Key, MouseBtn, MouseKind, RawTerminal, TermSize, take_resized};
 use crate::theme::{LineInput, RowBuf, ScreenDiff, Style, Theme, str_width, truncate};
 
-use super::{InputMouseState, expand_path_arg, read_event_batch, spawn_self};
+use super::{InputMouseState, expand_path_arg, open_file_from_modal, read_event_batch};
 
 // ---------------------------------------------------------------------------
 // 2. Project Text Search (rg + clickable extension/case/word/regex pills + in:/not:)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct SearchHit {
-    file: String,
-    abs_path: PathBuf,
-    line: usize,
-    col: usize,
-    text: String,
+pub(crate) struct SearchHit {
+    pub file: String,
+    pub abs_path: PathBuf,
+    pub line: usize,
+    pub col: usize,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -43,7 +43,7 @@ fn search_glob(g: &str) -> String {
     }
 }
 
-fn run_rg_search(
+pub(crate) fn run_rg_search(
     root: &Path,
     query: &str,
     exts: &HashSet<String>,
@@ -237,23 +237,32 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
             let rows = sz.rows;
             let mut screen_rows: Vec<String> = Vec::with_capacity(rows);
 
-            // Row 0: Search input
+            // Row 0: Search input (with real blinking/glowing hardware cursor!)
             let mut rb = RowBuf::new(1, cols, theme.fg, theme.bar_bg);
             rb.push(" \u{f00e} Search: ", Style::new().fg(theme.accent).bg(theme.bar_bg).bold());
             input_x0 = rb.used;
-            let cnt = format!("{} matches ", results.len());
-            let max_in_w = cols.saturating_sub(input_x0 + cnt.len() + 1).max(4);
+            let cnt = format!(" {} matches ", results.len());
+            let max_in_w = cols.saturating_sub(input_x0 + cnt.len() + 2).max(4);
+            let box_bg = theme.tab_active_bg;
+            rb.push(" ", Style::new().bg(box_bg));
+            input_x0 = rb.used;
+            let inner_w = max_in_w.saturating_sub(2).max(4);
             query.render(
                 &mut rb,
-                max_in_w,
+                inner_w,
                 true,
-                "Type text to search (add in:src/, not:tests/, or dir:~/other)…",
-                Style::new().fg(theme.heading_fg).bg(theme.bar_bg).bold(),
-                Style::new().fg(theme.dim_fg).bg(theme.bar_bg),
+                "Type text to search (in:src/, not:tests/, dir:~/other)…",
+                Style::new().fg(theme.heading_fg).bg(box_bg).bold(),
+                Style::new().fg(theme.dim_fg).bg(box_bg),
                 Style::new().fg(theme.accent_fg).bg(theme.accent).bold(),
                 Style::new().fg(theme.heading_fg).bg(theme.sel_bg).bold(),
-                Style::new().fg(theme.accent).bg(theme.bar_bg),
+                Style::new().fg(theme.accent).bg(box_bg),
             );
+            let box_end = input_x0 + inner_w + 1;
+            if rb.used < box_end {
+                rb.push(&" ".repeat(box_end - rb.used), Style::new().bg(box_bg));
+            }
+            let cur_x = (input_x0 + query.cursor_screen_offset(inner_w)).min(cols.saturating_sub(1));
             if cols > rb.used + cnt.len() {
                 rb.push(&" ".repeat(cols - rb.used - cnt.len()), Style::new().bg(theme.bar_bg));
                 rb.push(&cnt, Style::new().fg(theme.dim_fg).bg(theme.bar_bg));
@@ -392,9 +401,11 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
             }
 
             let diff = screen.diff(cols, screen_rows);
-            if !diff.is_empty() {
-                let _ = term.write_all(&diff);
-            }
+            let mut frame = String::with_capacity(diff.len() + 32);
+            frame.push_str(&diff);
+            // Position Rex's real glowing/blinking bar cursor directly inside the search input!
+            frame.push_str(&format!("\x1b[1;{}H\x1b[5 q\x1b[?25h", cur_x + 1));
+            let _ = term.write_all(&frame);
             dirty = false;
         }
 
@@ -481,9 +492,8 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
                             if row >= list_start_row && row + 1 < sz.rows {
                                 let idx = top + (row - list_start_row);
                                 if let Some(h) = results.get(idx).cloned() {
-                                    let spec = format!("{}:{}:{}", h.abs_path.display(), h.line, h.col);
                                     drop(term);
-                                    spawn_self(&root, &["open", &spec]);
+                                    open_file_from_modal(&root, &h.abs_path, Some(h.line), Some(h.col), None);
                                     return Ok(());
                                 }
                             }
@@ -502,9 +512,8 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
                     Key::Up => sel = sel.saturating_sub(1),
                     Key::Enter => {
                         if let Some(h) = results.get(sel).cloned() {
-                            let spec = format!("{}:{}:{}", h.abs_path.display(), h.line, h.col);
                             drop(term);
-                            spawn_self(&root, &["open", &spec]);
+                            open_file_from_modal(&root, &h.abs_path, Some(h.line), Some(h.col), None);
                             return Ok(());
                         }
                     }
