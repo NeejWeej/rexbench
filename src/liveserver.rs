@@ -1339,7 +1339,15 @@ mod tests {
         let t0 = Instant::now();
         drop(srv);
         assert!(t0.elapsed() < Duration::from_millis(500));
-        assert!(TcpStream::connect(("127.0.0.1", p)).is_err());
+        let mut closed = false;
+        for _ in 0..20 {
+            if TcpStream::connect(("127.0.0.1", p)).is_err() {
+                closed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(closed, "port {p} remained open after LiveServer drop");
 
         let _ = fs::remove_dir_all(&base);
     }

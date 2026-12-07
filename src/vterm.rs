@@ -1535,6 +1535,14 @@ impl EmbeddedTerm {
                 if mfd > 2 {
                     libc::close(mfd);
                 }
+                // Close any leaked non-CLOEXEC fds (e.g. macOS non-atomic socket/pipe window)
+                // while keeping Rust's internal CLOEXEC exec-error pipe intact.
+                for fd in 3..256 {
+                    let fl = libc::fcntl(fd, libc::F_GETFD);
+                    if fl >= 0 && (fl & libc::FD_CLOEXEC) == 0 {
+                        libc::close(fd);
+                    }
+                }
                 Ok(())
             });
         }
