@@ -10,7 +10,7 @@
 //! - Plain-English footer (`+ New`, `History`, `+ Shell` / `Restore Shell`, `Help`)
 //! - Safe inline file operations (`+File`, `+Dir`, `Rename`, `Del` with History backup).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::io::RawFd;
@@ -20,20 +20,22 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::git::{GitKind, GitRefItem, GitStatus, recent_commits, toplevel};
+use crate::fuzzy::{fuzzy_match, list_project_files, parse_query};
+use crate::git::{GitKind, GitRefItem, GitStatus, recent_commits, run_git_status_msg, toplevel};
 use crate::history::save_snapshot;
 use crate::ipc::{
     IpcMsg, Settings, load_current_file, load_focused_editor, load_settings, pane_socket,
     save_settings, send_msg_wait, spawn_socket_server,
 };
+use crate::modals::search::{SearchHit, run_rg_search};
 use crate::rex::{
     LABEL_EDITOR, LABEL_TERM, focus_block, new_split, session_view, whoami, window_blocks,
 };
 use crate::term::{
-    Event, Key, MouseBtn, MouseKind, RawTerminal, TermSize, drain_stdin, parse_events_opts,
-    take_resized,
+    Event, Key, Modifiers, MouseBtn, MouseKind, RawTerminal, TermSize, drain_stdin,
+    parse_events_opts, take_resized,
 };
-use crate::theme::{Rgb, RowBuf, ScreenDiff, Style, Theme, icon_for, str_width, truncate};
+use crate::theme::{LineInput, Rgb, RowBuf, ScreenDiff, Style, Theme, icon_for, str_width, truncate};
 
 const HIDDEN: &[&str] = &[".git", ".DS_Store"];
 
@@ -126,6 +128,24 @@ enum BtnAction {
     History,
     Terminal,
     Help,
+    // Inline sidebar Find & Search actions
+    FindBox,
+    FindClose,
+    SearchBox,
+    SearchCase,
+    SearchWord,
+    SearchRegex,
+    SearchExtAll,
+    SearchExt(usize),
+    SearchClose,
+    // Inline sidebar Git Source Control actions
+    GitCommitBox,
+    GitDoCommit,
+    GitStageAll,
+    GitFullScreen,
+    GitOpenBrowser,
+    GitClose,
+    GitStageFile(usize),
     // Inline context-menu / file-operation actions
     CtxDiff,
     CtxNewFile,
@@ -148,9 +168,25 @@ enum FileOp {
 impl BtnAction {
     fn tooltip(self) -> &'static str {
         match self {
-            Self::Find => "Quick Open file or ~/path (Cmd+Shift+O)",
-            Self::Search => "Search project or dir:~/path (Cmd+Shift+F)",
-            Self::Git => "Git stage, diff & commit (Cmd+Shift+G)",
+            Self::Find => "Toggle inline fuzzy file finder right here in the sidebar (Cmd+Shift+O for modal)",
+            Self::FindBox => "Type file name to fuzzy-find (supports file.rs:42)",
+            Self::FindClose => "Close inline Find and return to Explorer (Esc)",
+            Self::Search => "Toggle inline project search right here in the sidebar (Cmd+Shift+F for modal)",
+            Self::SearchBox => "Type text to search (supports in:dir/, not:dir/, dir:~/other)",
+            Self::SearchCase => "Toggle Match Case (Aa)",
+            Self::SearchWord => "Toggle Whole Word (ab)",
+            Self::SearchRegex => "Toggle Regular Expression (.*)",
+            Self::SearchExtAll => "Search all file types",
+            Self::SearchExt(_) => "Toggle filtering search results to this file type",
+            Self::SearchClose => "Close inline Search and return to Explorer (Esc)",
+            Self::Git => "Toggle inline Source Control right here in the sidebar (Cmd+Shift+G for full modal)",
+            Self::GitCommitBox => "Write a commit message (Enter to commit)",
+            Self::GitDoCommit => "Commit staged changes (stages all if none staged)",
+            Self::GitStageAll => "Stage all changes (git add -A)",
+            Self::GitFullScreen => "Open full-screen Git modal (side-by-side diff, compare & lazygit)",
+            Self::GitOpenBrowser => "Open Git diff (Split & Unified) in your browser via Live Server",
+            Self::GitClose => "Close inline Git and return to Explorer (Esc)",
+            Self::GitStageFile(_) => "Stage or unstage this file (Space)",
             Self::Split => "Open a second editor pane side by side",
             Self::TrustWorkspace => "Trust this workspace to enable LSP Go-to-Definition & linters",
             Self::ToggleFollow => "Toggle auto-reveal of active editor file in folder view (f)",
@@ -158,7 +194,7 @@ impl BtnAction {
             Self::CompareReset => "Reset comparison back to HEAD",
             Self::NewMenu => "Create file/folder, rename, or delete (right-click item, or a/A/R/D)",
             Self::History => "Restore earlier saved versions of current file",
-            Self::Terminal => "Open a new terminal shell (or restore closed shell)",
+            Self::Terminal => "Open a new integrated terminal tab (Ctrl+T in editor)",
             Self::Help => "Show mouse & keyboard cheat sheet (?)",
             Self::CtxDiff => "Open git diff for selected file",
             Self::CtxNewFile => "Create a new file in this folder (a)",
@@ -177,6 +213,337 @@ struct HitBox {
     x0: usize,
     x1: usize,
     action: BtnAction,
+}
+
+#[derive(Debug, Clone)]
+enum SearchRow {
+    FileHeader {
+        rel: String,
+        count: usize,
+        collapsed: bool,
+    },
+    Match(SearchHit),
+}
+
+struct SidebarFind {
+    open: bool,
+    query: LineInput,
+    input_x0: usize,
+    all_files: Vec<String>,
+    results: Vec<(String, Vec<usize>)>,
+    sel: usize,
+    top: usize,
+}
+
+impl SidebarFind {
+    fn new() -> Self {
+        Self {
+            open: false,
+            query: LineInput::new(String::new()),
+            input_x0: 4,
+            all_files: Vec::new(),
+            results: Vec::new(),
+            sel: 0,
+            top: 0,
+        }
+    }
+
+    fn reload_files(&mut self, root: &Path) {
+        self.all_files = list_project_files(root);
+        self.filter();
+    }
+
+    fn filter(&mut self) {
+        let (q_part, _, _) = parse_query(self.query.as_str());
+        let q_lower = q_part.trim().to_ascii_lowercase();
+        if q_lower.is_empty() {
+            self.results = self
+                .all_files
+                .iter()
+                .take(200)
+                .map(|p| (p.clone(), Vec::new()))
+                .collect();
+        } else {
+            let mut scored: Vec<(i32, String, Vec<usize>)> = self
+                .all_files
+                .iter()
+                .filter_map(|p| fuzzy_match(&q_lower, p).map(|m| (m.score, p.clone(), m.positions)))
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
+            self.results = scored
+                .into_iter()
+                .take(200)
+                .map(|(_, p, pos)| (p, pos))
+                .collect();
+        }
+        self.sel = 0;
+        self.top = 0;
+    }
+}
+
+struct SidebarSearch {
+    open: bool,
+    query: LineInput,
+    match_case: bool,
+    whole_word: bool,
+    use_regex: bool,
+    top_exts: Vec<String>,
+    active_exts: HashSet<String>,
+    collapsed_files: HashSet<String>,
+    last_hits: Vec<SearchHit>,
+    input_x0: usize,
+    rows: Vec<SearchRow>,
+    match_count: usize,
+    sel: usize,
+    top: usize,
+    pending_at: Option<Instant>,
+    searching: bool,
+    req_seq: u64,
+    tx: Sender<(u64, PathBuf, String, HashSet<String>, bool, bool, bool)>,
+    rx: Receiver<(u64, Vec<SearchHit>)>,
+}
+
+impl SidebarSearch {
+    fn new(wake_fd: RawFd) -> Self {
+        let (tx, req_rx) =
+            mpsc::channel::<(u64, PathBuf, String, HashSet<String>, bool, bool, bool)>();
+        let (res_tx, rx) = mpsc::channel::<(u64, Vec<SearchHit>)>();
+        thread::spawn(move || {
+            while let Ok(mut job) = req_rx.recv() {
+                while let Ok(newer) = req_rx.try_recv() {
+                    job = newer;
+                }
+                let (seq, root, q, exts, mc, ww, rx_flag) = job;
+                let hits = if q.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    run_rg_search(&root, &q, &exts, mc, ww, rx_flag)
+                };
+                if res_tx.send((seq, hits)).is_err() {
+                    break;
+                }
+                wake_pipe(wake_fd);
+            }
+        });
+        Self {
+            open: false,
+            query: LineInput::new(String::new()),
+            match_case: false,
+            whole_word: false,
+            use_regex: false,
+            top_exts: Vec::new(),
+            active_exts: HashSet::new(),
+            collapsed_files: HashSet::new(),
+            last_hits: Vec::new(),
+            input_x0: 3,
+            rows: Vec::new(),
+            match_count: 0,
+            sel: 0,
+            top: 0,
+            pending_at: None,
+            searching: false,
+            req_seq: 0,
+            tx,
+            rx,
+        }
+    }
+
+    fn refresh_exts(&mut self, root: &Path) {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for f in list_project_files(root) {
+            if let Some(e) = Path::new(&f).extension().and_then(|s| s.to_str()) {
+                if e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    *counts.entry(e.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.top_exts = list.into_iter().take(6).map(|(e, _)| e).collect();
+    }
+
+    fn schedule(&mut self, root: &Path, immediate: bool) {
+        if self.query.as_str().trim().is_empty() {
+            self.last_hits.clear();
+            self.rows.clear();
+            self.match_count = 0;
+            self.sel = 0;
+            self.top = 0;
+            self.pending_at = None;
+            self.searching = false;
+            self.req_seq += 1;
+            return;
+        }
+        if immediate {
+            self.fire(root);
+        } else {
+            self.pending_at = Some(Instant::now() + Duration::from_millis(85));
+        }
+    }
+
+    fn fire(&mut self, root: &Path) {
+        self.pending_at = None;
+        self.req_seq += 1;
+        self.searching = true;
+        let _ = self.tx.send((
+            self.req_seq,
+            root.to_path_buf(),
+            self.query.text.clone(),
+            self.active_exts.clone(),
+            self.match_case,
+            self.whole_word,
+            self.use_regex,
+        ));
+    }
+
+    fn rebuild_rows(&mut self) {
+        let mut grouped: Vec<SearchRow> = Vec::with_capacity(self.last_hits.len() + 16);
+        let mut i = 0;
+        while i < self.last_hits.len() {
+            let file = self.last_hits[i].file.clone();
+            let start = i;
+            while i < self.last_hits.len() && self.last_hits[i].file == file {
+                i += 1;
+            }
+            let collapsed = self.collapsed_files.contains(&file);
+            grouped.push(SearchRow::FileHeader {
+                rel: file,
+                count: i - start,
+                collapsed,
+            });
+            if !collapsed {
+                for h in &self.last_hits[start..i] {
+                    grouped.push(SearchRow::Match(h.clone()));
+                }
+            }
+        }
+        self.rows = grouped;
+        if self.sel >= self.rows.len() {
+            self.sel = self.rows.len().saturating_sub(1);
+        }
+    }
+
+    fn toggle_collapse(&mut self, rel: &str) {
+        if !self.collapsed_files.remove(rel) {
+            self.collapsed_files.insert(rel.to_string());
+        }
+        self.rebuild_rows();
+    }
+
+    fn apply_hits(&mut self, seq: u64, hits: Vec<SearchHit>) -> bool {
+        if seq != self.req_seq {
+            return false;
+        }
+        self.searching = false;
+        self.match_count = hits.len();
+        self.last_hits = hits;
+        self.rebuild_rows();
+        self.sel = self
+            .rows
+            .iter()
+            .position(|r| matches!(r, SearchRow::Match(_)))
+            .unwrap_or(0);
+        self.top = 0;
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+enum GitPanelRow {
+    Section { staged: bool, count: usize, collapsed: bool },
+    File { rel: String, kind: GitKind, xy: String, staged: bool },
+}
+
+struct SidebarGit {
+    open: bool,
+    commit_msg: LineInput,
+    typing_commit: bool,
+    commit_x0: usize,
+    staged_collapsed: bool,
+    changes_collapsed: bool,
+    staged_count: usize,
+    changes_count: usize,
+    rows: Vec<GitPanelRow>,
+    sel: usize,
+    top: usize,
+}
+
+impl SidebarGit {
+    fn new() -> Self {
+        Self {
+            open: false,
+            commit_msg: LineInput::new(String::new()),
+            typing_commit: false,
+            commit_x0: 3,
+            staged_collapsed: false,
+            changes_collapsed: false,
+            staged_count: 0,
+            changes_count: 0,
+            rows: Vec::new(),
+            sel: 0,
+            top: 0,
+        }
+    }
+
+    fn rebuild(&mut self, status: &GitStatus) {
+        let mut staged = Vec::new();
+        let mut changes = Vec::new();
+        for (rel, (kind, xy)) in &status.files {
+            if *kind == GitKind::Ignored {
+                continue;
+            }
+            let b = xy.as_bytes();
+            let is_staged = b.first().is_some_and(|&c| c != b' ' && c != b'?');
+            let is_unstaged = *xy == "??" || b.get(1).is_some_and(|&c| c != b' ');
+            if is_staged {
+                staged.push((rel.clone(), *kind, xy.clone()));
+            }
+            if is_unstaged || !is_staged {
+                changes.push((rel.clone(), *kind, xy.clone()));
+            }
+        }
+        staged.sort_by(|a, b| a.0.cmp(&b.0));
+        changes.sort_by(|a, b| a.0.cmp(&b.0));
+        self.staged_count = staged.len();
+        self.changes_count = changes.len();
+
+        let mut rows = Vec::with_capacity(staged.len() + changes.len() + 2);
+        if !staged.is_empty() {
+            rows.push(GitPanelRow::Section {
+                staged: true,
+                count: staged.len(),
+                collapsed: self.staged_collapsed,
+            });
+            if !self.staged_collapsed {
+                for (rel, kind, xy) in staged {
+                    rows.push(GitPanelRow::File { rel, kind, xy, staged: true });
+                }
+            }
+        }
+        rows.push(GitPanelRow::Section {
+            staged: false,
+            count: changes.len(),
+            collapsed: self.changes_collapsed,
+        });
+        if !self.changes_collapsed {
+            for (rel, kind, xy) in changes {
+                rows.push(GitPanelRow::File { rel, kind, xy, staged: false });
+            }
+        }
+        self.rows = rows;
+        if self.sel >= self.rows.len() {
+            self.sel = self.rows.len().saturating_sub(1);
+        }
+        if matches!(self.rows.get(self.sel), Some(GitPanelRow::Section { .. })) {
+            if let Some(first_file) = self
+                .rows
+                .iter()
+                .position(|r| matches!(r, GitPanelRow::File { .. }))
+            {
+                self.sel = first_file;
+            }
+        }
+    }
 }
 
 struct Sidebar {
@@ -220,6 +587,9 @@ struct Sidebar {
     last_git_poll: Instant,
     git_tx: Sender<(PathBuf, Option<String>, bool)>,
     git_rx: Receiver<(PathBuf, Option<String>, bool, GitStatus, Vec<GitRefItem>)>,
+    find: SidebarFind,
+    search: SidebarSearch,
+    git_panel: SidebarGit,
     cwd_rx: Receiver<PathBuf>,
     ipc_rx: Receiver<IpcMsg>,
 }
@@ -315,6 +685,9 @@ impl Sidebar {
             last_git_poll: Instant::now(),
             git_tx: git_req_tx,
             git_rx: git_res_rx,
+            find: SidebarFind::new(),
+            search: SidebarSearch::new(wake_fd),
+            git_panel: SidebarGit::new(),
             cwd_rx,
             ipc_rx,
         };
@@ -349,6 +722,10 @@ impl Sidebar {
         self.sel = 0;
         self.top = 0;
         self.scroll_x = 0;
+        self.search.top_exts.clear();
+        self.search.active_exts.clear();
+        self.search.collapsed_files.clear();
+        self.find.all_files.clear();
         self.rebuild_rows();
         self.request_git_refresh();
     }
@@ -633,6 +1010,50 @@ impl Sidebar {
         }
     }
 
+    fn commit_inline_git(&mut self) {
+        let msg = self.git_panel.commit_msg.as_str().trim().to_string();
+        if msg.is_empty() {
+            self.git_panel.typing_commit = true;
+            self.set_msg("Type a commit message first");
+            return;
+        }
+        if self.git_panel.staged_count == 0 {
+            let _ = run_git_status_msg(&self.root, &["add", "-A"]);
+        }
+        match run_git_status_msg(&self.root, &["commit", "-m", &msg]) {
+            Ok(_) => {
+                self.git_panel.commit_msg.clear();
+                self.git_panel.typing_commit = false;
+                self.set_msg("✓ Committed!");
+            }
+            Err(e) => {
+                self.set_msg(e);
+            }
+        }
+        self.status = GitStatus::load_against(&self.root, self.compare_ref.as_deref(), self.branch_mode);
+        self.git_panel.rebuild(&self.status);
+        self.rebuild_rows();
+        self.request_git_refresh();
+    }
+
+    fn toggle_stage_git_row(&mut self, idx: usize) {
+        let Some(GitPanelRow::File { rel, staged, .. }) = self.git_panel.rows.get(idx).cloned() else {
+            return;
+        };
+        let res = if staged {
+            run_git_status_msg(&self.root, &["reset", "HEAD", "--", &rel])
+        } else {
+            run_git_status_msg(&self.root, &["add", "--", &rel])
+        };
+        if let Err(e) = res {
+            self.set_msg(e);
+        }
+        self.status = GitStatus::load_against(&self.root, self.compare_ref.as_deref(), self.branch_mode);
+        self.git_panel.rebuild(&self.status);
+        self.rebuild_rows();
+        self.request_git_refresh();
+    }
+
     fn toggle_follow(&mut self) {
         self.settings.follow_file = !self.settings.follow_file;
         save_settings(&self.settings);
@@ -698,6 +1119,22 @@ impl Sidebar {
                 self.rebuild_rows();
             }
             SidebarRow::Hint(_) => {}
+        }
+    }
+
+    fn open_file_at_loc(&mut self, path: &Path, line: Option<usize>, col: Option<usize>, focus_editor: bool) {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.active_file = Some(canon);
+        let msg = IpcMsg::Open {
+            path: path.display().to_string(),
+            line,
+            col,
+            mode: None,
+            diff_base: None,
+            focus: focus_editor,
+        };
+        if let Err(e) = self.send_to_editor(msg, focus_editor) {
+            self.set_msg(e);
         }
     }
 
@@ -845,16 +1282,120 @@ impl Sidebar {
 
     fn trigger_action(&mut self, action: BtnAction) {
         match action {
-            BtnAction::Find => self.spawn_cli(&["palette"]),
-            BtnAction::Search => self.spawn_cli(&["grep"]),
-            BtnAction::Git => self.spawn_cli(&["git"]),
+            BtnAction::Find => {
+                self.find.open = !self.find.open;
+                if self.find.open {
+                    self.search.open = false;
+                    self.git_panel.open = false;
+                    self.file_op = None;
+                    let root = self.root.clone();
+                    self.find.reload_files(&root);
+                }
+                self.screen.invalidate();
+            }
+            BtnAction::FindBox => {}
+            BtnAction::FindClose => {
+                self.find.open = false;
+                self.screen.invalidate();
+            }
+            BtnAction::Search => {
+                self.search.open = !self.search.open;
+                if self.search.open {
+                    self.find.open = false;
+                    self.git_panel.open = false;
+                    self.file_op = None;
+                    let root = self.root.clone();
+                    if self.search.top_exts.is_empty() {
+                        self.search.refresh_exts(&root);
+                    }
+                    if !self.search.query.is_empty() && self.search.rows.is_empty() {
+                        self.search.schedule(&root, true);
+                    }
+                }
+                self.screen.invalidate();
+            }
+            BtnAction::SearchBox => {}
+            BtnAction::SearchCase => {
+                self.search.match_case = !self.search.match_case;
+                let root = self.root.clone();
+                self.search.schedule(&root, true);
+            }
+            BtnAction::SearchWord => {
+                self.search.whole_word = !self.search.whole_word;
+                let root = self.root.clone();
+                self.search.schedule(&root, true);
+            }
+            BtnAction::SearchRegex => {
+                self.search.use_regex = !self.search.use_regex;
+                let root = self.root.clone();
+                self.search.schedule(&root, true);
+            }
+            BtnAction::SearchExtAll => {
+                self.search.active_exts.clear();
+                let root = self.root.clone();
+                self.search.schedule(&root, true);
+            }
+            BtnAction::SearchExt(idx) => {
+                if let Some(ext) = self.search.top_exts.get(idx).cloned() {
+                    if !self.search.active_exts.remove(&ext) {
+                        self.search.active_exts.insert(ext);
+                    }
+                    let root = self.root.clone();
+                    self.search.schedule(&root, true);
+                }
+            }
+            BtnAction::SearchClose => {
+                self.search.open = false;
+                self.screen.invalidate();
+            }
+            BtnAction::Git => {
+                self.git_panel.open = !self.git_panel.open;
+                if self.git_panel.open {
+                    self.find.open = false;
+                    self.search.open = false;
+                    self.file_op = None;
+                    self.git_panel.typing_commit = false;
+                    self.git_panel.rebuild(&self.status);
+                    self.request_git_refresh();
+                }
+                self.screen.invalidate();
+            }
+            BtnAction::GitCommitBox => {
+                self.git_panel.typing_commit = true;
+            }
+            BtnAction::GitDoCommit => self.commit_inline_git(),
+            BtnAction::GitStageAll => {
+                match run_git_status_msg(&self.root, &["add", "-A"]) {
+                    Ok(_) => self.set_msg("Staged all changes"),
+                    Err(e) => self.set_msg(e),
+                }
+                self.status = GitStatus::load_against(&self.root, self.compare_ref.as_deref(), self.branch_mode);
+                self.git_panel.rebuild(&self.status);
+                self.rebuild_rows();
+                self.request_git_refresh();
+            }
+            BtnAction::GitFullScreen => self.spawn_cli(&["git"]),
+            BtnAction::GitOpenBrowser => {
+                let msg = IpcMsg::OpenBrowserDiff {
+                    file: None,
+                    base: self.compare_ref.clone(),
+                };
+                match self.send_to_editor(msg, false) {
+                    Ok(()) => self.set_msg("Opening Git diff in browser…"),
+                    Err(e) => self.set_msg(e),
+                }
+            }
+            BtnAction::GitClose => {
+                self.git_panel.open = false;
+                self.git_panel.typing_commit = false;
+                self.screen.invalidate();
+            }
+            BtnAction::GitStageFile(idx) => self.toggle_stage_git_row(idx),
             BtnAction::Split => self.spawn_cli(&["split"]),
             BtnAction::History => self.spawn_cli(&["history"]),
             BtnAction::Terminal => {
-                if self.missing_term {
-                    self.spawn_cli(&["fix"]);
-                } else {
-                    self.spawn_cli(&["term"]);
+                if let Err(e) = self.send_to_editor(IpcMsg::NewTerminal, true) {
+                    self.set_msg(e);
                 }
             }
             BtnAction::Help => self.spawn_cli(&["help"]),
@@ -1171,18 +1712,21 @@ impl Sidebar {
 
         // Row 0: Clean, roomy 1-row top action bar
         let compact = cols < 36;
+        let find_active = self.find.open;
+        let search_active = self.search.open;
+        let git_active = self.git_panel.open;
         let top_items: Vec<(&str, BtnAction, bool, bool)> = if compact {
             vec![
-                ("Find", BtnAction::Find, false, false),
-                ("Search", BtnAction::Search, false, false),
-                ("Git", BtnAction::Git, false, false),
+                ("Find", BtnAction::Find, find_active, false),
+                ("Search", BtnAction::Search, search_active, false),
+                ("Git", BtnAction::Git, git_active, false),
                 ("Split", BtnAction::Split, false, false),
             ]
         } else {
             vec![
-                ("\u{f002} Find", BtnAction::Find, false, false),
-                ("\u{f00e} Search", BtnAction::Search, false, false),
-                ("\u{e725} Git", BtnAction::Git, false, false),
+                ("\u{f002} Find", BtnAction::Find, find_active, false),
+                ("\u{f00e} Search", BtnAction::Search, search_active, false),
+                ("\u{e725} Git", BtnAction::Git, git_active, false),
                 ("◫ Split", BtnAction::Split, false, false),
             ]
         };
@@ -1234,6 +1778,754 @@ impl Sidebar {
                 rb.push(&"─".repeat(cols), Style::new().fg(t.guide_fg).bg(bg));
                 screen_rows.push(rb.finish(bg));
             }
+        }
+
+        // VS Code-style Inline Source Control (Git) panel right inside the left sidebar!
+        if self.git_panel.open {
+            let mut hw_cursor: Option<(usize, usize)> = None;
+            let footer_rows = if rows >= 8 { 2 } else { 0 };
+            let list_start = 5usize;
+            let list_h = rows.saturating_sub(list_start + footer_rows);
+
+            // Row 2: Commit message input box (click or press `c` to type with glowing cursor!)
+            if rows >= 3 {
+                let mut rb = RowBuf::new(3, cols, t.fg, t.bar_bg);
+                let box_bg = if self.git_panel.typing_commit {
+                    t.tab_active_bg
+                } else {
+                    t.pill_bg
+                };
+                rb.push(" ", Style::new().bg(t.bar_bg));
+                let bx0 = rb.used;
+                rb.push(
+                    " \u{e725} ",
+                    Style::new()
+                        .fg(if self.git_panel.typing_commit { t.accent } else { t.dim_fg })
+                        .bg(box_bg)
+                        .bold(),
+                );
+                self.git_panel.commit_x0 = rb.used;
+                let inner_w = cols.saturating_sub(self.git_panel.commit_x0 + 2).max(4);
+                self.git_panel.commit_msg.render(
+                    &mut rb,
+                    inner_w,
+                    self.git_panel.typing_commit,
+                    "Commit message (c)…",
+                    Style::new().fg(t.heading_fg).bg(box_bg).bold(),
+                    Style::new().fg(t.dim_fg).bg(box_bg),
+                    Style::new().fg(t.accent_fg).bg(t.accent).bold(),
+                    Style::new().fg(t.heading_fg).bg(t.sel_bg).bold(),
+                    Style::new().fg(t.accent).bg(box_bg),
+                );
+                let bx1 = cols.saturating_sub(1);
+                if rb.used < bx1 {
+                    rb.push(&" ".repeat(bx1 - rb.used), Style::new().bg(box_bg));
+                }
+                new_hits.push(HitBox {
+                    row: 2,
+                    x0: bx0,
+                    x1: bx1,
+                    action: BtnAction::GitCommitBox,
+                });
+                if self.git_panel.typing_commit {
+                    let cx = (self.git_panel.commit_x0
+                        + self.git_panel.commit_msg.cursor_screen_offset(inner_w))
+                        .min(cols.saturating_sub(2));
+                    hw_cursor = Some((2, cx));
+                }
+                screen_rows.push(rb.finish(t.bar_bg));
+            }
+
+            // Row 3: Action pills (`Commit`, `+All`, `⤢ Full`, `↗ Web`, `×`)
+            if rows >= 4 {
+                let mut rb = RowBuf::new(4, cols, t.fg, t.bar_bg);
+                rb.push(" ", Style::new().bg(t.bar_bg));
+                let has_msg = !self.git_panel.commit_msg.as_str().trim().is_empty();
+                let full_lbl = if cols >= 38 { " ⤢ Full " } else { " ⤢ " };
+                let web_lbl = if cols >= 36 { " ↗ Web " } else { " ↗ " };
+                let pills = [
+                    (" Commit ", BtnAction::GitDoCommit, has_msg),
+                    (" +All ", BtnAction::GitStageAll, false),
+                    (full_lbl, BtnAction::GitFullScreen, false),
+                    (web_lbl, BtnAction::GitOpenBrowser, false),
+                ];
+                for (lbl, act, active) in pills {
+                    if rb.used + str_width(lbl) + 4 > cols {
+                        break;
+                    }
+                    let x0 = rb.used;
+                    let st = if active {
+                        Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                    } else {
+                        Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                    };
+                    rb.push(lbl, st);
+                    new_hits.push(HitBox { row: 3, x0, x1: rb.used, action: act });
+                    rb.push(" ", Style::new().bg(t.bar_bg));
+                }
+                if cols > rb.used + 4 {
+                    rb.push(&" ".repeat(cols - rb.used - 4), Style::new().bg(t.bar_bg));
+                }
+                if rb.used + 3 <= cols {
+                    let cx0 = rb.used;
+                    rb.push(" × ", Style::new().fg(t.muted_fg).bg(t.pill_bg));
+                    new_hits.push(HitBox {
+                        row: 3,
+                        x0: cx0,
+                        x1: rb.used,
+                        action: BtnAction::GitClose,
+                    });
+                }
+                screen_rows.push(rb.finish(t.bar_bg));
+            }
+
+            // Row 4: Branch summary + hairline
+            if rows >= 5 {
+                let mut rb = RowBuf::new(5, cols, t.guide_fg, bg);
+                let br = if self.status.branch.is_empty() {
+                    "not a git repo".to_string()
+                } else {
+                    format!(
+                        " ⎇ {} · {} ",
+                        truncate(&self.status.branch, cols.saturating_sub(14).max(6)),
+                        self.git_panel.staged_count + self.git_panel.changes_count
+                    )
+                };
+                if cols > str_width(&br) + 2 {
+                    rb.push(&br, Style::new().fg(t.dim_fg).bg(bg));
+                    rb.push(&"─".repeat(cols - rb.used), Style::new().fg(t.guide_fg).bg(bg));
+                } else {
+                    rb.push(&"─".repeat(cols), Style::new().fg(t.guide_fg).bg(bg));
+                }
+                screen_rows.push(rb.finish(bg));
+            }
+
+            // Rows 5..: Collapsible STAGED / CHANGES file list (click or Enter -> Git Diff in editor!)
+            let total_gr = self.git_panel.rows.len();
+            if self.git_panel.sel < self.git_panel.top {
+                self.git_panel.top = self.git_panel.sel;
+            } else if list_h > 0 && self.git_panel.sel >= self.git_panel.top + list_h {
+                self.git_panel.top = self.git_panel.sel + 1 - list_h;
+            }
+            let content_cols = cols.saturating_sub(1).max(1);
+            let thumb_h = if total_gr <= list_h {
+                0
+            } else {
+                ((list_h * list_h) / total_gr).clamp(1, list_h)
+            };
+            let thumb_y = if total_gr <= list_h || list_h <= thumb_h {
+                0
+            } else {
+                (self.git_panel.top * (list_h - thumb_h)) / (total_gr - list_h).max(1)
+            };
+
+            for i in 0..list_h {
+                let srow = list_start + i;
+                let idx = self.git_panel.top + i;
+                let mut rb = RowBuf::new(srow + 1, cols, t.fg, bg);
+                let mut row_bg = bg;
+                if self.git_panel.staged_count == 0 && self.git_panel.changes_count == 0 {
+                    if i == 1 {
+                        rb.push(
+                            &truncate("  Working tree clean ✓", content_cols),
+                            Style::new().fg(t.saved_fg).bg(bg),
+                        );
+                    }
+                } else if let Some(gr) = self.git_panel.rows.get(idx) {
+                    let is_sel = idx == self.git_panel.sel && !self.git_panel.typing_commit;
+                    let is_hov = self.hover_row == Some(srow);
+                    match gr {
+                        GitPanelRow::Section {
+                            staged,
+                            count,
+                            collapsed,
+                        } => {
+                            row_bg = if is_sel { t.row_sel_bg } else { t.bar_bg };
+                            let arrow = if *collapsed { " ▸ " } else { " ▾ " };
+                            let title = if *staged {
+                                format!("STAGED ({count})")
+                            } else {
+                                format!("CHANGES ({count})")
+                            };
+                            rb.push(arrow, Style::new().fg(t.accent).bg(row_bg).bold());
+                            rb.push(
+                                &truncate(&title, content_cols.saturating_sub(4)),
+                                Style::new().fg(t.heading_fg).bg(row_bg).bold(),
+                            );
+                        }
+                        GitPanelRow::File {
+                            rel,
+                            kind,
+                            xy,
+                            staged,
+                        } => {
+                            row_bg = if is_sel {
+                                t.row_sel_bg
+                            } else if is_hov {
+                                t.hover_bg
+                            } else {
+                                bg
+                            };
+                            let fname = rel.rsplit('/').next().unwrap_or(rel);
+                            let (glyph, irgb) = icon_for(fname, false, false, t.light);
+                            let gcol = self.git_color(*kind);
+                            let tag = xy.trim();
+                            let stage_w = 4usize;
+                            rb.push(
+                                if is_sel { "▎" } else { " " },
+                                Style::new().fg(t.accent).bg(row_bg),
+                            );
+                            rb.push(&format!("{tag:>2} "), Style::new().fg(gcol).bg(row_bg).bold());
+                            rb.push(glyph, Style::new().fg(irgb).bg(row_bg));
+                            rb.push(" ", Style::new().bg(row_bg));
+                            let cap = content_cols.saturating_sub(rb.used + stage_w + 1);
+                            rb.push(
+                                &truncate(fname, cap),
+                                Style::new()
+                                    .fg(if is_sel { t.heading_fg } else { gcol })
+                                    .bg(row_bg)
+                                    .bold(),
+                            );
+                            if content_cols > stage_w {
+                                let pad_to = content_cols - stage_w;
+                                if rb.used < pad_to {
+                                    rb.push(&" ".repeat(pad_to - rb.used), Style::new().bg(row_bg));
+                                }
+                                let sx0 = rb.used;
+                                let btn_lbl = if *staged { " - " } else { " + " };
+                                rb.push(btn_lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+                                new_hits.push(HitBox {
+                                    row: srow,
+                                    x0: sx0,
+                                    x1: rb.used,
+                                    action: BtnAction::GitStageFile(idx),
+                                });
+                            }
+                        }
+                    }
+                }
+                if cols > 1 {
+                    let pad = cols - 1;
+                    if rb.used < pad {
+                        rb.push(&" ".repeat(pad - rb.used), Style::new().bg(row_bg));
+                    }
+                    let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
+                    rb.push(
+                        if on_thumb { "┃" } else { " " },
+                        Style::new().fg(t.thumb_fg).bg(bg),
+                    );
+                }
+                screen_rows.push(rb.finish(bg));
+            }
+
+            if footer_rows == 2 {
+                let sep_row = rows - 2;
+                let mut rb = RowBuf::new(sep_row + 1, cols, t.guide_fg, bg);
+                rb.push(&"─".repeat(cols), Style::new().fg(t.guide_fg).bg(bg));
+                screen_rows.push(rb.finish(bg));
+                let shell_label = if self.missing_term { "Restore Shell" } else { "+ Shell" };
+                let bot_items: Vec<(&str, BtnAction, bool, bool)> = if compact {
+                    vec![
+                        ("+ New", BtnAction::NewMenu, false, false),
+                        ("Hist", BtnAction::History, false, false),
+                        (shell_label, BtnAction::Terminal, false, self.missing_term),
+                        ("Help", BtnAction::Help, false, false),
+                    ]
+                } else {
+                    vec![
+                        ("+ New", BtnAction::NewMenu, false, false),
+                        ("History", BtnAction::History, false, false),
+                        (shell_label, BtnAction::Terminal, false, self.missing_term),
+                        ("Help", BtnAction::Help, false, false),
+                    ]
+                };
+                screen_rows.push(draw_pills(rows - 1, &bot_items, t.bar_bg, &mut new_hits));
+            }
+
+            self.hits = new_hits;
+            let diff_frame = self.screen.diff(cols, screen_rows);
+            let mut packet = String::with_capacity(diff_frame.len() + 32);
+            packet.push_str(&diff_frame);
+            if let Some((cy, cx)) = hw_cursor {
+                packet.push_str(&format!("\x1b[{};{}H\x1b[5 q\x1b[?25h", cy + 1, cx + 1));
+            } else {
+                packet.push_str("\x1b[?25l");
+            }
+            let _ = term.write_all(&packet);
+            return;
+        }
+
+        // Inline Fuzzy File Finder right inside the left sidebar!
+        if self.find.open {
+            let mut hw_cursor: Option<(usize, usize)> = None;
+            let footer_rows = if rows >= 7 { 2 } else { 0 };
+            let list_start = 4usize;
+            let list_h = rows.saturating_sub(list_start + footer_rows);
+
+            // Row 2: Accented Find input box with glowing hardware cursor + close ×
+            if rows >= 3 {
+                let mut rb = RowBuf::new(3, cols, t.fg, t.bar_bg);
+                let box_bg = t.tab_active_bg;
+                rb.push(" ", Style::new().bg(t.bar_bg));
+                let bx0 = rb.used;
+                rb.push(" \u{f002} ", Style::new().fg(t.accent).bg(box_bg).bold());
+                self.find.input_x0 = rb.used;
+                let close_reserve = 5usize;
+                let inner_w = cols.saturating_sub(self.find.input_x0 + close_reserve).max(4);
+                self.find.query.render(
+                    &mut rb,
+                    inner_w,
+                    true,
+                    "Find file (name:line)…",
+                    Style::new().fg(t.heading_fg).bg(box_bg).bold(),
+                    Style::new().fg(t.dim_fg).bg(box_bg),
+                    Style::new().fg(t.accent_fg).bg(t.accent).bold(),
+                    Style::new().fg(t.heading_fg).bg(t.sel_bg).bold(),
+                    Style::new().fg(t.accent).bg(box_bg),
+                );
+                let bx1 = cols.saturating_sub(close_reserve);
+                if rb.used < bx1 {
+                    rb.push(&" ".repeat(bx1 - rb.used), Style::new().bg(box_bg));
+                }
+                new_hits.push(HitBox {
+                    row: 2,
+                    x0: bx0,
+                    x1: bx1,
+                    action: BtnAction::FindBox,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+                if rb.used + 3 <= cols {
+                    let cx0 = rb.used;
+                    rb.push(" × ", Style::new().fg(t.muted_fg).bg(t.pill_bg));
+                    new_hits.push(HitBox {
+                        row: 2,
+                        x0: cx0,
+                        x1: rb.used,
+                        action: BtnAction::FindClose,
+                    });
+                }
+                let cx = (self.find.input_x0 + self.find.query.cursor_screen_offset(inner_w))
+                    .min(bx1.saturating_sub(1));
+                hw_cursor = Some((2, cx));
+                screen_rows.push(rb.finish(t.bar_bg));
+            }
+
+            // Row 3: Hairline separator with count
+            if rows >= 4 {
+                let mut rb = RowBuf::new(4, cols, t.guide_fg, bg);
+                let cnt = format!(" {} files ", self.find.results.len());
+                if cols > cnt.len() + 2 {
+                    rb.push(&cnt, Style::new().fg(t.dim_fg).bg(bg));
+                    rb.push(&"─".repeat(cols - rb.used), Style::new().fg(t.guide_fg).bg(bg));
+                } else {
+                    rb.push(&"─".repeat(cols), Style::new().fg(t.guide_fg).bg(bg));
+                }
+                screen_rows.push(rb.finish(bg));
+            }
+
+            // Rows 4..: Fuzzy-matched project files
+            let total_f = self.find.results.len();
+            if self.find.sel < self.find.top {
+                self.find.top = self.find.sel;
+            } else if list_h > 0 && self.find.sel >= self.find.top + list_h {
+                self.find.top = self.find.sel + 1 - list_h;
+            }
+            let content_cols = cols.saturating_sub(1).max(1);
+            let thumb_h = if total_f <= list_h {
+                0
+            } else {
+                ((list_h * list_h) / total_f).clamp(1, list_h)
+            };
+            let thumb_y = if total_f <= list_h || list_h <= thumb_h {
+                0
+            } else {
+                (self.find.top * (list_h - thumb_h)) / (total_f - list_h).max(1)
+            };
+
+            for i in 0..list_h {
+                let srow = list_start + i;
+                let idx = self.find.top + i;
+                let mut rb = RowBuf::new(srow + 1, cols, t.fg, bg);
+                let mut row_bg = bg;
+                if total_f == 0 {
+                    if i == 1 {
+                        rb.push(
+                            &truncate("  No matching files", content_cols),
+                            Style::new().fg(t.dim_fg).bg(bg),
+                        );
+                    }
+                } else if let Some((rel, positions)) = self.find.results.get(idx) {
+                    let is_sel = idx == self.find.sel;
+                    let is_hov = self.hover_row == Some(srow);
+                    row_bg = if is_sel {
+                        t.row_sel_bg
+                    } else if is_hov {
+                        t.hover_bg
+                    } else {
+                        bg
+                    };
+                    let fname = rel.rsplit('/').next().unwrap_or(rel);
+                    let (glyph, irgb) = icon_for(fname, false, false, t.light);
+                    rb.push(
+                        if is_sel { "▎ " } else { "  " },
+                        Style::new().fg(t.accent).bg(row_bg),
+                    );
+                    rb.push(glyph, Style::new().fg(irgb).bg(row_bg));
+                    rb.push(" ", Style::new().bg(row_bg));
+                    let pos_set: HashSet<usize> = positions.iter().copied().collect();
+                    let cap = content_cols.saturating_sub(rb.used + 1);
+                    let mut printed = 0usize;
+                    let mut tmp = [0u8; 4];
+                    for (bi, ch) in rel.char_indices() {
+                        if printed + 1 >= cap {
+                            rb.push("…", Style::new().fg(t.dim_fg).bg(row_bg));
+                            break;
+                        }
+                        let st = if pos_set.contains(&bi) {
+                            Style::new().fg(t.accent).bg(row_bg).bold().underline()
+                        } else if is_sel {
+                            Style::new().fg(t.heading_fg).bg(row_bg).bold()
+                        } else {
+                            Style::new().fg(t.fg).bg(row_bg)
+                        };
+                        rb.push(ch.encode_utf8(&mut tmp), st);
+                        printed += 1;
+                    }
+                }
+                if cols > 1 {
+                    let pad = cols - 1;
+                    if rb.used < pad {
+                        rb.push(&" ".repeat(pad - rb.used), Style::new().bg(row_bg));
+                    }
+                    let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
+                    rb.push(
+                        if on_thumb { "┃" } else { " " },
+                        Style::new().fg(t.thumb_fg).bg(bg),
+                    );
+                }
+                screen_rows.push(rb.finish(bg));
+            }
+
+            if footer_rows == 2 {
+                let sep_row = rows - 2;
+                let mut rb = RowBuf::new(sep_row + 1, cols, t.guide_fg, bg);
+                rb.push(&"─".repeat(cols), Style::new().fg(t.guide_fg).bg(bg));
+                screen_rows.push(rb.finish(bg));
+                let shell_label = if self.missing_term { "Restore Shell" } else { "+ Shell" };
+                let bot_items: Vec<(&str, BtnAction, bool, bool)> = if compact {
+                    vec![
+                        ("+ New", BtnAction::NewMenu, false, false),
+                        ("Hist", BtnAction::History, false, false),
+                        (shell_label, BtnAction::Terminal, false, self.missing_term),
+                        ("Help", BtnAction::Help, false, false),
+                    ]
+                } else {
+                    vec![
+                        ("+ New", BtnAction::NewMenu, false, false),
+                        ("History", BtnAction::History, false, false),
+                        (shell_label, BtnAction::Terminal, false, self.missing_term),
+                        ("Help", BtnAction::Help, false, false),
+                    ]
+                };
+                screen_rows.push(draw_pills(rows - 1, &bot_items, t.bar_bg, &mut new_hits));
+            }
+
+            self.hits = new_hits;
+            let diff_frame = self.screen.diff(cols, screen_rows);
+            let mut packet = String::with_capacity(diff_frame.len() + 32);
+            packet.push_str(&diff_frame);
+            if let Some((cy, cx)) = hw_cursor {
+                packet.push_str(&format!("\x1b[{};{}H\x1b[5 q\x1b[?25h", cy + 1, cx + 1));
+            } else {
+                packet.push_str("\x1b[?25l");
+            }
+            let _ = term.write_all(&packet);
+            return;
+        }
+
+        // VS Code-style Inline Search Panel right inside the left sidebar!
+        if self.search.open {
+            let mut hw_cursor: Option<(usize, usize)> = None;
+            let footer_rows = if rows >= 8 { 2 } else { 0 };
+            let list_start = 6usize;
+            let list_h = rows.saturating_sub(list_start + footer_rows);
+
+            // Row 2: Accented Search input box with real glowing/blinking hardware cursor!
+            if rows >= 3 {
+                let mut rb = RowBuf::new(3, cols, t.fg, t.bar_bg);
+                let box_bg = t.tab_active_bg;
+                rb.push(" ", Style::new().bg(t.bar_bg));
+                let bx0 = rb.used;
+                rb.push(" \u{f00e} ", Style::new().fg(t.accent).bg(box_bg).bold());
+                self.search.input_x0 = rb.used;
+                let inner_w = cols.saturating_sub(self.search.input_x0 + 2).max(4);
+                self.search.query.render(
+                    &mut rb,
+                    inner_w,
+                    true,
+                    "Search project…",
+                    Style::new().fg(t.heading_fg).bg(box_bg).bold(),
+                    Style::new().fg(t.dim_fg).bg(box_bg),
+                    Style::new().fg(t.accent_fg).bg(t.accent).bold(),
+                    Style::new().fg(t.heading_fg).bg(t.sel_bg).bold(),
+                    Style::new().fg(t.accent).bg(box_bg),
+                );
+                let bx1 = cols.saturating_sub(1);
+                if rb.used < bx1 {
+                    rb.push(&" ".repeat(bx1 - rb.used), Style::new().bg(box_bg));
+                }
+                new_hits.push(HitBox {
+                    row: 2,
+                    x0: bx0,
+                    x1: bx1,
+                    action: BtnAction::SearchBox,
+                });
+                let cx = (self.search.input_x0 + self.search.query.cursor_screen_offset(inner_w))
+                    .min(cols.saturating_sub(2));
+                hw_cursor = Some((2, cx));
+                screen_rows.push(rb.finish(t.bar_bg));
+            }
+
+            // Row 3: Option pills (Aa, ab, .*) + match count + close ×
+            if rows >= 4 {
+                let mut rb = RowBuf::new(4, cols, t.fg, t.bar_bg);
+                rb.push(" ", Style::new().bg(t.bar_bg));
+                for (lbl, act, active) in [
+                    (" Aa ", BtnAction::SearchCase, self.search.match_case),
+                    (" ab ", BtnAction::SearchWord, self.search.whole_word),
+                    (" .* ", BtnAction::SearchRegex, self.search.use_regex),
+                ] {
+                    if rb.used + str_width(lbl) + 4 > cols {
+                        break;
+                    }
+                    let x0 = rb.used;
+                    let st = if active {
+                        Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                    } else {
+                        Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                    };
+                    rb.push(lbl, st);
+                    new_hits.push(HitBox { row: 3, x0, x1: rb.used, action: act });
+                    rb.push(" ", Style::new().bg(t.bar_bg));
+                }
+                let cnt = if self.search.searching {
+                    "… ".to_string()
+                } else if self.search.query.is_empty() {
+                    String::new()
+                } else {
+                    format!("{} ", self.search.match_count)
+                };
+                let close_w = 4usize;
+                let right_need = str_width(&cnt) + close_w;
+                if cols > rb.used + right_need {
+                    rb.push(&" ".repeat(cols - rb.used - right_need), Style::new().bg(t.bar_bg));
+                    if !cnt.is_empty() {
+                        rb.push(&cnt, Style::new().fg(t.dim_fg).bg(t.bar_bg));
+                    }
+                }
+                if rb.used + 3 <= cols {
+                    let cx0 = rb.used;
+                    rb.push(" × ", Style::new().fg(t.muted_fg).bg(t.pill_bg));
+                    new_hits.push(HitBox {
+                        row: 3,
+                        x0: cx0,
+                        x1: rb.used,
+                        action: BtnAction::SearchClose,
+                    });
+                }
+                screen_rows.push(rb.finish(t.bar_bg));
+            }
+
+            // Row 4: 1-tap File-Type filter pills (`All`, `.rs`, `.md`, `.html`, …)
+            if rows >= 5 {
+                let mut rb = RowBuf::new(5, cols, t.fg, t.bar_bg);
+                rb.push(" ", Style::new().bg(t.bar_bg));
+                let all_active = self.search.active_exts.is_empty();
+                let ax0 = rb.used;
+                rb.push(
+                    " All ",
+                    if all_active {
+                        Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                    } else {
+                        Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                    },
+                );
+                new_hits.push(HitBox {
+                    row: 4,
+                    x0: ax0,
+                    x1: rb.used,
+                    action: BtnAction::SearchExtAll,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+                for (ei, ext) in self.search.top_exts.iter().enumerate() {
+                    let lbl = format!(" .{ext} ");
+                    if rb.used + str_width(&lbl) + 1 > cols {
+                        break;
+                    }
+                    let active = self.search.active_exts.contains(ext);
+                    let ex0 = rb.used;
+                    rb.push(
+                        &lbl,
+                        if active {
+                            Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                        } else {
+                            Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                        },
+                    );
+                    new_hits.push(HitBox {
+                        row: 4,
+                        x0: ex0,
+                        x1: rb.used,
+                        action: BtnAction::SearchExt(ei),
+                    });
+                    rb.push(" ", Style::new().bg(t.bar_bg));
+                }
+                screen_rows.push(rb.finish(t.bar_bg));
+            }
+
+            // Row 5: Hairline separator
+            if rows >= 6 {
+                let mut rb = RowBuf::new(6, cols, t.guide_fg, bg);
+                rb.push(&"─".repeat(cols), Style::new().fg(t.guide_fg).bg(bg));
+                screen_rows.push(rb.finish(bg));
+            }
+
+            // Rows 6..: Grouped VS Code search results with working ▾/▸ collapse per file!
+            let total_sr = self.search.rows.len();
+            if self.search.sel < self.search.top {
+                self.search.top = self.search.sel;
+            } else if list_h > 0 && self.search.sel >= self.search.top + list_h {
+                self.search.top = self.search.sel + 1 - list_h;
+            }
+            let content_cols = cols.saturating_sub(1).max(1);
+            let thumb_h = if total_sr <= list_h {
+                0
+            } else {
+                ((list_h * list_h) / total_sr).clamp(1, list_h)
+            };
+            let thumb_y = if total_sr <= list_h || list_h <= thumb_h {
+                0
+            } else {
+                (self.search.top * (list_h - thumb_h)) / (total_sr - list_h).max(1)
+            };
+
+            for i in 0..list_h {
+                let srow = list_start + i;
+                let idx = self.search.top + i;
+                let mut rb = RowBuf::new(srow + 1, cols, t.fg, bg);
+                let mut row_bg = bg;
+                if self.search.query.is_empty() {
+                    if i == 1 {
+                        rb.push(
+                            &truncate("  Type to search files…", content_cols),
+                            Style::new().fg(t.dim_fg).bg(bg),
+                        );
+                    } else if i == 2 {
+                        rb.push(
+                            &truncate("  Tap .ext above or in:dir/", content_cols),
+                            Style::new().fg(t.gutter_fg).bg(bg),
+                        );
+                    }
+                } else if total_sr == 0 && !self.search.searching {
+                    if i == 1 {
+                        rb.push(
+                            &truncate("  No matches found", content_cols),
+                            Style::new().fg(t.dim_fg).bg(bg),
+                        );
+                    }
+                } else if let Some(sr) = self.search.rows.get(idx) {
+                    let is_sel = idx == self.search.sel;
+                    let is_hov = self.hover_row == Some(srow);
+                    row_bg = if is_sel {
+                        t.row_sel_bg
+                    } else if is_hov {
+                        t.hover_bg
+                    } else {
+                        bg
+                    };
+                    match sr {
+                        SearchRow::FileHeader {
+                            rel,
+                            count,
+                            collapsed,
+                        } => {
+                            let fname = rel.rsplit('/').next().unwrap_or(rel);
+                            let (glyph, irgb) = icon_for(fname, false, false, t.light);
+                            let badge = format!(" ({count})");
+                            rb.push(
+                                if *collapsed { " ▸ " } else { " ▾ " },
+                                Style::new().fg(t.accent).bg(row_bg).bold(),
+                            );
+                            rb.push(glyph, Style::new().fg(irgb).bg(row_bg));
+                            rb.push(" ", Style::new().bg(row_bg));
+                            let cap = content_cols.saturating_sub(rb.used + badge.len() + 1);
+                            rb.push(
+                                &truncate(rel, cap),
+                                Style::new().fg(t.heading_fg).bg(row_bg).bold(),
+                            );
+                            rb.push(&badge, Style::new().fg(t.dim_fg).bg(row_bg));
+                        }
+                        SearchRow::Match(hit) => {
+                            rb.push(
+                                if is_sel { " ▌" } else { "  " },
+                                Style::new().fg(t.accent).bg(row_bg),
+                            );
+                            let lnum = format!("{}: ", hit.line);
+                            rb.push(&lnum, Style::new().fg(t.gutter_fg).bg(row_bg));
+                            let cap = content_cols.saturating_sub(rb.used + 1);
+                            rb.push(&truncate(&hit.text, cap), Style::new().fg(t.fg).bg(row_bg));
+                        }
+                    }
+                }
+                if cols > 1 {
+                    let pad = cols - 1;
+                    if rb.used < pad {
+                        rb.push(&" ".repeat(pad - rb.used), Style::new().bg(row_bg));
+                    }
+                    let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
+                    rb.push(
+                        if on_thumb { "┃" } else { " " },
+                        Style::new().fg(t.thumb_fg).bg(bg),
+                    );
+                }
+                screen_rows.push(rb.finish(bg));
+            }
+
+            if footer_rows == 2 {
+                let sep_row = rows - 2;
+                let mut rb = RowBuf::new(sep_row + 1, cols, t.guide_fg, bg);
+                rb.push(&"─".repeat(cols), Style::new().fg(t.guide_fg).bg(bg));
+                screen_rows.push(rb.finish(bg));
+                let shell_label = if self.missing_term { "Restore Shell" } else { "+ Shell" };
+                let bot_items: Vec<(&str, BtnAction, bool, bool)> = if compact {
+                    vec![
+                        ("+ New", BtnAction::NewMenu, false, false),
+                        ("Hist", BtnAction::History, false, false),
+                        (shell_label, BtnAction::Terminal, false, self.missing_term),
+                        ("Help", BtnAction::Help, false, false),
+                    ]
+                } else {
+                    vec![
+                        ("+ New", BtnAction::NewMenu, false, false),
+                        ("History", BtnAction::History, false, false),
+                        (shell_label, BtnAction::Terminal, false, self.missing_term),
+                        ("Help", BtnAction::Help, false, false),
+                    ]
+                };
+                screen_rows.push(draw_pills(rows - 1, &bot_items, t.bar_bg, &mut new_hits));
+            }
+
+            self.hits = new_hits;
+            let diff_frame = self.screen.diff(cols, screen_rows);
+            let mut packet = String::with_capacity(diff_frame.len() + 32);
+            packet.push_str(&diff_frame);
+            if let Some((cy, cx)) = hw_cursor {
+                packet.push_str(&format!("\x1b[{};{}H\x1b[5 q\x1b[?25h", cy + 1, cx + 1));
+            } else {
+                packet.push_str("\x1b[?25l");
+            }
+            let _ = term.write_all(&packet);
+            return;
         }
 
         // Accordion viewport
@@ -1634,9 +2926,10 @@ impl Sidebar {
 
         self.hits = new_hits;
         let diff_frame = self.screen.diff(cols, screen_rows);
-        if !diff_frame.is_empty() {
-            let _ = term.write_all(&diff_frame);
-        }
+        let mut packet = String::with_capacity(diff_frame.len() + 16);
+        packet.push_str(&diff_frame);
+        packet.push_str("\x1b[?25l");
+        let _ = term.write_all(&packet);
     }
 
     fn jump_vscroll(&mut self, row: usize, sz: TermSize) {
@@ -1719,6 +3012,18 @@ impl Sidebar {
                 match kind {
                     MouseKind::Move => return (true, false),
                     MouseKind::ScrollUp => {
+                        if self.git_panel.open {
+                            self.git_panel.top = self.git_panel.top.saturating_sub(2);
+                            return (true, true);
+                        }
+                        if self.find.open {
+                            self.find.top = self.find.top.saturating_sub(2);
+                            return (true, true);
+                        }
+                        if self.search.open {
+                            self.search.top = self.search.top.saturating_sub(2);
+                            return (true, true);
+                        }
                         let on_hbar = self.hscroll_layout(sz).is_some_and(|(hr, ..)| row == hr);
                         if mods.shift || on_hbar {
                             self.scroll_by(0, -4, sz);
@@ -1727,6 +3032,27 @@ impl Sidebar {
                         }
                     }
                     MouseKind::ScrollDown => {
+                        if self.git_panel.open {
+                            let footer_rows = if sz.rows >= 8 { 2 } else { 0 };
+                            let list_h = sz.rows.saturating_sub(5 + footer_rows);
+                            let max_top = self.git_panel.rows.len().saturating_sub(list_h);
+                            self.git_panel.top = (self.git_panel.top + 2).min(max_top);
+                            return (true, true);
+                        }
+                        if self.find.open {
+                            let footer_rows = if sz.rows >= 7 { 2 } else { 0 };
+                            let list_h = sz.rows.saturating_sub(4 + footer_rows);
+                            let max_top = self.find.results.len().saturating_sub(list_h);
+                            self.find.top = (self.find.top + 2).min(max_top);
+                            return (true, true);
+                        }
+                        if self.search.open {
+                            let footer_rows = if sz.rows >= 8 { 2 } else { 0 };
+                            let list_h = sz.rows.saturating_sub(6 + footer_rows);
+                            let max_top = self.search.rows.len().saturating_sub(list_h);
+                            self.search.top = (self.search.top + 2).min(max_top);
+                            return (true, true);
+                        }
                         let on_hbar = self.hscroll_layout(sz).is_some_and(|(hr, ..)| row == hr);
                         if mods.shift || on_hbar {
                             self.scroll_by(0, 4, sz);
@@ -1743,7 +3069,92 @@ impl Sidebar {
                             .find(|h| h.row == row && col >= h.x0 && col < h.x1)
                             .cloned()
                         {
+                            if hit.action == BtnAction::GitCommitBox {
+                                self.git_panel.typing_commit = true;
+                                let rel = col.saturating_sub(self.git_panel.commit_x0);
+                                self.git_panel.commit_msg.click(rel, mods.shift);
+                                return (true, true);
+                            }
+                            if hit.action == BtnAction::FindBox {
+                                let rel = col.saturating_sub(self.find.input_x0);
+                                self.find.query.click(rel, mods.shift);
+                                return (true, true);
+                            }
+                            if hit.action == BtnAction::SearchBox {
+                                let rel = col.saturating_sub(self.search.input_x0);
+                                self.search.query.click(rel, mods.shift);
+                                return (true, true);
+                            }
                             self.trigger_action(hit.action);
+                            return (true, true);
+                        }
+                        if self.git_panel.open {
+                            self.git_panel.typing_commit = false;
+                            let footer_rows = if sz.rows >= 8 { 2 } else { 0 };
+                            let list_start = 5usize;
+                            let list_h = sz.rows.saturating_sub(list_start + footer_rows);
+                            if row >= list_start && row < list_start + list_h {
+                                let idx = self.git_panel.top + (row - list_start);
+                                if let Some(gr) = self.git_panel.rows.get(idx).cloned() {
+                                    self.git_panel.sel = idx;
+                                    match gr {
+                                        GitPanelRow::Section { staged, .. } => {
+                                            if staged {
+                                                self.git_panel.staged_collapsed = !self.git_panel.staged_collapsed;
+                                            } else {
+                                                self.git_panel.changes_collapsed = !self.git_panel.changes_collapsed;
+                                            }
+                                            self.git_panel.rebuild(&self.status);
+                                        }
+                                        GitPanelRow::File { rel, .. } => {
+                                            let path = self.root.join(&rel);
+                                            self.open_file_in_editor(&path, true, true);
+                                        }
+                                    }
+                                }
+                            }
+                            return (true, true);
+                        }
+                        if self.find.open {
+                            let footer_rows = if sz.rows >= 7 { 2 } else { 0 };
+                            let list_start = 4usize;
+                            let list_h = sz.rows.saturating_sub(list_start + footer_rows);
+                            if row >= list_start && row < list_start + list_h {
+                                let idx = self.find.top + (row - list_start);
+                                if let Some((rel, _)) = self.find.results.get(idx).cloned() {
+                                    let (_, q_line, q_col) = parse_query(self.find.query.as_str());
+                                    let target = self.root.join(&rel);
+                                    self.find.open = false;
+                                    self.screen.invalidate();
+                                    self.open_file_at_loc(&target, q_line, q_col, true);
+                                }
+                            }
+                            return (true, true);
+                        }
+                        if self.search.open {
+                            let footer_rows = if sz.rows >= 8 { 2 } else { 0 };
+                            let list_start = 6usize;
+                            let list_h = sz.rows.saturating_sub(list_start + footer_rows);
+                            if row >= list_start && row < list_start + list_h {
+                                let idx = self.search.top + (row - list_start);
+                                if let Some(sr) = self.search.rows.get(idx).cloned() {
+                                    self.search.sel = idx;
+                                    match sr {
+                                        SearchRow::Match(hit) => {
+                                            self.open_file_at_loc(
+                                                &hit.abs_path,
+                                                Some(hit.line),
+                                                Some(hit.col),
+                                                true,
+                                            );
+                                        }
+                                        SearchRow::FileHeader { rel, .. } => {
+                                            // Clicking a file header toggles ▾/▸ collapse just like VS Code!
+                                            self.search.toggle_collapse(&rel);
+                                        }
+                                    }
+                                }
+                            }
                             return (true, true);
                         }
                         if let Some((hrow, track_x0, track_x1, _, max_x)) = self.hscroll_layout(sz) {
@@ -1805,6 +3216,23 @@ impl Sidebar {
                 }
             }
             Event::Paste(text) => {
+                if self.git_panel.open && self.git_panel.typing_commit {
+                    self.git_panel.commit_msg.insert_str(&text);
+                    return (true, true);
+                }
+                if self.find.open {
+                    if self.find.query.insert_str(&text) {
+                        self.find.filter();
+                    }
+                    return (true, true);
+                }
+                if self.search.open {
+                    if self.search.query.insert_str(&text) {
+                        let root = self.root.clone();
+                        self.search.schedule(&root, false);
+                    }
+                    return (true, true);
+                }
                 if let Some(op) = self.file_op.as_mut() {
                     let clean = text.replace(['\r', '\n'], "");
                     match op {
@@ -1818,6 +3246,158 @@ impl Sidebar {
             Event::Key(key, mods) => {
                 if mods.ctrl && key == Key::Char('c') {
                     return (false, false);
+                }
+                if self.git_panel.open {
+                    if self.git_panel.typing_commit {
+                        match key {
+                            Key::Esc | Key::Down => {
+                                self.git_panel.typing_commit = false;
+                                return (true, true);
+                            }
+                            Key::Enter => {
+                                self.commit_inline_git();
+                                return (true, true);
+                            }
+                            _ => {
+                                let (handled, changed) = self.git_panel.commit_msg.handle_key(key, mods);
+                                return (true, handled || changed);
+                            }
+                        }
+                    }
+                    match key {
+                        Key::Esc => {
+                            self.git_panel.open = false;
+                            self.screen.invalidate();
+                            return (true, true);
+                        }
+                        Key::Char('c') if mods.none() => {
+                            self.git_panel.typing_commit = true;
+                            return (true, true);
+                        }
+                        Key::Char('f') if mods.none() => {
+                            self.trigger_action(BtnAction::GitFullScreen);
+                            return (true, true);
+                        }
+                        Key::Down | Key::Char('j') if mods.none() => {
+                            if !self.git_panel.rows.is_empty() {
+                                self.git_panel.sel =
+                                    (self.git_panel.sel + 1).min(self.git_panel.rows.len() - 1);
+                            }
+                            return (true, true);
+                        }
+                        Key::Up | Key::Char('k') if mods.none() => {
+                            self.git_panel.sel = self.git_panel.sel.saturating_sub(1);
+                            return (true, true);
+                        }
+                        Key::Char(' ') => {
+                            self.toggle_stage_git_row(self.git_panel.sel);
+                            return (true, true);
+                        }
+                        Key::Enter => {
+                            if let Some(gr) = self.git_panel.rows.get(self.git_panel.sel).cloned() {
+                                match gr {
+                                    GitPanelRow::Section { staged, .. } => {
+                                        if staged {
+                                            self.git_panel.staged_collapsed = !self.git_panel.staged_collapsed;
+                                        } else {
+                                            self.git_panel.changes_collapsed = !self.git_panel.changes_collapsed;
+                                        }
+                                        self.git_panel.rebuild(&self.status);
+                                    }
+                                    GitPanelRow::File { rel, .. } => {
+                                        let path = self.root.join(&rel);
+                                        self.open_file_in_editor(&path, true, true);
+                                    }
+                                }
+                            }
+                            return (true, true);
+                        }
+                        _ => return (true, false),
+                    }
+                }
+                if self.find.open {
+                    match key {
+                        Key::Esc => {
+                            self.find.open = false;
+                            self.screen.invalidate();
+                            return (true, true);
+                        }
+                        Key::Down => {
+                            if !self.find.results.is_empty() {
+                                self.find.sel = (self.find.sel + 1).min(self.find.results.len() - 1);
+                            }
+                            return (true, true);
+                        }
+                        Key::Up => {
+                            self.find.sel = self.find.sel.saturating_sub(1);
+                            return (true, true);
+                        }
+                        Key::Enter => {
+                            if let Some((rel, _)) = self.find.results.get(self.find.sel).cloned() {
+                                let (_, q_line, q_col) = parse_query(self.find.query.as_str());
+                                let target = self.root.join(&rel);
+                                self.find.open = false;
+                                self.screen.invalidate();
+                                self.open_file_at_loc(&target, q_line, q_col, true);
+                            }
+                            return (true, true);
+                        }
+                        _ => {
+                            let (handled, changed) = self.find.query.handle_key(key, mods);
+                            if changed {
+                                self.find.filter();
+                            }
+                            return (true, handled || changed);
+                        }
+                    }
+                }
+                if self.search.open {
+                    match key {
+                        Key::Esc => {
+                            self.search.open = false;
+                            self.screen.invalidate();
+                            return (true, true);
+                        }
+                        Key::Down => {
+                            if !self.search.rows.is_empty() {
+                                self.search.sel = (self.search.sel + 1).min(self.search.rows.len() - 1);
+                            }
+                            return (true, true);
+                        }
+                        Key::Up => {
+                            self.search.sel = self.search.sel.saturating_sub(1);
+                            return (true, true);
+                        }
+                        Key::Enter => {
+                            if let Some(sr) = self.search.rows.get(self.search.sel).cloned() {
+                                match sr {
+                                    SearchRow::Match(hit) => {
+                                        self.open_file_at_loc(
+                                            &hit.abs_path,
+                                            Some(hit.line),
+                                            Some(hit.col),
+                                            true,
+                                        );
+                                    }
+                                    SearchRow::FileHeader { rel, .. } => {
+                                        self.search.toggle_collapse(&rel);
+                                    }
+                                }
+                            } else if !self.search.query.is_empty() {
+                                let root = self.root.clone();
+                                self.search.schedule(&root, true);
+                            }
+                            return (true, true);
+                        }
+                        _ => {
+                            let (handled, changed) = self.search.query.handle_key(key, mods);
+                            if changed {
+                                let root = self.root.clone();
+                                self.search.schedule(&root, false);
+                            }
+                            return (true, handled || changed);
+                        }
+                    }
                 }
                 if let Some(op) = self.file_op.as_mut() {
                     match op {
@@ -2117,8 +3697,16 @@ pub fn run_sidebar(
         }
         let fl = libc::fcntl(pipe_fds[0], libc::F_GETFL);
         libc::fcntl(pipe_fds[0], libc::F_SETFL, fl | libc::O_NONBLOCK);
+        let fd0 = libc::fcntl(pipe_fds[0], libc::F_GETFD);
+        if fd0 >= 0 {
+            libc::fcntl(pipe_fds[0], libc::F_SETFD, fd0 | libc::FD_CLOEXEC);
+        }
         let flw = libc::fcntl(pipe_fds[1], libc::F_GETFL);
         libc::fcntl(pipe_fds[1], libc::F_SETFL, flw | libc::O_NONBLOCK);
+        let fd1 = libc::fcntl(pipe_fds[1], libc::F_GETFD);
+        if fd1 >= 0 {
+            libc::fcntl(pipe_fds[1], libc::F_SETFD, fd1 | libc::FD_CLOEXEC);
+        }
     }
 
     let (ipc_tx, ipc_rx) = mpsc::channel::<IpcMsg>();
@@ -2137,8 +3725,8 @@ pub fn run_sidebar(
         None
     };
 
-    // Disable 1003h all-motion tracking (click/drag/wheel only) for zero idle PTY traffic.
-    let term = RawTerminal::enter(false, false)?;
+    // Enable Kitty keyboard protocol; disable 1003h all-motion tracking for zero idle PTY traffic.
+    let term = RawTerminal::enter(true, false)?;
     let mut sz = TermSize::query(libc::STDIN_FILENO);
     let mut sb = Sidebar::new(root, follow_term, ipc_rx, pipe_fds[1]);
     if open_find {
@@ -2162,8 +3750,23 @@ pub fn run_sidebar(
                 sb.commits = cmts;
                 if changed {
                     sb.rebuild_rows();
+                    if sb.git_panel.open {
+                        sb.git_panel.rebuild(&sb.status);
+                    }
                     dirty = true;
                 }
+            }
+        }
+        while let Ok((seq, hits)) = sb.search.rx.try_recv() {
+            if sb.search.apply_hits(seq, hits) {
+                dirty = true;
+            }
+        }
+        if let Some(when) = sb.search.pending_at {
+            if Instant::now() >= when {
+                let root = sb.root.clone();
+                sb.search.fire(&root);
+                dirty = true;
             }
         }
         while let Ok(new_root) = sb.cwd_rx.try_recv() {
@@ -2247,7 +3850,15 @@ pub fn run_sidebar(
                 revents: 0,
             },
         ];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 250) };
+        let pending_esc = input_buf.as_slice() == b"\x1b";
+        let poll_ms = if pending_esc {
+            30
+        } else if sb.search.pending_at.is_some() {
+            40
+        } else {
+            250
+        };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, poll_ms) };
         if rc > 0 {
             if (fds[1].revents & libc::POLLIN) != 0 {
                 let mut sink = [0u8; 64];
@@ -2313,17 +3924,75 @@ pub fn run_sidebar(
                     }
                 }
                 if scroll_v != 0 || scroll_h != 0 {
-                    let prev = (sb.top, sb.scroll_x);
-                    let dy = if scroll_v.abs() == 1 {
-                        scroll_v * 2
+                    if sb.git_panel.open {
+                        let footer_rows = if sz.rows >= 8 { 2 } else { 0 };
+                        let list_h = sz.rows.saturating_sub(5 + footer_rows);
+                        let max_top = sb.git_panel.rows.len().saturating_sub(list_h);
+                        let prev = sb.git_panel.top;
+                        if scroll_v < 0 {
+                            sb.git_panel.top = sb.git_panel.top.saturating_sub((-scroll_v as usize) * 2);
+                        } else {
+                            sb.git_panel.top = (sb.git_panel.top + (scroll_v as usize) * 2).min(max_top);
+                        }
+                        if sb.git_panel.top != prev {
+                            dirty = true;
+                        }
+                    } else if sb.find.open {
+                        let footer_rows = if sz.rows >= 7 { 2 } else { 0 };
+                        let list_h = sz.rows.saturating_sub(4 + footer_rows);
+                        let max_top = sb.find.results.len().saturating_sub(list_h);
+                        let prev = sb.find.top;
+                        if scroll_v < 0 {
+                            sb.find.top = sb.find.top.saturating_sub((-scroll_v as usize) * 2);
+                        } else {
+                            sb.find.top = (sb.find.top + (scroll_v as usize) * 2).min(max_top);
+                        }
+                        if sb.find.top != prev {
+                            dirty = true;
+                        }
+                    } else if sb.search.open {
+                        let footer_rows = if sz.rows >= 8 { 2 } else { 0 };
+                        let list_h = sz.rows.saturating_sub(6 + footer_rows);
+                        let max_top = sb.search.rows.len().saturating_sub(list_h);
+                        let prev = sb.search.top;
+                        if scroll_v < 0 {
+                            sb.search.top = sb.search.top.saturating_sub((-scroll_v as usize) * 2);
+                        } else {
+                            sb.search.top = (sb.search.top + (scroll_v as usize) * 2).min(max_top);
+                        }
+                        if sb.search.top != prev {
+                            dirty = true;
+                        }
                     } else {
-                        scroll_v * 3
-                    };
-                    sb.scroll_by(dy, scroll_h * 4, sz);
-                    if (sb.top, sb.scroll_x) != prev {
-                        dirty = true;
+                        let prev = (sb.top, sb.scroll_x);
+                        let dy = if scroll_v.abs() == 1 {
+                            scroll_v * 2
+                        } else {
+                            scroll_v * 3
+                        };
+                        sb.scroll_by(dy, scroll_h * 4, sz);
+                        if (sb.top, sb.scroll_x) != prev {
+                            dirty = true;
+                        }
                     }
                 }
+            }
+        }
+        if input_buf.as_slice() == b"\x1b" && last_input_at.elapsed() >= Duration::from_millis(25) {
+            input_buf.clear();
+            let (keep, changed) = sb.handle_event(Event::Key(Key::Esc, Modifiers::default()), sz);
+            if !keep {
+                if let Some(p) = sock_path {
+                    let _ = fs::remove_file(p);
+                }
+                unsafe {
+                    libc::close(pipe_fds[0]);
+                    libc::close(pipe_fds[1]);
+                }
+                return Ok(());
+            }
+            if changed {
+                dirty = true;
             }
         }
     }

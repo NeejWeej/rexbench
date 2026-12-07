@@ -37,6 +37,14 @@ pub struct BlockInfo {
     pub layer_state: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct SessionBlock {
+    pub block_id: String,
+    pub placement: String,
+    pub window_id: Option<String>,
+    pub owner: Option<String>,
+}
+
 /// Resolve the `rex` CLI executable across `REXBENCH_REX_BIN`, `PATH`,
 /// macOS `Rex Server.app` / `Rex.app` bundles, and common Homebrew/user dirs.
 fn resolve_rex_bin() -> PathBuf {
@@ -367,7 +375,20 @@ pub fn new_float(
         }
     })
     .to_string();
-    run_rex_json(&["api", "call", "session.new_layer", "-"], Some(&payload)).is_some()
+    let v = run_rex_json(&["api", "call", "session.new_layer", "-"], Some(&payload));
+    if let Some(ref val) = v {
+        if let Some(bid) = val
+            .get("block_ids")
+            .and_then(|a| a.as_array())
+            .and_then(|a| a.first())
+            .and_then(|s| s.as_str())
+        {
+            focus_block(bid);
+        }
+        true
+    } else {
+        false
+    }
 }
 
 pub fn set_layer_state(session_id: &str, layer_id: &str, state: &str) {
@@ -399,6 +420,7 @@ pub fn toggle_float(
         {
             if b.layer_state == "minimized" {
                 set_layer_state(session_id, &b.layer_id, "normal");
+                focus_block(&b.block_id);
             } else {
                 set_layer_state(session_id, &b.layer_id, "minimized");
             }
@@ -541,4 +563,187 @@ pub fn set_mac_sidebar_swipe(session_id: &str, value: &str) -> bool {
         }
     }
     updated
+}
+
+/// List every block in `session_id`, including detached blocks.
+pub fn list_session_blocks(session_id: &str) -> Option<Vec<SessionBlock>> {
+    let payload = json!({ "session_id": session_id }).to_string();
+    let v = run_rex_json(&["api", "call", "session.list_blocks", &payload], None)?;
+    let arr = v.get("blocks")?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for b in arr {
+        let Some(block_id) = b.get("block_id").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        out.push(SessionBlock {
+            block_id: block_id.to_string(),
+            placement: b
+                .get("placement")
+                .and_then(|s| s.as_str())
+                .unwrap_or("detached")
+                .to_string(),
+            window_id: b
+                .get("window_id")
+                .and_then(|s| s.as_str())
+                .map(String::from),
+            owner: b
+                .get("owner")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        });
+    }
+    Some(out)
+}
+
+/// Pick the best connected Rex app client for `rex open` so multi-device setups
+/// (e.g. macOS + iPad both attached to the same session) never fail as ambiguous,
+/// always preferring whichever device currently owns/is viewing this tab.
+pub fn resolve_open_client(
+    session_id: Option<&str>,
+    window_id: Option<&str>,
+    block_id: Option<&str>,
+) -> Option<String> {
+    if let Ok(explicit) = std::env::var("REX_CLIENT") {
+        if !explicit.is_empty() {
+            return Some(explicit);
+        }
+    }
+    let list = run_rex_json(&["api", "call", "client.list", "{}"], None)?;
+    let clients = list.get("clients")?.as_array()?;
+
+    let mut apps: Vec<(String, String, bool)> = Vec::new();
+    for c in clients {
+        if c.get("connection_state").and_then(|s| s.as_str()) != Some("connected") {
+            continue;
+        }
+        let info = c.get("info");
+        if info.and_then(|i| i.get("kind")).and_then(|s| s.as_str()) != Some("app") {
+            continue;
+        }
+        let Some(cid) = c.get("client_id").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let connected_at = c
+            .get("connected_at")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let attached = session_id.is_some_and(|sid| {
+            c.get("session_ids")
+                .and_then(|a| a.as_array())
+                .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some(sid)))
+        });
+        apps.push((cid.to_string(), connected_at, attached));
+    }
+
+    if apps.is_empty() {
+        return None;
+    }
+
+    // 1. Prefer the app client that currently owns this block, or another placed block in this tab.
+    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+        if let Some(blocks) = list_session_blocks(sid) {
+            if let Some(bid) = block_id.filter(|s| !s.is_empty()) {
+                if let Some(owner) = blocks
+                    .iter()
+                    .find(|b| b.block_id == bid)
+                    .and_then(|b| b.owner.as_deref())
+                {
+                    if apps.iter().any(|(cid, _, _)| cid == owner) {
+                        return Some(owner.to_string());
+                    }
+                }
+            }
+            if let Some(wid) = window_id.filter(|s| !s.is_empty()) {
+                if let Some(owner) = blocks
+                    .iter()
+                    .find(|b| b.placement == "placed" && b.window_id.as_deref() == Some(wid))
+                    .and_then(|b| b.owner.as_deref())
+                {
+                    if apps.iter().any(|(cid, _, _)| cid == owner) {
+                        return Some(owner.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Otherwise prefer the most recently connected app client attached to this session
+    //    (e.g. if you switched from MacBook to iPad), falling back to most recent app client.
+    apps.sort_by(|a, b| b.1.cmp(&a.1));
+    apps.iter()
+        .find(|(_, _, att)| *att)
+        .or_else(|| apps.first())
+        .map(|(cid, _, _)| cid.clone())
+}
+
+/// Open an HTTP(S) URL on the user's Rex client machine via `rex open`.
+/// Resolves an unambiguous `-C <client>` when multiple Rex apps (e.g. Mac + iPad) are connected.
+/// For localhost URLs, Rex automatically forwards the port to remote clients (e.g. macOS/iPad).
+pub fn open_url(
+    url: &str,
+    session_id: Option<&str>,
+    window_id: Option<&str>,
+    block_id: Option<&str>,
+) -> Result<(), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://"))
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("invalid URL".into());
+    }
+    let client_id = resolve_open_client(session_id, window_id, block_id);
+    let mut cmd = rex_cmd();
+    cmd.arg("open");
+    if let Some(ref cid) = client_id {
+        cmd.args(["-C", cid]);
+    }
+    cmd.args(["--", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(b) = block_id {
+        if !b.is_empty() {
+            cmd.env("REX_BLOCK", b);
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run rex open: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if err.is_empty() {
+            Err(format!("rex open exited with {}", out.status))
+        } else {
+            let first = err.lines().next().unwrap_or(&err);
+            Err(first.to_string())
+        }
+    }
+}
+
+/// Close any active Rex port forwards targeting `127.0.0.1:<port>` or `localhost:<port>`.
+#[cfg_attr(test, allow(dead_code))]
+pub fn close_forwards_for_port(port: u16) {
+    let Some(v) = run_rex_json(&["forward", "ls", "--json"], None) else {
+        return;
+    };
+    let Some(arr) = v.get("forwards").and_then(|f| f.as_array()) else {
+        return;
+    };
+    let targets = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    for f in arr {
+        let connect = f.get("connect").and_then(|s| s.as_str()).unwrap_or("");
+        if targets.iter().any(|t| t == connect) {
+            if let Some(bid) = f.get("block_id").and_then(|s| s.as_str()) {
+                let _ = rex_cmd()
+                    .args(["forward", "close", bid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
 }

@@ -20,6 +20,7 @@ M.rex_bin = nil
 local TERMINAL = "com.superlogical.terminal"
 local SIDEBAR = "rb-files"
 local EDITOR = "rb-editor"
+local TERM = "rb-term"
 
 local function home()
   return os.getenv("HOME") or ""
@@ -357,6 +358,32 @@ function M.setup(opts)
         return true
       end)
     end
+  end
+
+  -- In an external wrapped Rexbench terminal pane (rb-term), Ctrl+W closes the pane and
+  -- Ctrl+T opens an instant integrated terminal tab inside the editor. Returns false
+  -- everywhere else so rb-editor handles Ctrl+W / Ctrl+T natively in 0ms and normal Rex
+  -- terminals keep backward-kill-word / Ctrl+T untouched.
+  if opts.term_close_key ~= false then
+    rex.bind(opts.term_close_key or "ctrl+w", function(ctx)
+      local b = ctx.block_id and block_info(ctx, ctx.block_id)
+      if not (b and b.label == TERM) then return false end
+      rex.call("block.close", sess_args(ctx, { block_id = ctx.block_id }))
+      return true
+    end)
+  end
+  if opts.term_new_key ~= false then
+    rex.bind(opts.term_new_key or "ctrl+t", function(ctx)
+      local b = ctx.block_id and block_info(ctx, ctx.block_id)
+      if not (b and b.label == TERM) then return false end
+      rex.exec.start({ bin, "term" }, {
+        env = exec_env(ctx, opts),
+        stdout = false,
+        stderr = false,
+        detach = true,
+      })
+      return true
+    end)
   end
 
   -- Bind global keys as Lua callbacks (`client.key.forward`) so Rex Mac App 1.0.0+

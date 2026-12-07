@@ -8,6 +8,7 @@ mod guard;
 mod history;
 mod image;
 mod ipc;
+mod liveserver;
 mod lsp;
 mod markdown;
 mod modals;
@@ -16,6 +17,8 @@ mod sidebar;
 mod syntax;
 mod term;
 mod theme;
+mod vterm;
+mod webdiff;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -56,7 +59,9 @@ Usage:
   rexbench git                 Built-in Git changes, diffs & commit (Cmd+Shift+G)
   rexbench split [FILE[:L:C]]  Open another editor pane side by side
   rexbench history             Earlier saved versions of current file
-  rexbench term                Open a new terminal pane
+  rexbench live [FILE|stop]    Start/open (or stop) built-in localhost Live Server
+  rexbench term                Split a new terminal pane side by side
+  rexbench term-tab new        Open a new integrated terminal tab
   rexbench fix                 Bring back any closed panes in this tab
   rexbench def / back          Go to definition under cursor / go back
   rexbench help                Show the visual cheat sheet
@@ -202,11 +207,11 @@ fn ensure_layout(
     if editor.is_none() {
         let cmd = vec![bin.clone(), "_editor".into(), root.display().to_string()];
         let (anchor, dir, side, ratio) = if let Some(ref sb) = sidebar {
-            (sb.as_str(), "horizontal", "after", 0.76)
+            (sb.as_str(), "horizontal", "after", 0.27)
         } else if let Some(ref tm) = term {
             (tm.as_str(), "vertical", "before", 0.70)
         } else {
-            (caller, "horizontal", "after", 0.76)
+            (caller, "horizontal", "after", 0.27)
         };
         editor = new_split(
             session_id,
@@ -305,9 +310,9 @@ fn cmd_here(dir_arg: Option<&str>) {
         }
     }
 
-    if let Some(_ed) = ensure_layout(&who.session_id, &who.window_id, &who.block_id, &root, false) {
+    if let Some(ed_id) = ensure_layout(&who.session_id, &who.window_id, &who.block_id, &root, false) {
+        save_focused_editor(&who.window_id, &ed_id);
         start_guard(&who.session_id, &who.window_id, &root);
-        // Keep focus on the user's live terminal if they wrapped from it
         focus_block(&who.block_id);
     }
 }
@@ -370,8 +375,8 @@ fn cmd_unwrap() {
             close_block(&b.block_id);
         }
     }
-    if let Some(t) = keep_term {
-        focus_block(&t);
+    if let Some(ref t) = keep_term {
+        focus_block(t);
     }
 }
 
@@ -411,7 +416,7 @@ fn cmd_reload() {
         }
     }
     std::thread::sleep(Duration::from_millis(200));
-    if let Some(_ed) = ensure_layout(&who.session_id, &who.window_id, &who.block_id, &root, false) {
+    if let Some(_ed) = ensure_layout(&who.session_id, &who.window_id, &who.block_id, &root, true) {
         start_guard(&who.session_id, &who.window_id, &root);
         focus_block(&who.block_id);
     }
@@ -448,7 +453,8 @@ fn cmd_new(dir_arg: Option<&str>) {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("rexbench");
-    let env = pane_env(&root, None);
+    let mut env = pane_env(&root, None);
+    env.push(("REXBENCH_INIT_TERM", "1".to_string()));
     let cmd = vec![self_bin(), "_editor".into(), root.display().to_string()];
     let Some((win_id, ed_id)) = new_window(title, &root, &env, &cmd) else {
         eprintln!("rexbench: failed to create Rex tab");
@@ -456,7 +462,8 @@ fn cmd_new(dir_arg: Option<&str>) {
     };
     rename_block(&ed_id, LABEL_EDITOR);
     save_focused_editor(&win_id, &ed_id);
-    let _ = ensure_layout(&who.session_id, &win_id, &ed_id, &root, false);
+    // Clean 2-pane VS Code layout: `rb-files` (left) | `rb-editor` (right, with embedded terminal tabs!)
+    let _ = ensure_layout(&who.session_id, &win_id, &ed_id, &root, true);
     start_guard(&who.session_id, &win_id, &root);
     focus_block(&ed_id);
 }
@@ -684,6 +691,20 @@ fn cmd_term() {
     let Some(who) = whoami() else {
         exit(1);
     };
+    // Prefer opening an instant 0ms embedded terminal tab inside the active `rb-editor`!
+    if let Some(ed) = target_editor(&who.session_id, &who.window_id, &who.block_id) {
+        if send_msg_wait(&pane_socket(&ed), &IpcMsg::NewTerminal, Duration::from_secs(2)) {
+            focus_block(&ed);
+            return;
+        }
+    }
+    cmd_term_external();
+}
+
+fn cmd_term_external() {
+    let Some(who) = whoami() else {
+        exit(1);
+    };
     let root = resolve_root(&who.window_id).unwrap_or_else(|| PathBuf::from("."));
     let env = pane_env(&root, None);
     let view = session_view(&who.session_id);
@@ -727,6 +748,63 @@ fn cmd_term() {
     };
     if let Some(b) = spawned {
         focus_block(&b);
+    }
+}
+
+fn cmd_term_tab(sub: &[String]) {
+    let action = sub.first().map(|s| s.as_str()).unwrap_or("new");
+    match action {
+        "new" => cmd_term(),
+        "split" => cmd_term_external(),
+        "toggle-split" => {
+            if let Some(who) = whoami() {
+                if let Some(ed) = target_editor(&who.session_id, &who.window_id, &who.block_id) {
+                    let _ = send_msg_wait(
+                        &pane_socket(&ed),
+                        &IpcMsg::ToggleSplitTerm,
+                        Duration::from_millis(800),
+                    );
+                    focus_block(&ed);
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: rexbench term-tab [new|split|toggle-split]");
+            exit(1);
+        }
+    }
+}
+
+fn cmd_live(args: &[String]) {
+    let Some(who) = whoami() else {
+        eprintln!("rexbench: run this inside a Rex terminal");
+        exit(1);
+    };
+    let arg = args.first().map(|s| s.as_str());
+    let stop_only = arg == Some("stop");
+    let root = resolve_root(&who.window_id).unwrap_or_else(|| PathBuf::from("."));
+    let path = if stop_only {
+        None
+    } else {
+        arg.map(|s| {
+            let p = PathBuf::from(expand_tilde(s));
+            let full = if p.is_absolute() { p } else { root.join(p) };
+            full.display().to_string()
+        })
+    };
+    let ed = target_editor(&who.session_id, &who.window_id, &who.block_id).or_else(|| {
+        if stop_only {
+            None
+        } else {
+            ensure_layout(&who.session_id, &who.window_id, &who.block_id, &root, false)
+        }
+    });
+    if let Some(ed) = ed {
+        let _ = send_msg_wait(
+            &pane_socket(&ed),
+            &IpcMsg::ToggleLiveServer { path, stop_only },
+            Duration::from_secs(2),
+        );
     }
 }
 
@@ -891,7 +969,9 @@ fn main() {
         "history" => cmd_history(),
         "help" => cmd_modal(LABEL_HELP, [0.14, 0.08, 0.72, 0.82], true, "_help", &[]),
         "split" => cmd_split(args.get(1).map(|s| s.as_str())),
+        "live" => cmd_live(&args[1..]),
         "term" => cmd_term(),
+        "term-tab" => cmd_term_tab(&args[1..]),
         "fix" => {
             if let Some(who) = whoami() {
                 let root = resolve_root(&who.window_id).unwrap_or_else(|| PathBuf::from("."));

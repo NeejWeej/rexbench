@@ -35,9 +35,17 @@ impl Drop for PreparedImage {
     }
 }
 
-/// Read PNG dimensions straight from the 24-byte IHDR header.
+/// Read PNG dimensions straight from the 24-byte IHDR header (reads only 24 bytes).
 pub fn png_dimensions(path: &Path) -> Option<(u32, u32)> {
-    let data = fs::read(path).ok()?;
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut data = [0u8; 24];
+    f.read_exact(&mut data).ok()?;
+    png_dimensions_from_bytes(&data)
+}
+
+/// Parse PNG dimensions from the first 24 header bytes.
+pub fn png_dimensions_from_bytes(data: &[u8]) -> Option<(u32, u32)> {
     if data.len() < 24 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
     }

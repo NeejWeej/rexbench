@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -59,6 +60,26 @@ pub enum IpcMsg {
     },
     /// Notify editor/sidebar that a workspace has been trusted.
     TrustWorkspace { path: String },
+    /// Start, open, or stop the built-in Live Server in this editor pane.
+    ToggleLiveServer {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        stop_only: bool,
+    },
+    /// Open the read-only Git Diff viewer in the user's browser via Live Server.
+    OpenBrowserDiff {
+        #[serde(default)]
+        file: Option<String>,
+        #[serde(default)]
+        base: Option<String>,
+    },
+    /// Open a new embedded integrated terminal tab inside this editor pane.
+    NewTerminal,
+    /// Toggle bottom stacked embedded terminal split inside this editor pane.
+    ToggleSplitTerm,
+    /// Refresh integrated terminal tabs (legacy no-op for compatibility).
+    RefreshTerms,
     /// Lightweight liveness check.
     Ping,
 }
@@ -80,12 +101,49 @@ pub fn state_dir() -> PathBuf {
     base.join("rexbench")
 }
 
-/// Deterministic Unix socket path for any Rex pane (`block_id`).
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn ensure_private_dir(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+}
+
+fn is_safe_owned_private_dir(dir: &Path, uid: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && meta.uid() == uid
+        && (meta.mode() & 0o077) == 0
+}
+
+fn socket_dir() -> PathBuf {
+    let preferred = state_dir().join("sock");
+    // Keep Unix socket path safely under macOS 104-byte SUN_LEN limit.
+    if preferred.to_string_lossy().len() <= 64 {
+        ensure_private_dir(&preferred);
+        return preferred;
+    }
+    let uid = unsafe { libc::geteuid() };
+    let candidate = std::env::temp_dir().join(format!("rexbench-u{uid}"));
+    ensure_private_dir(&candidate);
+    if is_safe_owned_private_dir(&candidate, uid) {
+        return candidate;
+    }
+    // Fallback if `/tmp/rexbench-u{uid}` was squatted by another user or symlinked.
+    let fallback = std::env::temp_dir().join(format!("rexbench-u{uid}-{}", std::process::id()));
+    ensure_private_dir(&fallback);
+    fallback
+}
+
+/// Deterministic Unix socket path for any Rex pane (`block_id`), placed inside a `0o700`
+/// user-private directory to prevent local multi-user squatting in `/tmp`.
 pub fn pane_socket(block_id: &str) -> PathBuf {
     let mut h = DefaultHasher::new();
     block_id.hash(&mut h);
     let digest = h.finish();
-    std::env::temp_dir().join(format!("rexbench-{digest:016x}.sock"))
+    socket_dir().join(format!("rb-{digest:016x}.sock"))
 }
 
 pub fn window_key(window_id: &str) -> String {
@@ -100,11 +158,15 @@ pub fn window_key(window_id: &str) -> String {
 
 pub fn write_state_file(subdir: &str, name: &str, content: &str) {
     let dir = state_dir().join(subdir);
-    let _ = fs::create_dir_all(&dir);
+    ensure_private_dir(&dir);
     let path = dir.join(name);
-    let tmp = dir.join(format!(".{name}.tmp"));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     if fs::write(&tmp, content).is_ok() {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         let _ = fs::rename(&tmp, &path);
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -205,26 +267,37 @@ pub fn load_settings() -> Settings {
 pub fn save_settings(s: &Settings) {
     if let Ok(json) = serde_json::to_string_pretty(s) {
         let dir = state_dir();
-        let _ = fs::create_dir_all(&dir);
-        let tmp = dir.join(".settings.json.tmp");
+        ensure_private_dir(&dir);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".settings.json.{}.{seq}.tmp", std::process::id()));
         if fs::write(&tmp, json).is_ok() {
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
             let _ = fs::rename(&tmp, dir.join("settings.json"));
+        } else {
+            let _ = fs::remove_file(&tmp);
         }
     }
 }
 
+const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
+
 /// Start listening on a pane's Unix socket in a background thread.
 /// Writes a single byte to `wake_fd` (if >= 0) whenever a message arrives so `poll()` wakes immediately.
 pub fn spawn_socket_server(path: PathBuf, tx: Sender<IpcMsg>, wake_fd: Option<i32>) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent);
+    }
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
 
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let reader = BufReader::new(stream);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Ok(msg) = serde_json::from_str::<IpcMsg>(&line) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut reader = BufReader::new(stream.take(MAX_IPC_LINE_BYTES));
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(msg) = serde_json::from_str::<IpcMsg>(line.trim()) {
                     if tx.send(msg).is_err() {
                         return;
                     }
@@ -235,6 +308,7 @@ pub fn spawn_socket_server(path: PathBuf, tx: Sender<IpcMsg>, wake_fd: Option<i3
                         }
                     }
                 }
+                line.clear();
             }
         }
     });
