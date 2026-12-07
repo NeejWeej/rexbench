@@ -19,7 +19,8 @@ use ropey::Rope;
 use unicode_width::UnicodeWidthChar;
 
 use crate::git::{
-    DiffHunk, GutterMark, compute_gutter_marks, file_at_ref, file_diff, hunk_at_line, toplevel,
+    DiffHunk, GutterMark, compute_gutter_marks, file_at_ref, file_diff, hunk_at_line, list_hunks,
+    toplevel,
 };
 use crate::history::{format_time_hms, save_snapshot};
 use crate::image::{PreparedImage, is_image_path, prepare_image, render_kitty_image};
@@ -104,10 +105,17 @@ enum TabHit {
     ReplaceOne,
     ReplaceAll,
     FindClose,
-    // Inline Git Gutter Hunk Peek pills
+    // Inline Git Gutter Hunk Peek & Hunk Navigation pills
+    HunkPrev,
+    HunkNext,
     HunkRevert,
     HunkCopyOld,
     HunkClose,
+    // Diagnostic & LSP Hover Info Peek pills
+    DiagInspect,
+    DiagPrev,
+    DiagNext,
+    InfoClose,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +135,15 @@ struct HunkPeek {
     doc_path: PathBuf,
     base_label: String,
     hunk: DiffHunk,
+}
+
+#[derive(Debug, Clone)]
+struct InfoPeek {
+    doc_path: PathBuf,
+    title: String,
+    is_error: bool,
+    has_diags: bool,
+    lines: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -643,14 +660,19 @@ impl Doc {
     }
 
     pub fn indent(&mut self, outdent: bool) {
-        let (r0, r1) = match self.selection_ordered() {
-            Some((a, b)) => (a.0, b.0),
-            None => (self.row, self.row),
-        };
-        if !outdent && self.selection_ordered().is_none() {
+        let sel = self.selection_ordered();
+        if !outdent && sel.is_none() {
             self.insert_str(&self.indent_unit.clone());
             return;
         }
+        let (r0, r1) = match sel {
+            Some((a, b)) => {
+                // Exclude trailing line when selection ends right at column 0 (standard VS Code block select)
+                let end_r = if b.0 > a.0 && b.1 == 0 { b.0 - 1 } else { b.0 };
+                (a.0, end_r)
+            }
+            None => (self.row, self.row),
+        };
         self.before_mutate(false);
         let unit = self.indent_unit.clone();
         let ulen = unit.chars().count();
@@ -658,21 +680,40 @@ impl Doc {
             let line = self.line_str(r);
             let start = self.rope.line_to_char(r);
             if outdent {
-                if line.starts_with(&unit) {
-                    self.rope.remove(start..start + ulen);
+                let rem = if line.starts_with(&unit) {
+                    ulen
+                } else if line.starts_with('\t') {
+                    1
+                } else {
+                    line.chars()
+                        .take(ulen)
+                        .take_while(|&c| c == ' ')
+                        .count()
+                };
+                if rem > 0 {
+                    self.rope.remove(start..start + rem);
                     if r == self.row {
-                        self.col = self.col.saturating_sub(ulen);
+                        self.col = self.col.saturating_sub(rem);
                     }
-                } else if line.starts_with('\t') || line.starts_with(' ') {
-                    self.rope.remove(start..start + 1);
-                    if r == self.row {
-                        self.col = self.col.saturating_sub(1);
+                    if let Some((ar, ac)) = self.anchor {
+                        if r == ar {
+                            self.anchor = Some((ar, ac.saturating_sub(rem)));
+                        }
                     }
                 }
             } else {
+                // Skip empty lines when indenting a multi-line selection (unless single line)
+                if r1 > r0 && line.is_empty() {
+                    continue;
+                }
                 self.rope.insert(start, &unit);
                 if r == self.row {
                     self.col += ulen;
+                }
+                if let Some((ar, ac)) = self.anchor {
+                    if r == ar {
+                        self.anchor = Some((ar, ac + ulen));
+                    }
                 }
             }
         }
@@ -1055,6 +1096,7 @@ struct EditorApp {
     hover: Option<(usize, usize)>,
     find_bar: Option<FindBar>,
     hunk_peek: Option<HunkPeek>,
+    info_peek: Option<InfoPeek>,
     wrap_rows: Vec<(usize, usize)>,
     status_msg: Option<(String, Instant)>,
     rex_block: String,
@@ -1160,6 +1202,7 @@ impl EditorApp {
             hover: None,
             find_bar: None,
             hunk_peek: None,
+            info_peek: None,
             wrap_rows: Vec::new(),
             status_msg: None,
             rex_block,
@@ -1756,12 +1799,272 @@ impl EditorApp {
             .diff_base
             .clone()
             .unwrap_or_else(|| "HEAD".to_string());
+        let doc_path = doc.path.clone();
+        self.info_peek = None;
         self.hunk_peek = Some(HunkPeek {
-            doc_path: doc.path.clone(),
+            doc_path,
             base_label,
             hunk,
         });
         true
+    }
+
+    fn jump_hunk(&mut self, forward: bool) {
+        let Some(doc) = self.cur() else {
+            return;
+        };
+        if doc.mode == DocMode::Diff {
+            let mut hunk_rows: Vec<usize> = doc
+                .diff_lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.starts_with("@@ "))
+                .map(|(i, _)| i)
+                .collect();
+            if hunk_rows.is_empty() {
+                self.set_msg("No diff hunks in this view");
+                return;
+            }
+            let cur_y = doc.scroll_y;
+            let idx = if forward {
+                hunk_rows
+                    .iter()
+                    .position(|&r| r > cur_y)
+                    .unwrap_or(0)
+            } else {
+                hunk_rows
+                    .iter()
+                    .rposition(|&r| r < cur_y)
+                    .unwrap_or(hunk_rows.len() - 1)
+            };
+            let target = hunk_rows.swap_remove(idx);
+            let total = hunk_rows.len() + 1;
+            if let Some(d) = self.cur_mut() {
+                d.scroll_y = target;
+            }
+            self.set_msg(format!("Diff hunk {}/{total}", idx + 1));
+            return;
+        }
+        let Some(ref head) = doc.head_text else {
+            self.set_msg("No git changes in this file");
+            return;
+        };
+        let cur_text = doc.rope.to_string();
+        let hunks = list_hunks(head, &cur_text);
+        if hunks.is_empty() {
+            self.hunk_peek = None;
+            self.set_msg("No git changes in this file");
+            return;
+        }
+        let cur_row = doc.row;
+        let hunk_line = |h: &DiffHunk| -> usize {
+            if h.new_start == h.new_end {
+                h.new_start.saturating_sub(1)
+            } else {
+                h.new_start
+            }
+        };
+        let idx = if forward {
+            hunks
+                .iter()
+                .position(|h| hunk_line(h) > cur_row)
+                .unwrap_or(0)
+        } else {
+            hunks
+                .iter()
+                .rposition(|h| hunk_line(h) < cur_row)
+                .unwrap_or(hunks.len() - 1)
+        };
+        let total = hunks.len();
+        let chosen = hunks[idx].clone();
+        let target_line = hunk_line(&chosen);
+        let base_label = doc
+            .diff_base
+            .clone()
+            .unwrap_or_else(|| "HEAD".to_string());
+        let doc_path = doc.path.clone();
+        let peek_was_open = self.hunk_peek.is_some();
+        if let Some(d) = self.cur_mut() {
+            let max_r = d.line_count().saturating_sub(1);
+            d.move_to(target_line.min(max_r), 0, false);
+        }
+        if peek_was_open {
+            self.info_peek = None;
+            self.hunk_peek = Some(HunkPeek {
+                doc_path,
+                base_label: base_label.clone(),
+                hunk: chosen,
+            });
+        }
+        self.set_msg(format!("Change {}/{total} (vs {base_label})", idx + 1));
+    }
+
+    fn open_diag_peek_for_line(&mut self, line0: usize) -> bool {
+        let Some(doc) = self.cur() else {
+            return false;
+        };
+        let matching: Vec<&Diagnostic> = doc.diagnostics.iter().filter(|d| d.line == line0).collect();
+        if matching.is_empty() {
+            return false;
+        }
+        let is_error = matching.iter().any(|d| d.is_error);
+        let total = doc.diagnostics.len();
+        let first_idx = doc
+            .diagnostics
+            .iter()
+            .position(|d| d.line == line0)
+            .unwrap_or(0);
+        let lines: Vec<String> = matching
+            .iter()
+            .map(|d| {
+                let tag = if d.is_error { "Error" } else { "Warn" };
+                format!("[{tag}] {}", d.message)
+            })
+            .collect();
+        let doc_path = doc.path.clone();
+        self.hunk_peek = None;
+        self.info_peek = Some(InfoPeek {
+            doc_path,
+            title: format!("Diagnostic {}/{total} · Ln {}", first_idx + 1, line0 + 1),
+            is_error,
+            has_diags: true,
+            lines,
+        });
+        true
+    }
+
+    fn jump_diagnostic(&mut self, forward: bool) {
+        let Some(doc) = self.cur() else {
+            return;
+        };
+        if doc.diagnostics.is_empty() {
+            self.set_msg("No diagnostics in this file");
+            return;
+        }
+        let mut diag_lines: Vec<usize> = doc.diagnostics.iter().map(|d| d.line).collect();
+        diag_lines.sort_unstable();
+        diag_lines.dedup();
+        let cur_row = doc.row;
+        let idx = if forward {
+            diag_lines
+                .iter()
+                .position(|&l| l > cur_row)
+                .unwrap_or(0)
+        } else {
+            diag_lines
+                .iter()
+                .rposition(|&l| l < cur_row)
+                .unwrap_or(diag_lines.len() - 1)
+        };
+        let target = diag_lines[idx];
+        if let Some(d) = self.cur_mut() {
+            let max_r = d.line_count().saturating_sub(1);
+            d.move_to(target.min(max_r), 0, false);
+        }
+        self.open_diag_peek_for_line(target);
+    }
+
+    fn inspect_info(&mut self, line_override: Option<usize>) {
+        let Some(doc) = self.cur() else {
+            return;
+        };
+        let path = doc.path.clone();
+        let line0 = line_override.unwrap_or(doc.row);
+        let col0 = if line_override.is_some() { 0 } else { doc.col };
+        let line_text = doc.line_str(line0);
+        let text = doc.rope.to_string();
+        let has_diags = !doc.diagnostics.is_empty();
+        let mut lines: Vec<String> = Vec::new();
+        let mut is_error = false;
+        for d in doc.diagnostics.iter().filter(|d| d.line == line0) {
+            if d.is_error {
+                is_error = true;
+            }
+            let tag = if d.is_error { "Error" } else { "Warn" };
+            lines.push(format!("[{tag}] {}", d.message));
+        }
+        let diag_count = lines.len();
+
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let lang_id = match ext.as_str() {
+            "py" | "pyi" => "python",
+            "rs" => "rust",
+            "go" => "go",
+            "ts" | "tsx" => "typescript",
+            "js" | "jsx" => "javascript",
+            "c" | "h" => "c",
+            "cc" | "cpp" | "hpp" => "cpp",
+            "lua" => "lua",
+            _ => &ext,
+        };
+
+        let mut title = String::new();
+        if self.is_trusted() && line_override.is_none() {
+            self.warm_lsp_for(&path);
+            if let Some(client) = self.lsp_clients.get_mut(&ext) {
+                client.sync_doc(&path, lang_id, &text);
+                if let Some(hover_txt) = client.hover(&path, line0, col0) {
+                    if !lines.is_empty() {
+                        lines.push("───".to_string());
+                    }
+                    for l in hover_txt.lines().take(12) {
+                        lines.push(l.to_string());
+                    }
+                    title = format!("LSP Hover ({}) · Ln {}", client.label, line0 + 1);
+                }
+            }
+        }
+
+        if lines.is_empty() {
+            if let Some(word) = word_at_col(&line_text, col0) {
+                if let Some(loc) = find_symbol_definition(&self.root, &path, line0, &word) {
+                    let rel = loc
+                        .path
+                        .strip_prefix(&self.root)
+                        .unwrap_or(&loc.path)
+                        .display()
+                        .to_string();
+                    let snippet = fs::read_to_string(&loc.path)
+                        .ok()
+                        .and_then(|s| s.lines().nth(loc.line.saturating_sub(1)).map(|l| l.trim().to_string()))
+                        .unwrap_or_default();
+                    title = format!("Symbol `{word}` · {rel}:{}", loc.line);
+                    if !snippet.is_empty() {
+                        lines.push(snippet);
+                    }
+                    lines.push("Press F12 or Option/Ctrl+Click to jump to definition".to_string());
+                }
+            }
+        } else if title.is_empty() {
+            title = format!(
+                "{} Diagnostic{} · Ln {}",
+                diag_count,
+                if diag_count == 1 { "" } else { "s" },
+                line0 + 1
+            );
+        }
+
+        if lines.is_empty() {
+            if has_diags {
+                self.jump_diagnostic(true);
+            } else {
+                self.set_msg("No hover info or diagnostics at cursor");
+            }
+            return;
+        }
+
+        self.hunk_peek = None;
+        self.info_peek = Some(InfoPeek {
+            doc_path: path,
+            title,
+            is_error,
+            has_diags,
+            lines,
+        });
     }
 
     fn revert_peeked_hunk(&mut self) {
@@ -1789,15 +2092,20 @@ impl EditorApp {
     }
 
     fn peek_rows(&self, sz: TermSize) -> usize {
-        let Some(ref peek) = self.hunk_peek else {
-            return 0;
-        };
-        if self.cur().map(|d| &d.path) != Some(&peek.doc_path) {
-            return 0;
-        }
-        let content_lines = (peek.hunk.old_lines.len() + peek.hunk.new_lines.len()).max(1);
         let max_peek = sz.rows.saturating_sub(self.bottom_bar_rows() + 5).min(8);
-        (1 + content_lines).min(max_peek)
+        if let Some(ref peek) = self.hunk_peek {
+            if self.cur().map(|d| &d.path) == Some(&peek.doc_path) {
+                let content_lines = (peek.hunk.old_lines.len() + peek.hunk.new_lines.len()).max(1);
+                return (1 + content_lines).min(max_peek);
+            }
+        }
+        if let Some(ref info) = self.info_peek {
+            if self.cur().map(|d| &d.path) == Some(&info.doc_path) {
+                let content_lines = info.lines.len().max(1);
+                return (1 + content_lines).min(max_peek);
+            }
+        }
+        0
     }
 
     fn gutter_width(doc: &Doc) -> usize {
@@ -1921,6 +2229,12 @@ impl EditorApp {
                 }
                 if d.mode != DocMode::Image && d.mode != DocMode::Binary {
                     let is_diff = d.mode == DocMode::Diff;
+                    let has_changes = !d.gutter_marks.is_empty()
+                        || (is_diff && d.diff_lines.iter().any(|l| l.starts_with("@@ ")));
+                    if has_changes {
+                        right_pills.push((" ▲ ".into(), TabHit::HunkPrev, false));
+                        right_pills.push((" ▼ ".into(), TabHit::HunkNext, false));
+                    }
                     right_pills.push((" Diff ".into(), TabHit::ToggleDiff, is_diff));
                 }
                 if self.docs.len() > 1 {
@@ -2051,10 +2365,14 @@ impl EditorApp {
             }
         }
 
-        // Inline Git Gutter Hunk Peek overlay (above bottom bar)
+        // Inline Git Gutter Hunk Peek or Diagnostic/Hover Info Peek (above bottom bar)
         if peek_h > 0 {
             let peek_start_row = 1 + body_h;
-            self.draw_hunk_peek(&mut screen_rows, peek_start_row, peek_h, cols, &t);
+            if self.hunk_peek.is_some() {
+                self.draw_hunk_peek(&mut screen_rows, peek_start_row, peek_h, cols, &t);
+            } else if self.info_peek.is_some() {
+                self.draw_info_peek(&mut screen_rows, peek_start_row, peek_h, cols, &t);
+            }
         }
 
         // Bottom horizontal scrollbar (directly above bottom bar when document overflows horizontally)
@@ -2654,6 +2972,8 @@ impl EditorApp {
             Style::new().fg(t.heading_fg).bg(t.bar_bg).bold(),
         );
         let pills = [
+            (" ▲ ", TabHit::HunkPrev, false),
+            (" ▼ ", TabHit::HunkNext, false),
             (" ↺ Revert hunk ", TabHit::HunkRevert, true),
             (" Copy old ", TabHit::HunkCopyOld, false),
             (" × ", TabHit::HunkClose, false),
@@ -2704,6 +3024,78 @@ impl EditorApp {
             } else {
                 rows_out.push(rb.finish(t.bg));
             }
+        }
+    }
+
+    fn draw_info_peek(
+        &mut self,
+        rows_out: &mut Vec<String>,
+        start_row: usize,
+        peek_h: usize,
+        cols: usize,
+        t: &Theme,
+    ) {
+        let Some(info) = self.info_peek.clone() else {
+            return;
+        };
+        let mut rb = RowBuf::new(start_row + 1, cols, t.fg, t.bar_bg);
+        let badge_fg = if info.is_error {
+            t.err_fg
+        } else if info.has_diags {
+            t.warn_fg
+        } else {
+            t.accent
+        };
+        rb.push(
+            if info.is_error { " ✗ " } else { " ℹ " },
+            Style::new().fg(badge_fg).bg(t.bar_bg).bold(),
+        );
+        rb.push(
+            &truncate(&info.title, cols.saturating_sub(24)),
+            Style::new().fg(t.heading_fg).bg(t.bar_bg).bold(),
+        );
+        let mut pills: Vec<(&str, TabHit)> = Vec::new();
+        if info.has_diags {
+            pills.push((" ▲ Prev ", TabHit::DiagPrev));
+            pills.push((" ▼ Next ", TabHit::DiagNext));
+        }
+        pills.push((" × ", TabHit::InfoClose));
+        let pw: usize = pills.iter().map(|(s, _)| str_width(s) + 1).sum();
+        if cols > rb.used + pw {
+            rb.push(&" ".repeat(cols - rb.used - pw), Style::new().bg(t.bar_bg));
+        }
+        for (lbl, act) in pills {
+            let x0 = rb.used;
+            rb.push(lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+            let x1 = rb.used;
+            self.hits.push(HitBox {
+                row: start_row,
+                x0,
+                x1,
+                action: act,
+            });
+            rb.push(" ", Style::new().bg(t.bar_bg));
+        }
+        rows_out.push(rb.finish(t.bar_bg));
+
+        let body_rows = peek_h.saturating_sub(1);
+        for i in 0..body_rows {
+            let r = start_row + 1 + i;
+            let mut rb = RowBuf::new(r + 1, cols, t.fg, t.bg);
+            if let Some(line) = info.lines.get(i) {
+                let fg = if line.starts_with("[Error]") {
+                    t.err_fg
+                } else if line.starts_with("[Warn]") {
+                    t.warn_fg
+                } else if line == "───" {
+                    t.border
+                } else {
+                    t.fg
+                };
+                rb.push("  ", Style::new().bg(t.bg));
+                rb.push(&truncate(line, cols.saturating_sub(3)), Style::new().fg(fg).bg(t.bg));
+            }
+            rows_out.push(rb.finish(t.bg));
         }
     }
 
@@ -3068,6 +3460,28 @@ impl EditorApp {
         }
 
         let cur_diag = doc.diagnostics.iter().find(|d| d.line == doc.row);
+        let err_count = doc.diagnostics.iter().filter(|d| d.is_error).count();
+        let warn_count = doc.diagnostics.len().saturating_sub(err_count);
+        let mut diag_hit: Option<HitBox> = None;
+        if err_count > 0 || warn_count > 0 {
+            let dx0 = rb.used;
+            let (badge, bfg) = if err_count > 0 && warn_count > 0 {
+                (format!(" ✗ {err_count} ⚠ {warn_count} "), t.err_fg)
+            } else if err_count > 0 {
+                (format!(" ✗ {err_count} "), t.err_fg)
+            } else {
+                (format!(" ⚠ {warn_count} "), t.warn_fg)
+            };
+            rb.push(&badge, Style::new().fg(bfg).bg(t.pill_bg).bold());
+            let dx1 = rb.used;
+            diag_hit = Some(HitBox {
+                row: row_idx,
+                x0: dx0,
+                x1: dx1,
+                action: TabHit::DiagInspect,
+            });
+            rb.push(" ", Style::new().bg(t.bar_bg));
+        }
         let rel = doc
             .path
             .strip_prefix(&self.root)
@@ -3140,6 +3554,9 @@ impl EditorApp {
         }
 
         rows_out.push(rb.finish(t.bar_bg));
+        if let Some(h) = diag_hit {
+            self.hits.push(h);
+        }
     }
 
     fn hovered_hit(&self, pos: Option<(usize, usize)>) -> Option<TabHit> {
@@ -3351,8 +3768,22 @@ impl EditorApp {
                                         Some(self.docs[self.active].scroll_y + row - 1)
                                     };
                                     if let Some(line_idx) = clicked_line {
+                                        let has_diag = self.docs[self.active]
+                                            .diagnostics
+                                            .iter()
+                                            .any(|d| d.line == line_idx);
+                                        if has_diag && col <= 1 {
+                                            if self.open_diag_peek_for_line(line_idx) {
+                                                return (true, true);
+                                            }
+                                        }
                                         if self.docs[self.active].gutter_marks.contains_key(&line_idx) {
                                             if self.open_hunk_peek(line_idx) {
+                                                return (true, true);
+                                            }
+                                        }
+                                        if has_diag {
+                                            if self.open_diag_peek_for_line(line_idx) {
                                                 return (true, true);
                                             }
                                         }
@@ -3503,6 +3934,7 @@ impl EditorApp {
                 if i < self.docs.len() {
                     self.active = i;
                     self.hunk_peek = None;
+                    self.info_peek = None;
                     self.publish_active();
                 }
             }
@@ -3586,6 +4018,8 @@ impl EditorApp {
             TabHit::ReplaceOne => self.replace_current_match(),
             TabHit::ReplaceAll => self.replace_all_current(),
             TabHit::FindClose => self.find_bar = None,
+            TabHit::HunkPrev => self.jump_hunk(false),
+            TabHit::HunkNext => self.jump_hunk(true),
             TabHit::HunkRevert => self.revert_peeked_hunk(),
             TabHit::HunkCopyOld => {
                 if let Some(ref peek) = self.hunk_peek {
@@ -3594,6 +4028,17 @@ impl EditorApp {
                 }
             }
             TabHit::HunkClose => self.hunk_peek = None,
+            TabHit::DiagInspect => {
+                let row = self.cur().map(|d| d.row);
+                if let Some(r) = row {
+                    if !self.open_diag_peek_for_line(r) {
+                        self.jump_diagnostic(true);
+                    }
+                }
+            }
+            TabHit::DiagPrev => self.jump_diagnostic(false),
+            TabHit::DiagNext => self.jump_diagnostic(true),
+            TabHit::InfoClose => self.info_peek = None,
         }
     }
 
@@ -3668,9 +4113,29 @@ impl EditorApp {
             self.run_hit(TabHit::ToggleWrap);
             return true;
         }
-        // Esc dismisses inline Hunk Peek if open
-        if key == Key::Esc && self.hunk_peek.is_some() {
+        // Alt+K inspects LSP hover docs & diagnostics at cursor
+        if mods.alt && !primary && matches!(key, Key::Char('k') | Key::Char('K')) {
+            self.inspect_info(None);
+            return true;
+        }
+        // Alt+] / Alt+[ (and F7 / Shift+F7) navigate next / previous git hunk
+        if (mods.alt && !primary && matches!(key, Key::Char(']'))) || (key == Key::F(7) && !mods.shift) {
+            self.jump_hunk(true);
+            return true;
+        }
+        if (mods.alt && !primary && matches!(key, Key::Char('['))) || (key == Key::F(7) && mods.shift) {
+            self.jump_hunk(false);
+            return true;
+        }
+        // F8 / Shift+F8 navigate next / previous diagnostic
+        if key == Key::F(8) {
+            self.jump_diagnostic(!mods.shift);
+            return true;
+        }
+        // Esc dismisses inline Hunk Peek or Info Peek if open
+        if key == Key::Esc && (self.hunk_peek.is_some() || self.info_peek.is_some()) {
             self.hunk_peek = None;
+            self.info_peek = None;
             return true;
         }
 
@@ -4408,6 +4873,74 @@ mod tests {
         assert_eq!(d2.col, 2);
         assert_eq!(d2.scroll_y, 6);
         assert!(app.closed_tabs.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_block_indent_hunk_jump_and_diag_peek() {
+        let dir = std::env::temp_dir().join(format!("rexbench-polish-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("demo.rs");
+        let base = "fn a() {\n    let x = 1;\n}\n\nfn b() {\n    let y = 2;\n}\n";
+        let edited = "fn a() {\n    let x = 10;\n}\n\nfn b() {\n    let y = 20;\n}\n";
+        fs::write(&f, edited).unwrap();
+
+        let (_tx, rx) = mpsc::channel::<IpcMsg>();
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, -1);
+        app.open_file(&f, Some(1), Some(1), Some("edit"), None);
+
+        // 1. Multi-line block indent & unindent preserving selection & excluding col-0 trailing line
+        {
+            let doc = app.cur_mut().unwrap();
+            doc.anchor = Some((0, 0));
+            doc.row = 3;
+            doc.col = 0; // stops at start of line 3, so only lines 0..=2 should indent
+            doc.indent(false);
+            assert!(doc.line_str(0).starts_with("    fn a()"));
+            assert!(doc.line_str(2).starts_with("    }"));
+            assert_eq!(doc.line_str(3), "");
+            assert_eq!(doc.anchor, Some((0, 4)));
+            doc.indent(true);
+            assert_eq!(doc.line_str(0), "fn a() {");
+            assert_eq!(doc.anchor, Some((0, 0)));
+            doc.anchor = None;
+        }
+
+        // 2. Next / Prev git hunk navigation wraps cleanly across multiple hunks
+        {
+            let doc = app.cur_mut().unwrap();
+            doc.head_text = Some(base.to_string());
+            doc.gutter_marks = compute_gutter_marks(base, &doc.rope.to_string());
+            doc.move_to(0, 0, false);
+        }
+        app.jump_hunk(true);
+        assert_eq!(app.cur().unwrap().row, 1);
+        app.jump_hunk(true);
+        assert_eq!(app.cur().unwrap().row, 5);
+        app.jump_hunk(true); // wraps to first hunk
+        assert_eq!(app.cur().unwrap().row, 1);
+        app.jump_hunk(false); // wraps backward to last hunk
+        assert_eq!(app.cur().unwrap().row, 5);
+
+        // 3. Diagnostic navigation & InfoPeek inspection
+        {
+            let doc = app.cur_mut().unwrap();
+            doc.diagnostics = vec![
+                Diagnostic { line: 1, is_error: true, message: "unused variable `x`".into() },
+                Diagnostic { line: 5, is_error: false, message: "consider using `const`".into() },
+            ];
+            doc.move_to(0, 0, false);
+        }
+        app.jump_diagnostic(true);
+        assert_eq!(app.cur().unwrap().row, 1);
+        assert!(app.info_peek.as_ref().is_some_and(|p| p.is_error && p.lines[0].contains("unused variable")));
+        app.jump_diagnostic(true);
+        assert_eq!(app.cur().unwrap().row, 5);
+        assert!(app.info_peek.as_ref().is_some_and(|p| !p.is_error && p.lines[0].contains("const")));
+        app.jump_diagnostic(false);
+        assert_eq!(app.cur().unwrap().row, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

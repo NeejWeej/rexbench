@@ -597,15 +597,15 @@ pub struct DiffHunk {
     pub new_lines: Vec<String>,
 }
 
-/// Find the contiguous diff hunk touching `line_0based` (or immediately deleted below it).
-pub fn hunk_at_line(head_text: &str, cur_text: &str, line_0based: usize) -> Option<DiffHunk> {
+/// List all contiguous diff hunks between `head_text` and `cur_text`, ordered by line.
+pub fn list_hunks(head_text: &str, cur_text: &str) -> Vec<DiffHunk> {
     let diff = TextDiff::from_lines(head_text, cur_text);
+    let mut out = Vec::new();
     for group in diff.grouped_ops(0) {
         let mut new_start = usize::MAX;
         let mut new_end = 0usize;
         let mut old_lines = Vec::new();
         let mut new_lines = Vec::new();
-        let mut has_delete = false;
         for op in &group {
             let (tag, _old_r, new_r) = op.as_tag_tuple();
             if tag == similar::DiffTag::Equal {
@@ -613,9 +613,6 @@ pub fn hunk_at_line(head_text: &str, cur_text: &str, line_0based: usize) -> Opti
             }
             new_start = new_start.min(new_r.start);
             new_end = new_end.max(new_r.end);
-            if tag == similar::DiffTag::Delete {
-                has_delete = true;
-            }
             for ch in diff.iter_changes(op) {
                 let s = ch.value().trim_end_matches(['\r', '\n']).to_string();
                 match ch.tag() {
@@ -625,18 +622,26 @@ pub fn hunk_at_line(head_text: &str, cur_text: &str, line_0based: usize) -> Opti
                 }
             }
         }
-        if new_start == usize::MAX {
-            continue;
-        }
-        let touches = (line_0based >= new_start && line_0based < new_end)
-            || (has_delete && new_start == new_end && line_0based == new_start.saturating_sub(1));
-        if touches {
-            return Some(DiffHunk {
+        if new_start != usize::MAX {
+            out.push(DiffHunk {
                 new_start,
                 new_end,
                 old_lines,
                 new_lines,
             });
+        }
+    }
+    out
+}
+
+/// Find the contiguous diff hunk touching `line_0based` (or immediately deleted below it).
+pub fn hunk_at_line(head_text: &str, cur_text: &str, line_0based: usize) -> Option<DiffHunk> {
+    for h in list_hunks(head_text, cur_text) {
+        let has_delete = !h.old_lines.is_empty();
+        let touches = (line_0based >= h.new_start && line_0based < h.new_end)
+            || (has_delete && h.new_start == h.new_end && line_0based == h.new_start.saturating_sub(1));
+        if touches {
+            return Some(h);
         }
     }
     None
@@ -681,6 +686,11 @@ mod tests {
         assert_eq!(h.new_end, 2);
         assert_eq!(h.old_lines, vec!["b"]);
         assert_eq!(h.new_lines, vec!["B"]);
+
+        let all = list_hunks(base, cur);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].new_start, 1);
+        assert_eq!(all[1].new_start, 4);
 
         let base_del = "a\nb\nc\n";
         let cur_del = "a\nc\n";
