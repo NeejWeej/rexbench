@@ -7,7 +7,7 @@ use crate::git::GitStatus;
 use crate::lsp::{FileSymbol, extract_file_symbols};
 use crate::syntax::{Lang, highlight_line};
 use crate::term::{Event, Key, MouseBtn, MouseKind, RawTerminal, TermSize, take_resized};
-use crate::theme::{LineInput, RowBuf, ScreenDiff, Style, Theme, icon_for, truncate};
+use crate::theme::{CursorState, LineInput, RowBuf, ScreenDiff, Style, Theme, icon_for, truncate};
 
 use super::{
     InputMouseState, expand_path_arg, git_kind_color, open_file_from_modal, read_event_batch,
@@ -432,15 +432,18 @@ pub fn run_palette(
                 screen_rows.push(rb.finish(theme.bar_bg));
             }
 
-            let diff = screen.diff(cols, screen_rows);
-            let mut frame = String::with_capacity(diff.len() + 32);
-            frame.push_str(&diff);
-            frame.push_str(&format!("\x1b[1;{}H\x1b[5 q\x1b[?25h", cur_x + 1));
+            let frame = screen.compose_frame(
+                cols,
+                "",
+                screen_rows,
+                "",
+                CursorState::Visible { row: 0, col: cur_x, shape: 5 },
+            );
             let _ = term.write_all(&frame);
             dirty = false;
         }
 
-        let Some(evs) = read_event_batch(&mut input_buf, 100) else {
+        let Some(evs) = read_event_batch(&mut input_buf, 1000) else {
             break;
         };
         for ev in evs {

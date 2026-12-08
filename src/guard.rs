@@ -309,19 +309,30 @@ pub fn run_guard(session: String, window: String, root: PathBuf) {
         });
 
         loop {
-            match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(_) => {
-                    // Drain bursts
-                    while rx.try_recv().is_ok() {}
-                    if !guard.check() {
-                        let _ = child.kill();
-                        return;
+            let ev = if let Some(due) = guard.heal_after {
+                let wait = due
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(50));
+                match rx.recv_timeout(wait) {
+                    Ok(_) => Some(true),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        guard.maybe_heal();
+                        continue;
                     }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    guard.maybe_heal();
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            } else {
+                // Zero idle CPU wakeups when the tab is healthy!
+                rx.recv().ok()
+            };
+            let Some(_) = ev else {
+                break;
+            };
+            // Drain bursts
+            while rx.try_recv().is_ok() {}
+            if !guard.check() {
+                let _ = child.kill();
+                return;
             }
         }
         let _ = child.kill();

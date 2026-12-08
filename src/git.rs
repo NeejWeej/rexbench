@@ -2,8 +2,11 @@
 //! in-memory line diff marks (`similar`), and interactive stage/unstage/discard/commit.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use similar::{ChangeTag, TextDiff};
 
@@ -45,11 +48,14 @@ impl GitStatus {
     /// - `compare_ref = None, branch_mode = true` (PR view vs merge-base with main/master)
     /// - `compare_ref = None, branch_mode = false` (uncommitted changes vs HEAD)
     pub fn load_against(root: &Path, compare_ref: Option<&str>, branch_mode: bool) -> Self {
+        // `-b` gives us the current branch in the SAME `git status` invocation (no extra `git branch` fork!).
         let Some(out) = run_git(
             root,
             &[
+                "--no-optional-locks",
                 "status",
                 "--porcelain=v1",
+                "-b",
                 "-z",
                 "--ignored",
                 "--untracked-files=normal",
@@ -58,13 +64,22 @@ impl GitStatus {
             return Self::default();
         };
 
-        let prefix = run_git(root, &["rev-parse", "--show-prefix"])
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+        let prefix = cached_show_prefix(root);
 
         let mut entries: HashMap<String, String> = HashMap::new();
+        let mut parsed_branch: Option<String> = None;
+        let mut detached_head = false;
         let fields: Vec<&str> = out.split('\0').collect();
         let mut i = 0;
+        if let Some(first) = fields.first().and_then(|f| f.strip_prefix("## ")) {
+            i = 1;
+            let b = parse_porcelain_branch(first);
+            if b.is_empty() {
+                detached_head = true;
+            } else {
+                parsed_branch = Some(b);
+            }
+        }
         while i < fields.len() {
             let entry = fields[i];
             i += 1;
@@ -143,15 +158,25 @@ impl GitStatus {
             }
         }
 
-        let mut branch = run_git(root, &["branch", "--show-current"])
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        if branch.is_empty() {
-            let sha = run_git(root, &["rev-parse", "--short", "HEAD"])
+        let branch = if let Some(b) = parsed_branch {
+            b
+        } else if detached_head {
+            let sha = run_git(root, &["--no-optional-locks", "rev-parse", "--short", "HEAD"])
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|| "no commits".into());
-            branch = format!("({sha})");
-        }
+            format!("({sha})")
+        } else {
+            let mut b = run_git(root, &["--no-optional-locks", "branch", "--show-current"])
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if b.is_empty() {
+                let sha = run_git(root, &["--no-optional-locks", "rev-parse", "--short", "HEAD"])
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| "no commits".into());
+                b = format!("({sha})");
+            }
+            b
+        };
 
         Self {
             is_repo: true,
@@ -270,10 +295,95 @@ pub fn run_git_status_msg(root: &Path, args: &[&str]) -> Result<String, String> 
     }
 }
 
+fn parse_porcelain_branch(header: &str) -> String {
+    let h = header.trim();
+    if let Some(rest) = h
+        .strip_prefix("No commits yet on ")
+        .or_else(|| h.strip_prefix("Initial commit on "))
+    {
+        return rest.trim().to_string();
+    }
+    if h.starts_with("HEAD (no branch)") || h == "HEAD" {
+        return String::new();
+    }
+    let local = h.split("...").next().unwrap_or(h).trim();
+    local.to_string()
+}
+
+fn cached_show_prefix(root: &Path) -> String {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(v) = g.get(root) {
+            return v.clone();
+        }
+    }
+    let val = run_git(root, &["--no-optional-locks", "rev-parse", "--show-prefix"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if let Ok(mut g) = cache.lock() {
+        if g.len() > 64 {
+            g.clear();
+        }
+        g.insert(root.to_path_buf(), val.clone());
+    }
+    val
+}
+
 pub fn toplevel(path: &Path) -> Option<PathBuf> {
-    run_git(path, &["rev-parse", "--show-toplevel"])
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(v) = g.get(path) {
+            if v.as_ref().is_none_or(|p| p.is_dir()) {
+                return v.clone();
+            }
+        }
+    }
+    let res = run_git(path, &["--no-optional-locks", "rev-parse", "--show-toplevel"])
         .map(|s| PathBuf::from(s.trim()))
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_dir());
+    if let Ok(mut g) = cache.lock() {
+        if g.len() > 64 {
+            g.clear();
+        }
+        g.insert(path.to_path_buf(), res.clone());
+    }
+    res
+}
+
+/// Zero-subprocess fingerprint of the repository's current HEAD ref/SHA so background
+/// workers only re-run `git log` when HEAD actually moved or a new commit was made.
+pub fn git_head_fingerprint(root: &Path) -> Option<String> {
+    let top = toplevel(root)?;
+    let dot_git = top.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let rel = content.trim().strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(rel);
+        if p.is_absolute() { p } else { top.join(p) }
+    } else {
+        return None;
+    };
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head_trim = head.trim();
+    if let Some(ref_rel) = head_trim.strip_prefix("ref:") {
+        let ref_rel = ref_rel.trim();
+        if let Ok(sha) = fs::read_to_string(git_dir.join(ref_rel)) {
+            return Some(format!("{ref_rel}:{}", sha.trim()));
+        }
+        // Ref might live in packed-refs (e.g. after git gc)
+        let packed_mt = fs::metadata(git_dir.join("packed-refs"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        return Some(format!("{ref_rel}:packed:{packed_mt}"));
+    }
+    Some(head_trim.to_string())
 }
 
 fn ref_exists(root: &Path, r: &str) -> bool {
@@ -488,7 +598,7 @@ pub fn recent_commits(dir: &Path, limit: usize) -> Vec<GitRefItem> {
     };
     let mut out = Vec::new();
     let lim = format!("-n{limit}");
-    if let Some(log) = run_git(&root, &["log", &lim, "--format=%h\t%s\t%an\t%ar"]) {
+    if let Some(log) = run_git(&root, &["--no-optional-locks", "log", &lim, "--format=%h\t%s\t%an\t%ar"]) {
         for line in log.lines() {
             let mut parts = line.splitn(4, '\t');
             let Some(sha) = parts.next().filter(|s| !s.is_empty()) else {
@@ -739,6 +849,24 @@ mod tests {
         assert!(refs.iter().any(|r| r.kind == "branch" && r.label == "main"));
         assert!(refs.iter().any(|r| r.kind == "commit" && r.subject == "init"));
 
+        // Branch parsed directly from `git status -b` + HEAD fingerprint changes on commit
+        assert_eq!(st.branch, "feat");
+        let fp1 = git_head_fingerprint(&dir);
+        assert!(fp1.is_some());
+        std::fs::write(dir.join("src/c.py"), "z\n").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-qm", "second"]);
+        let fp2 = git_head_fingerprint(&dir);
+        assert_ne!(fp1, fp2);
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_porcelain_branch_variants() {
+        assert_eq!(parse_porcelain_branch("main...origin/main [ahead 2]"), "main");
+        assert_eq!(parse_porcelain_branch("No commits yet on dev"), "dev");
+        assert_eq!(parse_porcelain_branch("HEAD (no branch)"), "");
+        assert_eq!(parse_porcelain_branch("feat/perf"), "feat/perf");
     }
 }

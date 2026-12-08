@@ -28,6 +28,49 @@ impl Rgb {
     }
 }
 
+#[inline]
+fn push_u8(out: &mut String, mut n: u8) {
+    if n >= 100 {
+        out.push((b'0' + n / 100) as char);
+        n %= 100;
+        out.push((b'0' + n / 10) as char);
+        out.push((b'0' + n % 10) as char);
+    } else if n >= 10 {
+        out.push((b'0' + n / 10) as char);
+        out.push((b'0' + n % 10) as char);
+    } else {
+        out.push((b'0' + n) as char);
+    }
+}
+
+#[inline]
+fn push_usize(out: &mut String, n: usize) {
+    if n < 10 {
+        out.push((b'0' + n as u8) as char);
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    let mut v = n;
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_rgb_params(out: &mut String, c: Rgb) {
+    push_u8(out, c.0);
+    out.push(';');
+    push_u8(out, c.1);
+    out.push(';');
+    push_u8(out, c.2);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Style {
     pub fg: Option<Rgb>,
@@ -84,7 +127,7 @@ impl Style {
         self
     }
 
-    /// Emit minimal SGR escape codes relative to `prev` to slash bytes written over the wire.
+    /// Emit minimal incremental SGR escape codes relative to `prev` to slash bytes over the wire.
     pub fn write_sgr_diff(
         &self,
         out: &mut String,
@@ -95,41 +138,81 @@ impl Style {
         let fg = self.fg.unwrap_or(default_fg);
         let bg = self.bg.unwrap_or(default_bg);
         if let Some(p) = prev {
-            let attrs_match = self.bold == p.bold
-                && self.dim == p.dim
-                && self.italic == p.italic
-                && self.underline == p.underline
-                && self.underline_color == p.underline_color
-                && self.strike == p.strike;
-            if attrs_match {
-                let pfg = p.fg.unwrap_or(default_fg);
-                let pbg = p.bg.unwrap_or(default_bg);
-                match (fg != pfg, bg != pbg) {
-                    (false, false) => return,
-                    (true, false) => {
-                        let _ = write!(out, "\x1b[38;2;{};{};{}m", fg.0, fg.1, fg.2);
-                        return;
-                    }
-                    (false, true) => {
-                        let _ = write!(out, "\x1b[48;2;{};{};{}m", bg.0, bg.1, bg.2);
-                        return;
-                    }
-                    (true, true) => {
-                        let _ = write!(
-                            out,
-                            "\x1b[38;2;{};{};{};48;2;{};{};{}m",
-                            fg.0, fg.1, fg.2, bg.0, bg.1, bg.2
-                        );
-                        return;
-                    }
+            let pfg = p.fg.unwrap_or(default_fg);
+            let pbg = p.bg.unwrap_or(default_bg);
+            let u_now = self.underline || self.underline_color.is_some();
+            let u_prev = p.underline || p.underline_color.is_some();
+            let intensity_reset = (p.bold && !self.bold) || (p.dim && !self.dim);
+
+            let start_len = out.len();
+            let sep = |buf: &mut String| {
+                if buf.len() == start_len {
+                    buf.push_str("\x1b[");
+                } else {
+                    buf.push(';');
+                }
+            };
+
+            if intensity_reset {
+                sep(out);
+                out.push_str("22");
+                if self.bold {
+                    out.push_str(";1");
+                }
+                if self.dim {
+                    out.push_str(";2");
+                }
+            } else {
+                if self.bold && !p.bold {
+                    sep(out);
+                    out.push('1');
+                }
+                if self.dim && !p.dim {
+                    sep(out);
+                    out.push('2');
                 }
             }
+            if self.italic != p.italic {
+                sep(out);
+                out.push_str(if self.italic { "3" } else { "23" });
+            }
+            if u_now != u_prev {
+                sep(out);
+                out.push_str(if u_now { "4" } else { "24" });
+            }
+            if self.underline_color != p.underline_color {
+                sep(out);
+                if let Some(uc) = self.underline_color {
+                    out.push_str("58;2;");
+                    push_rgb_params(out, uc);
+                } else {
+                    out.push_str("59");
+                }
+            }
+            if self.strike != p.strike {
+                sep(out);
+                out.push_str(if self.strike { "9" } else { "29" });
+            }
+            if fg != pfg {
+                sep(out);
+                out.push_str("38;2;");
+                push_rgb_params(out, fg);
+            }
+            if bg != pbg {
+                sep(out);
+                out.push_str("48;2;");
+                push_rgb_params(out, bg);
+            }
+            if out.len() > start_len {
+                out.push('m');
+            }
+            return;
         }
-        let _ = write!(
-            out,
-            "\x1b[0;38;2;{};{};{};48;2;{};{};{}",
-            fg.0, fg.1, fg.2, bg.0, bg.1, bg.2
-        );
+
+        out.push_str("\x1b[0;38;2;");
+        push_rgb_params(out, fg);
+        out.push_str(";48;2;");
+        push_rgb_params(out, bg);
         if self.bold {
             out.push_str(";1");
         }
@@ -143,7 +226,8 @@ impl Style {
             out.push_str(";4");
         }
         if let Some(uc) = self.underline_color {
-            let _ = write!(out, ";58;2;{};{};{}", uc.0, uc.1, uc.2);
+            out.push_str(";58;2;");
+            push_rgb_params(out, uc);
         }
         if self.strike {
             out.push_str(";9");
@@ -424,8 +508,10 @@ pub struct RowBuf {
 
 impl RowBuf {
     pub fn new(row_1based: usize, cols: usize, default_fg: Rgb, default_bg: Rgb) -> Self {
-        let mut out = String::with_capacity(cols * 2);
-        let _ = write!(out, "\x1b[{row_1based};1H");
+        let mut out = String::with_capacity(cols.saturating_mul(2).max(32));
+        out.push_str("\x1b[");
+        push_usize(&mut out, row_1based);
+        out.push_str(";1H");
         Self {
             out,
             used: 0,
@@ -436,27 +522,109 @@ impl RowBuf {
         }
     }
 
-    pub fn push(&mut self, text: &str, style: Style) {
-        if self.used >= self.cols || text.is_empty() {
+    /// Emit `count` spaces with `bg` without allocating a temporary `String` or changing `fg`.
+    pub fn push_spaces(&mut self, count: usize, bg: Rgb) {
+        if count == 0 || self.used >= self.cols {
+            return;
+        }
+        let take = count.min(self.cols - self.used);
+        self.apply_space_bg(bg);
+        const SPACES: &str = "                                                                ";
+        let mut rem = take;
+        while rem > 0 {
+            let n = rem.min(SPACES.len());
+            self.out.push_str(&SPACES[..n]);
+            rem -= n;
+        }
+        self.used += take;
+    }
+
+    /// Emit `count` copies of `ch` (width 1) with `style` without heap allocation.
+    pub fn push_repeat(&mut self, ch: char, count: usize, style: Style) {
+        if count == 0 || self.used >= self.cols {
+            return;
+        }
+        if ch == ' ' && !style.underline && style.underline_color.is_none() && !style.strike {
+            self.push_spaces(count, style.bg.unwrap_or(self.default_bg));
+            return;
+        }
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+        let avail_reps = (self.cols - self.used) / cw;
+        let take = count.min(avail_reps);
+        if take == 0 {
             return;
         }
         if self.last_style != Some(style) {
             style.write_sgr_diff(&mut self.out, self.last_style, self.default_fg, self.default_bg);
             self.last_style = Some(style);
         }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        for _ in 0..take {
+            self.out.push_str(s);
+        }
+        self.used += take * cw;
+    }
+
+    #[inline]
+    fn apply_space_bg(&mut self, bg: Rgb) {
+        if let Some(mut p) = self.last_style {
+            let p_clean = !p.underline && p.underline_color.is_none() && !p.strike;
+            if p_clean {
+                let pbg = p.bg.unwrap_or(self.default_bg);
+                if pbg != bg {
+                    self.out.push_str("\x1b[48;2;");
+                    push_rgb_params(&mut self.out, bg);
+                    self.out.push('m');
+                    p.bg = Some(bg);
+                    self.last_style = Some(p);
+                }
+                return;
+            }
+        }
+        let st = Style::new().bg(bg);
+        st.write_sgr_diff(&mut self.out, self.last_style, self.default_fg, self.default_bg);
+        self.last_style = Some(st);
+    }
+
+    pub fn push(&mut self, text: &str, style: Style) {
+        if self.used >= self.cols || text.is_empty() {
+            return;
+        }
         if text.is_ascii() {
             let avail = self.cols - self.used;
             let bytes = text.as_bytes();
             let take = bytes.len().min(avail);
-            for &b in &bytes[..take] {
-                if b < 0x20 || b == 0x7f {
-                    self.out.push(' ');
-                } else {
-                    self.out.push(b as char);
+            let slice = &bytes[..take];
+            let all_spaces = slice.iter().all(|&b| b == b' ');
+            if all_spaces && !style.underline && style.underline_color.is_none() && !style.strike {
+                self.apply_space_bg(style.bg.unwrap_or(self.default_bg));
+                // Safe because every byte is 0x20 (ASCII space)
+                self.out.push_str(&text[..take]);
+                self.used += take;
+                return;
+            }
+            if self.last_style != Some(style) {
+                style.write_sgr_diff(&mut self.out, self.last_style, self.default_fg, self.default_bg);
+                self.last_style = Some(style);
+            }
+            if slice.iter().all(|&b| b >= 0x20 && b != 0x7f) {
+                self.out.push_str(&text[..take]);
+            } else {
+                for &b in slice {
+                    if b < 0x20 || b == 0x7f {
+                        self.out.push(' ');
+                    } else {
+                        self.out.push(b as char);
+                    }
                 }
             }
             self.used += take;
             return;
+        }
+        if self.last_style != Some(style) {
+            style.write_sgr_diff(&mut self.out, self.last_style, self.default_fg, self.default_bg);
+            self.last_style = Some(style);
         }
         for ch in text.chars() {
             let cw = if ch == '\t' {
@@ -496,36 +664,97 @@ impl RowBuf {
 
     pub fn pad(&mut self, bg: Rgb) {
         if self.used < self.cols {
-            let st = Style::new().bg(bg);
-            if self.last_style != Some(st) {
-                st.write_sgr_diff(&mut self.out, self.last_style, self.default_fg, self.default_bg);
-                self.last_style = Some(st);
+            // BCE (`\x1b[K`) only uses the active background color — never reset fg/attrs!
+            match self.last_style {
+                Some(mut p) => {
+                    if p.bg.unwrap_or(self.default_bg) != bg {
+                        self.out.push_str("\x1b[48;2;");
+                        push_rgb_params(&mut self.out, bg);
+                        self.out.push('m');
+                        p.bg = Some(bg);
+                        self.last_style = Some(p);
+                    }
+                }
+                None => {
+                    self.out.push_str("\x1b[0;48;2;");
+                    push_rgb_params(&mut self.out, bg);
+                    self.out.push('m');
+                    // Note: fg wasn't emitted, so keep `last_style = None` if anything follows.
+                }
             }
-            // BCE (Background Color Erase): 3 bytes instead of up to 120 spaces!
             self.out.push_str("\x1b[K");
             self.used = self.cols;
         }
     }
 
+    /// Finish a row with a 1-column right-edge scrollbar using BCE (`\x1b[K`) + CHA (`\x1b[colG`)
+    /// instead of emitting up to 100+ literal space bytes!
+    pub fn finish_with_scrollbar(
+        mut self,
+        row_bg: Rgb,
+        bar_bg: Rgb,
+        on_thumb: bool,
+        thumb_fg: Rgb,
+    ) -> String {
+        if self.cols <= 1 {
+            return self.finish(row_bg);
+        }
+        if !on_thumb && row_bg == bar_bg {
+            return self.finish(bar_bg);
+        }
+        let target_pad = self.cols - 1;
+        if self.used < target_pad {
+            let gap = target_pad - self.used;
+            if gap <= 8 {
+                self.push_spaces(gap, row_bg);
+            } else {
+                // BCE erases the entire remainder of the line in 3 bytes, then CHA jumps to last col!
+                self.pad(row_bg);
+                self.out.push_str("\x1b[");
+                push_usize(&mut self.out, self.cols);
+                self.out.push('G');
+                self.used = target_pad;
+            }
+        }
+        if self.used < self.cols {
+            if on_thumb {
+                self.push("┃", Style::new().fg(thumb_fg).bg(bar_bg));
+            } else {
+                self.push_spaces(1, bar_bg);
+            }
+        }
+        self.out
+    }
+
     pub fn finish(mut self, bg: Rgb) -> String {
         self.pad(bg);
-        self.out.push_str("\x1b[0m");
         self.out
     }
 }
 
-/// Diff-based screen composer with hardware ANSI scroll-region support (DECSTBM).
-/// Only emits changed rows — and on vertical scroll shifts the terminal's GPU buffer
-/// in ~14 bytes so only the 1-3 newly exposed lines travel over the wire!
+/// Terminal hardware cursor state tracked across frames to suppress redundant cursor escapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorState {
+    Hidden,
+    Visible { row: usize, col: usize, shape: u8 },
+}
+
+/// Diff-based screen composer with hardware ANSI scroll-region support (DECSTBM)
+/// and cursor-state deduplication. Only emits changed rows — and on vertical scroll shifts
+/// the terminal's GPU buffer in ~14 bytes so only newly exposed lines travel over the wire.
 #[derive(Default)]
 pub struct ScreenDiff {
     prev: Vec<String>,
     last_cols: usize,
+    last_cursor: Option<CursorState>,
+    last_shape: Option<u8>,
 }
 
 impl ScreenDiff {
     pub fn invalidate(&mut self) {
         self.prev.clear();
+        self.last_cursor = None;
+        self.last_shape = None;
     }
 
     /// Emit a hardware scroll region shift for rows `[top_0based..bot_0based_excl]`
@@ -585,7 +814,59 @@ impl ScreenDiff {
                 out.push_str(line);
             }
         }
+        if !out.is_empty() {
+            out.push_str("\x1b[0m");
+        }
         self.prev = rows;
+        out
+    }
+
+    /// Compose a complete minimal wire frame from optional `prefix`, new `rows`, optional
+    /// `suffix_extra` (e.g. Kitty graphics), and target `cursor`. Returns an empty string
+    /// (zero bytes transmitted!) when nothing visually changed.
+    pub fn compose_frame(
+        &mut self,
+        cols: usize,
+        prefix: &str,
+        rows: Vec<String>,
+        suffix_extra: &str,
+        cursor: CursorState,
+    ) -> String {
+        let diff_body = self.diff(cols, rows);
+        let body_changed = !prefix.is_empty() || !diff_body.is_empty() || !suffix_extra.is_empty();
+        let cursor_changed = self.last_cursor != Some(cursor);
+        if !body_changed && !cursor_changed {
+            return String::new();
+        }
+        let mut out = String::with_capacity(prefix.len() + diff_body.len() + suffix_extra.len() + 24);
+        out.push_str(prefix);
+        out.push_str(&diff_body);
+        out.push_str(suffix_extra);
+        match cursor {
+            CursorState::Hidden => {
+                if self.last_cursor != Some(CursorState::Hidden) {
+                    out.push_str("\x1b[?25l");
+                }
+            }
+            CursorState::Visible { row, col, shape } => {
+                // Always reposition if cursor moved or drawing moved the terminal cursor.
+                out.push_str("\x1b[");
+                push_usize(&mut out, row + 1);
+                out.push(';');
+                push_usize(&mut out, col + 1);
+                out.push('H');
+                if self.last_shape != Some(shape) {
+                    out.push_str("\x1b[");
+                    push_u8(&mut out, shape);
+                    out.push_str(" q");
+                    self.last_shape = Some(shape);
+                }
+                if !matches!(self.last_cursor, Some(CursorState::Visible { .. })) {
+                    out.push_str("\x1b[?25h");
+                }
+            }
+        }
+        self.last_cursor = Some(cursor);
         out
     }
 }
@@ -1103,5 +1384,76 @@ mod tests {
         assert_eq!(inp.selected_text().as_deref(), Some("hi"));
         assert_eq!(inp.handle_key(Key::Backspace, Modifiers::default()), (true, true));
         assert_eq!(inp.as_str(), " !orld");
+    }
+
+    #[test]
+    fn test_incremental_sgr_and_bce_scrollbar_wire_savings() {
+        let fg = Rgb(200, 210, 220);
+        let bg = Rgb(20, 21, 24);
+        let kw = Rgb(180, 140, 240);
+        let thumb = Rgb(80, 85, 95);
+
+        // 1. Incremental bold toggle never re-emits unchanged bg or full reset
+        let mut s = String::new();
+        let st_plain = Style::new().fg(fg).bg(bg);
+        let st_kw = Style::new().fg(kw).bg(bg).bold();
+        st_kw.write_sgr_diff(&mut s, Some(st_plain), fg, bg);
+        assert_eq!(s, "\x1b[1;38;2;180;140;240m");
+        assert!(!s.contains("48;2;"), "unchanged bg must not be re-emitted");
+        s.clear();
+        st_plain.write_sgr_diff(&mut s, Some(st_kw), fg, bg);
+        assert_eq!(s, "\x1b[22;38;2;200;210;220m");
+
+        // 2. Non-thumb row on a 120-col screen ends in bare BCE `\x1b[K` with zero trailing spaces
+        let mut rb = RowBuf::new(2, 120, fg, bg);
+        rb.push("fn ", st_kw);
+        rb.push("main()", st_plain);
+        let row = rb.finish_with_scrollbar(bg, bg, false, thumb);
+        assert!(row.ends_with("\x1b[K"), "got: {row:?}");
+        assert!(!row.contains("        "), "must not emit long runs of trailing spaces");
+        assert!(row.len() < 120, "wire bytes should stay tiny: {}", row.len());
+
+        // 3. Thumb row uses BCE + CHA `\x1b[120G` instead of 100 literal spaces
+        let mut rb2 = RowBuf::new(3, 120, fg, bg);
+        rb2.push("let x = 1;", st_plain);
+        let row2 = rb2.finish_with_scrollbar(bg, bg, true, thumb);
+        assert!(row2.contains("\x1b[K\x1b[120G"), "got: {row2:?}");
+        assert!(row2.contains("┃"));
+        assert!(!row2.contains("        "));
+    }
+
+    #[test]
+    fn test_screen_diff_compose_frame_suppresses_noop_and_redundant_cursor() {
+        let mut sd = ScreenDiff::default();
+        let rows = vec!["\x1b[1;1Hhello\x1b[K".to_string()];
+        let f1 = sd.compose_frame(
+            40,
+            "",
+            rows.clone(),
+            "",
+            CursorState::Visible { row: 0, col: 5, shape: 5 },
+        );
+        assert!(f1.contains("hello"));
+        assert!(f1.contains("\x1b[5 q\x1b[?25h"));
+
+        // Identical frame + identical cursor -> 0 bytes!
+        let f2 = sd.compose_frame(
+            40,
+            "",
+            rows.clone(),
+            "",
+            CursorState::Visible { row: 0, col: 5, shape: 5 },
+        );
+        assert!(f2.is_empty(), "expected 0 bytes for no-op redraw, got {f2:?}");
+
+        // Cursor moves right without changing shape/visibility -> only CUP `\x1b[1;7H`!
+        let f3 = sd.compose_frame(
+            40,
+            "",
+            rows,
+            "",
+            CursorState::Visible { row: 0, col: 6, shape: 5 },
+        );
+        assert_eq!(f3, "\x1b[1;7H");
     }
 }

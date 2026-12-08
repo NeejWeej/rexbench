@@ -1,5 +1,5 @@
 use crate::term::{Event, Key, MouseBtn, MouseKind, RawTerminal, TermSize, take_resized};
-use crate::theme::{RowBuf, Style, Theme};
+use crate::theme::{CursorState, RowBuf, ScreenDiff, Style, Theme};
 
 use super::read_event_batch;
 
@@ -14,6 +14,8 @@ pub fn run_help_modal() -> std::io::Result<()> {
     let mut sz = TermSize::query(libc::STDIN_FILENO);
     let mut scroll = 0usize;
     let mut input_buf = Vec::new();
+    let mut screen = ScreenDiff::default();
+    let mut last_scroll: Option<(usize, usize)> = None;
     let mut dirty = true;
 
     let lines: &[(&str, &str)] = &[
@@ -58,21 +60,23 @@ pub fn run_help_modal() -> std::io::Result<()> {
     loop {
         if take_resized() {
             sz = TermSize::query(libc::STDIN_FILENO);
+            screen.invalidate();
+            last_scroll = None;
             dirty = true;
         }
         if dirty {
             let cols = sz.cols;
             let rows = sz.rows;
-            let mut frame = String::with_capacity(cols * rows * 5);
+            let mut screen_rows: Vec<String> = Vec::with_capacity(rows);
 
             let mut rb = RowBuf::new(1, cols, theme.fg, theme.bar_bg);
             rb.push(" Rexbench Help ", Style::new().fg(theme.heading_fg).bg(theme.bar_bg).bold());
             let close_lbl = " Esc or q to close ";
             if cols > rb.used + close_lbl.len() {
-                rb.push(&" ".repeat(cols - rb.used - close_lbl.len()), Style::new().bg(theme.bar_bg));
+                rb.push_spaces(cols - rb.used - close_lbl.len(), theme.bar_bg);
                 rb.push(close_lbl, Style::new().fg(theme.dim_fg).bg(theme.bar_bg));
             }
-            frame.push_str(&rb.finish(theme.bar_bg));
+            screen_rows.push(rb.finish(theme.bar_bg));
 
             let body_h = rows.saturating_sub(2);
             for i in 0..body_h {
@@ -88,19 +92,30 @@ pub fn run_help_modal() -> std::io::Result<()> {
                         rb.push(desc, Style::new().fg(theme.fg).bg(theme.bg));
                     }
                 }
-                frame.push_str(&rb.finish(theme.bg));
+                screen_rows.push(rb.finish(theme.bg));
             }
 
             if rows >= 2 {
                 let mut rb = RowBuf::new(rows, cols, theme.dim_fg, theme.bar_bg);
                 rb.push("  Mouse wheel or ↑/↓ to scroll · Esc / q / click anywhere to close", Style::new().fg(theme.dim_fg).bg(theme.bar_bg));
-                frame.push_str(&rb.finish(theme.bar_bg));
+                screen_rows.push(rb.finish(theme.bar_bg));
             }
+            let prefix = if let Some((h0, s0)) = last_scroll {
+                if h0 == body_h && s0 != scroll && body_h >= 4 {
+                    screen.scroll_region(cols, rows, 1, 1 + body_h, (scroll as isize) - (s0 as isize))
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            last_scroll = Some((body_h, scroll));
+            let frame = screen.compose_frame(cols, &prefix, screen_rows, "", CursorState::Hidden);
             let _ = term.write_all(&frame);
             dirty = false;
         }
 
-        let Some(evs) = read_event_batch(&mut input_buf, 100) else {
+        let Some(evs) = read_event_batch(&mut input_buf, 1000) else {
             break;
         };
         for ev in evs {
@@ -116,12 +131,14 @@ pub fn run_help_modal() -> std::io::Result<()> {
                         dirty = false;
                     } else {
                         theme = Theme::from_terminal(tbg, tfg, None);
+                        screen.invalidate();
                     }
                 }
                 Event::ColorScheme { light } => {
                     tbg = None;
                     tfg = None;
                     theme = Theme::from_terminal(None, None, Some(light));
+                    screen.invalidate();
                     term.query_theme();
                 }
                 Event::Mouse { kind, .. } => match kind {

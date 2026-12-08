@@ -21,7 +21,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fuzzy::{fuzzy_match, list_project_files, parse_query};
-use crate::git::{GitKind, GitRefItem, GitStatus, recent_commits, run_git_status_msg, toplevel};
+use crate::git::{
+    GitKind, GitRefItem, GitStatus, git_head_fingerprint, recent_commits, run_git_status_msg,
+    toplevel,
+};
 use crate::history::save_snapshot;
 use crate::ipc::{
     IpcMsg, Settings, load_current_file, load_focused_editor, load_settings, pane_socket,
@@ -35,7 +38,9 @@ use crate::term::{
     Event, Key, Modifiers, MouseBtn, MouseKind, RawTerminal, TermSize, drain_stdin,
     parse_events_opts, take_resized,
 };
-use crate::theme::{LineInput, Rgb, RowBuf, ScreenDiff, Style, Theme, icon_for, str_width, truncate};
+use crate::theme::{
+    CursorState, LineInput, Rgb, RowBuf, ScreenDiff, Style, Theme, icon_for, str_width, truncate,
+};
 
 const HIDDEN: &[&str] = &[".git", ".DS_Store"];
 
@@ -578,6 +583,7 @@ struct Sidebar {
     window_id: String,
     cached_editor: Option<String>,
     screen: ScreenDiff,
+    last_scroll_view: Option<(u8, usize, usize, usize, usize)>,
     theme: Theme,
     term_bg: Option<Rgb>,
     term_fg: Option<Rgb>,
@@ -585,6 +591,7 @@ struct Sidebar {
     file_op: Option<FileOp>,
     status_msg: Option<(String, Instant)>,
     last_git_poll: Instant,
+    git_poll_interval: Duration,
     git_tx: Sender<(PathBuf, Option<String>, bool)>,
     git_rx: Receiver<(PathBuf, Option<String>, bool, GitStatus, Vec<GitRefItem>)>,
     find: SidebarFind,
@@ -612,11 +619,13 @@ impl Sidebar {
         let session_id = who.as_ref().map(|w| w.session_id.clone()).unwrap_or_default();
         let window_id = who.as_ref().map(|w| w.window_id.clone()).unwrap_or_default();
 
-        // Background git status + recent commits worker
+        // Background git status + recent commits worker (caches `git log` by HEAD fingerprint)
         let (git_req_tx, git_req_rx) = mpsc::channel::<(PathBuf, Option<String>, bool)>();
         let (git_res_tx, git_res_rx) =
             mpsc::channel::<(PathBuf, Option<String>, bool, GitStatus, Vec<GitRefItem>)>();
         thread::spawn(move || {
+            let mut last_commit_key: Option<(PathBuf, Option<String>)> = None;
+            let mut cached_commits: Vec<GitRefItem> = Vec::new();
             while let Ok((mut r, mut cref, mut bm)) = git_req_rx.recv() {
                 while let Ok((nr, ncref, nbm)) = git_req_rx.try_recv() {
                     r = nr;
@@ -625,8 +634,16 @@ impl Sidebar {
                 }
                 let st = GitStatus::load_against(&r, cref.as_deref(), bm);
                 let cmts = if st.is_repo {
-                    recent_commits(&r, 20)
+                    let fp = git_head_fingerprint(&r);
+                    let key = (r.clone(), fp);
+                    if last_commit_key.as_ref() != Some(&key) || cached_commits.is_empty() {
+                        cached_commits = recent_commits(&r, 20);
+                        last_commit_key = Some(key);
+                    }
+                    cached_commits.clone()
                 } else {
+                    last_commit_key = None;
+                    cached_commits.clear();
                     Vec::new()
                 };
                 if git_res_tx.send((r, cref, bm, st, cmts)).is_err() {
@@ -676,6 +693,7 @@ impl Sidebar {
             window_id,
             cached_editor: None,
             screen: ScreenDiff::default(),
+            last_scroll_view: None,
             theme: Theme::from_terminal(None, None, None),
             term_bg: None,
             term_fg: None,
@@ -683,6 +701,7 @@ impl Sidebar {
             file_op: None,
             status_msg: None,
             last_git_poll: Instant::now(),
+            git_poll_interval: Duration::from_secs(4),
             git_tx: git_req_tx,
             git_rx: git_res_rx,
             find: SidebarFind::new(),
@@ -2004,24 +2023,14 @@ impl Sidebar {
                         }
                     }
                 }
-                if cols > 1 {
-                    let pad = cols - 1;
-                    if rb.used < pad {
-                        rb.push(&" ".repeat(pad - rb.used), Style::new().bg(row_bg));
-                    }
-                    let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
-                    rb.push(
-                        if on_thumb { "┃" } else { " " },
-                        Style::new().fg(t.thumb_fg).bg(bg),
-                    );
-                }
-                screen_rows.push(rb.finish(bg));
+                let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
+                screen_rows.push(rb.finish_with_scrollbar(row_bg, bg, on_thumb, t.thumb_fg));
             }
 
             if footer_rows == 2 {
                 let sep_row = rows - 2;
                 let mut rb = RowBuf::new(sep_row + 1, cols, t.guide_fg, bg);
-                rb.push(&"─".repeat(cols), Style::new().fg(t.guide_fg).bg(bg));
+                rb.push_repeat('─', cols, Style::new().fg(t.guide_fg).bg(bg));
                 screen_rows.push(rb.finish(bg));
                 let shell_label = if self.missing_term { "Restore Shell" } else { "+ Shell" };
                 let bot_items: Vec<(&str, BtnAction, bool, bool)> = if compact {
@@ -2043,14 +2052,12 @@ impl Sidebar {
             }
 
             self.hits = new_hits;
-            let diff_frame = self.screen.diff(cols, screen_rows);
-            let mut packet = String::with_capacity(diff_frame.len() + 32);
-            packet.push_str(&diff_frame);
-            if let Some((cy, cx)) = hw_cursor {
-                packet.push_str(&format!("\x1b[{};{}H\x1b[5 q\x1b[?25h", cy + 1, cx + 1));
-            } else {
-                packet.push_str("\x1b[?25l");
-            }
+            let prefix = self.scroll_region_prefix(1, cols, rows, list_start, list_h, self.git_panel.top, 0);
+            let cursor = match hw_cursor {
+                Some((cy, cx)) => CursorState::Visible { row: cy, col: cx, shape: 5 },
+                None => CursorState::Hidden,
+            };
+            let packet = self.screen.compose_frame(cols, &prefix, screen_rows, "", cursor);
             let _ = term.write_all(&packet);
             return;
         }
@@ -2192,24 +2199,14 @@ impl Sidebar {
                         printed += 1;
                     }
                 }
-                if cols > 1 {
-                    let pad = cols - 1;
-                    if rb.used < pad {
-                        rb.push(&" ".repeat(pad - rb.used), Style::new().bg(row_bg));
-                    }
-                    let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
-                    rb.push(
-                        if on_thumb { "┃" } else { " " },
-                        Style::new().fg(t.thumb_fg).bg(bg),
-                    );
-                }
-                screen_rows.push(rb.finish(bg));
+                let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
+                screen_rows.push(rb.finish_with_scrollbar(row_bg, bg, on_thumb, t.thumb_fg));
             }
 
             if footer_rows == 2 {
                 let sep_row = rows - 2;
                 let mut rb = RowBuf::new(sep_row + 1, cols, t.guide_fg, bg);
-                rb.push(&"─".repeat(cols), Style::new().fg(t.guide_fg).bg(bg));
+                rb.push_repeat('─', cols, Style::new().fg(t.guide_fg).bg(bg));
                 screen_rows.push(rb.finish(bg));
                 let shell_label = if self.missing_term { "Restore Shell" } else { "+ Shell" };
                 let bot_items: Vec<(&str, BtnAction, bool, bool)> = if compact {
@@ -2231,14 +2228,12 @@ impl Sidebar {
             }
 
             self.hits = new_hits;
-            let diff_frame = self.screen.diff(cols, screen_rows);
-            let mut packet = String::with_capacity(diff_frame.len() + 32);
-            packet.push_str(&diff_frame);
-            if let Some((cy, cx)) = hw_cursor {
-                packet.push_str(&format!("\x1b[{};{}H\x1b[5 q\x1b[?25h", cy + 1, cx + 1));
-            } else {
-                packet.push_str("\x1b[?25l");
-            }
+            let prefix = self.scroll_region_prefix(2, cols, rows, list_start, list_h, self.find.top, 0);
+            let cursor = match hw_cursor {
+                Some((cy, cx)) => CursorState::Visible { row: cy, col: cx, shape: 5 },
+                None => CursorState::Hidden,
+            };
+            let packet = self.screen.compose_frame(cols, &prefix, screen_rows, "", cursor);
             let _ = term.write_all(&packet);
             return;
         }
@@ -2477,24 +2472,14 @@ impl Sidebar {
                         }
                     }
                 }
-                if cols > 1 {
-                    let pad = cols - 1;
-                    if rb.used < pad {
-                        rb.push(&" ".repeat(pad - rb.used), Style::new().bg(row_bg));
-                    }
-                    let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
-                    rb.push(
-                        if on_thumb { "┃" } else { " " },
-                        Style::new().fg(t.thumb_fg).bg(bg),
-                    );
-                }
-                screen_rows.push(rb.finish(bg));
+                let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
+                screen_rows.push(rb.finish_with_scrollbar(row_bg, bg, on_thumb, t.thumb_fg));
             }
 
             if footer_rows == 2 {
                 let sep_row = rows - 2;
                 let mut rb = RowBuf::new(sep_row + 1, cols, t.guide_fg, bg);
-                rb.push(&"─".repeat(cols), Style::new().fg(t.guide_fg).bg(bg));
+                rb.push_repeat('─', cols, Style::new().fg(t.guide_fg).bg(bg));
                 screen_rows.push(rb.finish(bg));
                 let shell_label = if self.missing_term { "Restore Shell" } else { "+ Shell" };
                 let bot_items: Vec<(&str, BtnAction, bool, bool)> = if compact {
@@ -2516,14 +2501,12 @@ impl Sidebar {
             }
 
             self.hits = new_hits;
-            let diff_frame = self.screen.diff(cols, screen_rows);
-            let mut packet = String::with_capacity(diff_frame.len() + 32);
-            packet.push_str(&diff_frame);
-            if let Some((cy, cx)) = hw_cursor {
-                packet.push_str(&format!("\x1b[{};{}H\x1b[5 q\x1b[?25h", cy + 1, cx + 1));
-            } else {
-                packet.push_str("\x1b[?25l");
-            }
+            let prefix = self.scroll_region_prefix(3, cols, rows, list_start, list_h, self.search.top, 0);
+            let cursor = match hw_cursor {
+                Some((cy, cx)) => CursorState::Visible { row: cy, col: cx, shape: 5 },
+                None => CursorState::Hidden,
+            };
+            let packet = self.screen.compose_frame(cols, &prefix, screen_rows, "", cursor);
             let _ = term.write_all(&packet);
             return;
         }
@@ -2775,19 +2758,9 @@ impl Sidebar {
                 }
             }
 
-            if cols > 1 {
-                if rb.used < content_cols {
-                    rb.push(&" ".repeat(content_cols - rb.used), Style::new().bg(row_bg));
-                }
-                let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
-                rb.push(
-                    if on_thumb { "┃" } else { " " },
-                    Style::new()
-                        .fg(if self.dragging_vscroll { t.accent } else { t.thumb_fg })
-                        .bg(bg),
-                );
-            }
-            screen_rows.push(rb.finish(bg));
+            let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
+            let thumb_fg = if self.dragging_vscroll { t.accent } else { t.thumb_fg };
+            screen_rows.push(rb.finish_with_scrollbar(row_bg, bg, on_thumb, thumb_fg));
         }
 
         // Optional bottom horizontal scrollbar (when long paths overflow sidebar width)
@@ -2925,11 +2898,34 @@ impl Sidebar {
         }
 
         self.hits = new_hits;
-        let diff_frame = self.screen.diff(cols, screen_rows);
-        let mut packet = String::with_capacity(diff_frame.len() + 16);
-        packet.push_str(&diff_frame);
-        packet.push_str("\x1b[?25l");
+        let prefix = self.scroll_region_prefix(0, cols, rows, body_start, body_h, self.top, self.scroll_x);
+        let packet = self.screen.compose_frame(cols, &prefix, screen_rows, "", CursorState::Hidden);
         let _ = term.write_all(&packet);
+    }
+
+    fn scroll_region_prefix(
+        &mut self,
+        panel: u8,
+        cols: usize,
+        rows: usize,
+        body_start: usize,
+        body_h: usize,
+        top: usize,
+        scroll_x: usize,
+    ) -> String {
+        let cur = (panel, body_start, body_h, top, scroll_x);
+        let out = if let Some((p0, s0, h0, t0, x0)) = self.last_scroll_view {
+            if p0 == panel && s0 == body_start && h0 == body_h && x0 == scroll_x && t0 != top && body_h >= 4 {
+                let delta = (top as isize) - (t0 as isize);
+                self.screen.scroll_region(cols, rows, body_start, body_start + body_h, delta)
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        self.last_scroll_view = Some(cur);
+        out
     }
 
     fn jump_vscroll(&mut self, row: usize, sz: TermSize) {
@@ -3735,6 +3731,7 @@ pub fn run_sidebar(
     let mut input_buf: Vec<u8> = Vec::new();
     let mut dirty = true;
     let mut last_theme_poll = Instant::now();
+    let mut seen_color_scheme = false;
     let mut last_input_at = Instant::now();
 
     loop {
@@ -3749,11 +3746,15 @@ pub fn run_sidebar(
                 sb.status = st;
                 sb.commits = cmts;
                 if changed {
+                    sb.git_poll_interval = Duration::from_secs(4);
                     sb.rebuild_rows();
                     if sb.git_panel.open {
                         sb.git_panel.rebuild(&sb.status);
                     }
                     dirty = true;
+                } else if last_input_at.elapsed() >= Duration::from_secs(8) {
+                    // Exponential idle backoff (4s -> 8s -> 16s -> 30s) when repo & user are idle
+                    sb.git_poll_interval = (sb.git_poll_interval * 2).min(Duration::from_secs(30));
                 }
             }
         }
@@ -3810,6 +3811,7 @@ pub fn run_sidebar(
                     dirty = true;
                 }
                 IpcMsg::Refresh => {
+                    sb.git_poll_interval = Duration::from_secs(4);
                     sb.request_git_refresh();
                     sb.rebuild_rows();
                     dirty = true;
@@ -3822,16 +3824,26 @@ pub fn run_sidebar(
         if take_resized() || cur_sz != sz {
             sz = cur_sz;
             sb.screen.invalidate();
+            sb.last_scroll_view = None;
             dirty = true;
         }
-        if sb.last_git_poll.elapsed() >= Duration::from_secs(3) {
+        if sb.last_git_poll.elapsed() >= sb.git_poll_interval {
             sb.request_git_refresh();
         }
-        if last_theme_poll.elapsed() >= Duration::from_secs(3)
-            && last_input_at.elapsed() >= Duration::from_millis(500)
+        // Only fall back to rare OSC 10/11 polling if the terminal doesn't support CSI ?2031/?997!
+        if !seen_color_scheme
+            && last_theme_poll.elapsed() >= Duration::from_secs(60)
+            && last_input_at.elapsed() >= Duration::from_secs(2)
         {
             last_theme_poll = Instant::now();
             term.query_theme();
+        }
+        // Clear expired toast status message so footer updates cleanly without extra polling
+        if let Some((_, exp)) = sb.status_msg {
+            if Instant::now() >= exp {
+                sb.status_msg = None;
+                dirty = true;
+            }
         }
         if dirty {
             sb.draw(&term, sz);
@@ -3850,13 +3862,25 @@ pub fn run_sidebar(
                 revents: 0,
             },
         ];
+        let now = Instant::now();
         let pending_esc = input_buf.as_slice() == b"\x1b";
-        let poll_ms = if pending_esc {
-            30
-        } else if sb.search.pending_at.is_some() {
-            40
+        let poll_ms: i32 = if pending_esc {
+            25
         } else {
-            250
+            let mut wait_ms = sb
+                .git_poll_interval
+                .saturating_sub(sb.last_git_poll.elapsed())
+                .as_millis()
+                .clamp(50, 5000) as i32;
+            if let Some(when) = sb.search.pending_at {
+                let rem = when.saturating_duration_since(now).as_millis() as i32;
+                wait_ms = wait_ms.min(rem.max(10));
+            }
+            if let Some((_, exp)) = sb.status_msg {
+                let rem = exp.saturating_duration_since(now).as_millis() as i32;
+                wait_ms = wait_ms.min(rem.max(50));
+            }
+            wait_ms
         };
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, poll_ms) };
         if rc > 0 {
@@ -3906,7 +3930,10 @@ pub fn run_sidebar(
                         _ => {}
                     }
                     if matches!(ev, Event::ColorScheme { .. }) {
+                        seen_color_scheme = true;
                         term.query_theme();
+                    } else if !matches!(ev, Event::ThemeColor { .. }) {
+                        sb.git_poll_interval = Duration::from_secs(4);
                     }
                     let (keep, changed) = sb.handle_event(ev, sz);
                     if !keep {

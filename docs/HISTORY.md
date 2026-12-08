@@ -501,3 +501,65 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
 - **Untested**: physical iPad/macOS Rex client touch/trackpad gestures, live
   Safari rendering of `/__rexbench_view` and `/__rexbench_diff` via `rex open`
   over SSH, and macOS arm64 compilation (will be validated by CI on PR).
+
+## Low-bandwidth wire encoding & low-CPU idle/active optimization (2026-12-08)
+
+- **Why**: Keep Rexbench crisp and responsive over high-latency or lossy SSH /
+  mobile connections while slashing background CPU wakeups and git subprocess
+  churn when idle.
+- **Wire data transfer reductions (`src/theme.rs`, `src/editor.rs`, `src/sidebar.rs`,
+  `src/vterm.rs`, `src/modals/{git,history,help,palette,search}.rs`, `src/liveserver.rs`)**:
+  - **Incremental SGR diffing & zero-alloc row rendering (`src/theme.rs`)**:
+    `Style::write_sgr_diff` now emits only changed attribute codes (`1`/`22`,
+    `3`/`23`, `4`/`24`, `9`/`29`, `58`/`59`) and changed RGB channels without
+    full `\x1b[0;...m` resets or `std::fmt` overhead; `RowBuf::pad` uses
+    bg-only BCE (`\x1b[K`) without resetting fg/attrs; added zero-alloc
+    `push_spaces`/`push_repeat` and `finish_with_scrollbar` (`\x1b[K` + CHA
+    `\x1b[colG`, replacing up to 100+ literal space bytes per row across editor,
+    diff, sidebar, and embedded terminal); emitted a single `\x1b[0m` per diff
+    batch instead of per row; added `ScreenDiff::compose_frame` for zero-byte
+    no-op frames and cursor shape/visibility deduplication.
+  - **Eliminated idle OSC 10/11 theme-polling chatter**: once CSI `?997`
+    (`Event::ColorScheme`) is observed, `rb-editor` and `rb-files` stop periodic
+    3-second OSC 10/11 round-trips completely (falling back to 60s only on
+    terminals without `?2031`/`?997`).
+  - **Cached Kitty inline image uploads (`src/editor.rs`)**: keyed by
+    `(path, mtime, img_id, cols, body_h, cell_px)` so open image tabs are no
+    longer re-read, re-base64-encoded, and re-transmitted on unrelated redraws.
+  - **Embedded terminal & sidebar `DECSTBM` + burst coalescing (`src/vterm.rs`,
+    `src/editor.rs`, `src/sidebar.rs`)**: trimmed trailing default blank cells
+    in `VTerm::render_row`, added `pending_scroll_up` and scrollback `DECSTBM`
+    scroll-region shifts for both top and bottom-split terminals plus all 4
+    sidebar panels, skipped redraws for hidden background terminal output unless
+    the tab title changes, and paced rapid PTY output bursts at ~30fps (33ms)
+    while keeping keyboard/mouse input at 0ms latency.
+  - **Modal `ScreenDiff` & LiveServer long-poll**: wired `ScreenDiff` +
+    `compose_frame` into `rb-git`, `rb-history`, and `rb-help` (plus `DECSTBM`
+    scroll in `rb-help`), and upgraded `/__rexbench_reload` to zero-CPU
+    `Condvar` long-polling (`?since=<rev>`, 15s timeout, instant wake on save,
+    backward-compatible immediate reply without `?since=`).
+- **CPU work reductions (`src/git.rs`, `src/sidebar.rs`, `src/editor.rs`,
+  `src/guard.rs`, `src/vterm.rs`, `src/modals/*.rs`)**:
+  - Collapsed background sidebar git polling from 5 subprocesses every 3s down
+    to 1 `git --no-optional-locks status --porcelain=v1 -b -z ...` by parsing
+    the branch from `-b`, caching `rev-parse --show-prefix`/`--show-toplevel`,
+    and gating `recent_commits` (`git log -n20`) on a zero-subprocess
+    `git_head_fingerprint`; added exponential idle backoff (`4s -> 8s -> 16s -> 30s`)
+    paired with immediate `IpcMsg::Refresh` from `rb-editor` on file save.
+  - Replaced fixed 50–500ms idle poll loops with exact deadline-based `poll()`
+    sleeps in `rb-editor`, `rb-files`, and all modals, pure blocking `rx.recv()`
+    in healthy `rb-guard` tabs (0 idle wakeups), 1000ms idle PTY reader polls,
+    O(1) cached `count_find_matches`, and stack-buffered UTF-8 rendering in
+    `draw_edit_body`.
+- **Verified**: `cargo test --offline` (46/46 passing, 0 warnings, including
+  5 new tests covering incremental SGR/BCE scrollbar bytes, `compose_frame`
+  cursor/no-op suppression, `VTerm` blank-tail trimming & scroll tracking,
+  `LiveServer` long-poll instant wake, and porcelain branch + HEAD fingerprint),
+  `cargo build --release --offline` (2.3 MB binary, 0 warnings),
+  `sh -n install.sh uninstall.sh`, and isolated 120×40 PTY wire-byte benchmarks
+  on a scratch git repo (`REXBENCH_STATE=/tmp/...`) measuring `rb-editor`
+  (0 B over 4.5s idle, 387 B per DECSTBM wheel scroll, 4.61 MB RSS) and
+  `rb-files` (0 B over 4.5s idle, 0 B on no-op events, 4.26 MB RSS).
+- **Untested**: live Rex server E2E (Rex server not running in this sandbox),
+  physical macOS/iPad Rex client rendering over real high-latency SSH/cellular
+  links, and macOS arm64 compilation (will be validated by CI on PR).

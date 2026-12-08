@@ -178,6 +178,8 @@ pub struct VTerm {
     pub pending_replies: Vec<u8>,
     pub theme_fg: Rgb,
     pub theme_bg: Rgb,
+    /// Full-pane primary-screen upward scroll count accumulated since last draw (for DECSTBM).
+    pub pending_scroll_up: usize,
 }
 
 impl VTerm {
@@ -223,7 +225,12 @@ impl VTerm {
             pending_replies: Vec::new(),
             theme_fg: fg,
             theme_bg: bg,
+            pending_scroll_up: 0,
         }
+    }
+
+    pub fn take_pending_scroll_up(&mut self) -> usize {
+        std::mem::take(&mut self.pending_scroll_up)
     }
 
     pub fn set_theme_colors(&mut self, fg: Rgb, bg: Rgb) {
@@ -248,14 +255,17 @@ impl VTerm {
             return;
         }
         self.scroll_offset = (self.scroll_offset + lines).min(self.scrollback.len());
+        self.pending_scroll_up = 0;
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
         self.scroll_offset = self.scroll_offset.saturating_sub(lines);
+        self.pending_scroll_up = 0;
     }
 
     pub fn scroll_to_bottom(&mut self) {
         self.scroll_offset = 0;
+        self.pending_scroll_up = 0;
     }
 
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
@@ -264,6 +274,7 @@ impl VTerm {
         if new_cols == self.cols && new_rows == self.rows {
             return;
         }
+        self.pending_scroll_up = 0;
         let mut cur_row = self.cur_row;
         let mut resize_grid = |g: &mut Vec<Vec<Cell>>, push_sb: Option<&mut VecDeque<Vec<Cell>>>| {
             // If shrinking height on primary screen and cursor would be pushed off bottom,
@@ -656,6 +667,9 @@ impl VTerm {
             }
             self.active_grid_mut().insert(bot, vec![blank; cols]);
         }
+        if save_to_sb && self.scroll_offset == 0 {
+            self.pending_scroll_up = self.pending_scroll_up.saturating_add(count);
+        }
     }
 
     fn scroll_region_down(&mut self, n: usize) {
@@ -671,6 +685,7 @@ impl VTerm {
             self.active_grid_mut().remove(bot);
             self.active_grid_mut().insert(top, vec![blank; cols]);
         }
+        self.pending_scroll_up = 0;
     }
 
     fn save_cursor(&mut self) {
@@ -1020,8 +1035,10 @@ impl VTerm {
                 if on && !self.in_alt {
                     self.in_alt = true;
                     self.scroll_offset = 0;
+                    self.pending_scroll_up = 0;
                 } else if !on && self.in_alt {
                     self.in_alt = false;
+                    self.pending_scroll_up = 0;
                 }
             }
             1049 => {
@@ -1037,11 +1054,13 @@ impl VTerm {
                     self.scroll_top = 0;
                     self.scroll_bottom = rows - 1;
                     self.scroll_offset = 0;
+                    self.pending_scroll_up = 0;
                 } else if !on && self.in_alt {
                     self.in_alt = false;
                     self.scroll_top = 0;
                     self.scroll_bottom = self.rows - 1;
                     self.restore_cursor();
+                    self.pending_scroll_up = 0;
                 }
             }
             1000 | 1002 | 1003 => {
@@ -1253,8 +1272,46 @@ impl VTerm {
             && self.cursor_visible
             && view_row == self.cur_row;
 
+        // Trim trailing default blank cells so BCE (`\x1b[K`) erases them in 3 bytes instead of
+        // emitting up to 100+ literal spaces per terminal row!
+        let sel_row_end = sel_ordered.and_then(|(a, b)| {
+            if view_row < a.0 || view_row > b.0 {
+                None
+            } else if view_row == b.0 {
+                Some(b.1.min(text_cols))
+            } else {
+                Some(text_cols)
+            }
+        });
+        let mut render_end = cells.len().min(text_cols);
+        while render_end > 0 {
+            let idx = render_end - 1;
+            if cursor_here && idx == self.cur_col {
+                break;
+            }
+            if sel_row_end.is_some_and(|e| idx < e) {
+                break;
+            }
+            let cell = cells[idx];
+            let is_default_blank = cell.ch == ' '
+                && cell.fg == TermColor::Default
+                && cell.bg == TermColor::Default
+                && cell.flags == 0
+                && cell.link_id == 0;
+            if !is_default_blank {
+                break;
+            }
+            render_end -= 1;
+        }
+        if cursor_here && self.cur_col < text_cols {
+            render_end = render_end.max(self.cur_col + 1);
+        }
+        if let Some(e) = sel_row_end {
+            render_end = render_end.max(e);
+        }
+
         let mut c = 0usize;
-        while c < text_cols {
+        while c < render_end {
             let cell = cells.get(c).copied().unwrap_or_default();
             if (cell.flags & FL_WIDE_CONT) != 0 {
                 c += 1;
@@ -1307,16 +1364,11 @@ impl VTerm {
         }
 
         if let Some((ty, th)) = thumb {
-            if rb.used < text_cols {
-                rb.push(&" ".repeat(text_cols - rb.used), Style::new().bg(theme.bg));
-            }
             let on_thumb = th > 0 && view_row >= ty && view_row < ty + th;
-            rb.push(
-                if on_thumb { "┃" } else { " " },
-                Style::new().fg(theme.thumb_fg).bg(theme.bg),
-            );
+            rb.finish_with_scrollbar(theme.bg, theme.bg, on_thumb, theme.thumb_fg)
+        } else {
+            rb.finish(theme.bg)
         }
-        rb.finish(theme.bg)
     }
 }
 
@@ -1580,7 +1632,8 @@ impl EmbeddedTerm {
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                let rc = unsafe { libc::poll(&mut pfd, 1, 80) };
+                // 1000ms idle poll (SIGHUP on Drop triggers immediate POLLHUP anyway)
+                let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
                 if rc == 0 {
                     continue;
                 }
@@ -1985,5 +2038,23 @@ mod tests {
             vt.process(b"\x1b[c\x1b]10;?\x07");
         }
         assert!(vt.pending_replies.len() <= MAX_PENDING_REPLIES);
+    }
+
+    #[test]
+    fn render_row_trims_trailing_blanks_and_tracks_scroll_up() {
+        let mut vt = VTerm::new(100, 5, Rgb(213, 216, 224), Rgb(27, 28, 31));
+        vt.process(b"$ ls\r\nline1\r\nline2\r\nline3\r\nline4\r\nline5\r\nline6");
+        assert_eq!(vt.take_pending_scroll_up(), 2);
+        assert_eq!(vt.take_pending_scroll_up(), 0);
+
+        let theme = Theme::from_terminal(Some(Rgb(27, 28, 31)), Some(Rgb(213, 216, 224)), None);
+        let row = vt.render_row(0, 2, 100, &theme, None, Some((0, 0)), false);
+        assert!(row.contains("line2"));
+        assert!(row.ends_with("\x1b[K"), "expected BCE tail, got: {row:?}");
+        assert!(
+            !row.contains("        "),
+            "must not transmit trailing spaces on blank cells"
+        );
+        assert!(row.len() < 100, "wire row should stay compact: {} bytes", row.len());
     }
 }

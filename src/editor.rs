@@ -44,7 +44,9 @@ use crate::term::{
     Event, Key, Modifiers, MouseBtn, MouseKind, RawTerminal, TermSize, clipboard_get,
     clipboard_set, drain_stdin, parse_events_opts, take_resized,
 };
-use crate::theme::{LineInput, Rgb, RowBuf, ScreenDiff, Style, Theme, icon_for, str_width, truncate};
+use crate::theme::{
+    CursorState, LineInput, Rgb, RowBuf, ScreenDiff, Style, Theme, icon_for, str_width, truncate,
+};
 use crate::vterm::{EmbeddedTerm, encode_key, encode_mouse_sgr};
 
 const MAX_EDIT_BYTES: u64 = 4 * 1024 * 1024;
@@ -218,6 +220,7 @@ pub struct Doc {
     pub diagnostics: Vec<Diagnostic>,
     pub last_disk_check: Instant,
     pub last_history_snap: Option<Instant>,
+    pub edit_rev: u64,
 }
 
 impl Doc {
@@ -330,6 +333,7 @@ impl Doc {
             diagnostics,
             last_disk_check: Instant::now(),
             last_history_snap: None,
+            edit_rev: 0,
         }
     }
 
@@ -410,6 +414,7 @@ impl Doc {
     }
 
     fn after_mutate(&mut self) {
+        self.edit_rev = self.edit_rev.wrapping_add(1);
         self.dirty = true;
         self.follow_cursor = true;
         self.last_edit = Some(Instant::now());
@@ -971,7 +976,7 @@ impl Doc {
     }
 
     pub fn check_disk(&mut self, root: &Path) -> bool {
-        if self.last_disk_check.elapsed() < Duration::from_secs(1) {
+        if self.last_disk_check.elapsed() < Duration::from_secs(2) {
             return false;
         }
         self.last_disk_check = Instant::now();
@@ -1218,7 +1223,11 @@ struct EditorApp {
     last_sz: TermSize,
     screen: ScreenDiff,
     had_image: bool,
+    last_image_key: Option<(PathBuf, Option<SystemTime>, u32, usize, usize, u32, u32)>,
     last_drawn_view: Option<(PathBuf, DocMode, usize, usize, usize)>,
+    last_top_term_view: Option<(u64, usize, usize, bool)>,
+    last_split_term_view: Option<(u64, usize, usize, bool)>,
+    find_count_cache: Option<(PathBuf, u64, String, bool, usize, usize, usize, usize)>,
 }
 
 impl EditorApp {
@@ -1361,7 +1370,11 @@ impl EditorApp {
             },
             screen: ScreenDiff::default(),
             had_image: false,
+            last_image_key: None,
             last_drawn_view: None,
+            last_top_term_view: None,
+            last_split_term_view: None,
+            find_count_cache: None,
         };
 
         for (p, line, col) in initial_files {
@@ -1553,6 +1566,23 @@ impl EditorApp {
                                 path: reveal_path.clone(),
                             },
                         );
+                    }
+                }
+            }
+        });
+    }
+
+    fn notify_sidebar_refresh(&self) {
+        if self.session_id.is_empty() || self.window_id.is_empty() {
+            return;
+        }
+        let session_id = self.session_id.clone();
+        let window_id = self.window_id.clone();
+        thread::spawn(move || {
+            if let Some(view) = session_view(&session_id) {
+                for b in window_blocks(&view, &window_id) {
+                    if b.label == LABEL_SIDEBAR && b.placement == "placed" {
+                        let _ = send_msg(&pane_socket(&b.block_id), &IpcMsg::Refresh);
                     }
                 }
             }
@@ -2077,6 +2107,40 @@ impl EditorApp {
                 dragging: false,
             });
         }
+    }
+
+    fn count_find_matches_cached(&mut self, q: &str, case_sensitive: bool) -> (usize, usize) {
+        if q.is_empty() {
+            return (0, 0);
+        }
+        let Some(doc) = self.cur() else {
+            return (0, 0);
+        };
+        if let Some((ref cp, crev, ref cq, ccs, crow, ccol, ccur, ctot)) = self.find_count_cache {
+            if cp == &doc.path
+                && crev == doc.edit_rev
+                && cq == q
+                && ccs == case_sensitive
+                && crow == doc.row
+                && ccol == doc.col
+            {
+                return (ccur, ctot);
+            }
+        }
+        let res = self.count_find_matches(q, case_sensitive);
+        if let Some(doc) = self.cur() {
+            self.find_count_cache = Some((
+                doc.path.clone(),
+                doc.edit_rev,
+                q.to_string(),
+                case_sensitive,
+                doc.row,
+                doc.col,
+                res.0,
+                res.1,
+            ));
+        }
+        res
     }
 
     fn count_find_matches(&self, q: &str, case_sensitive: bool) -> (usize, usize) {
@@ -2758,6 +2822,7 @@ impl EditorApp {
         if !showing_image && self.had_image {
             prefix.push_str("\x1b_Ga=d,d=a,q=2\x1b\\");
             self.had_image = false;
+            self.last_image_key = None;
             self.screen.invalidate();
         } else if showing_image {
             self.had_image = true;
@@ -3055,7 +3120,7 @@ impl EditorApp {
             }
 
             if cols > rb.used + right_w {
-                rb.push(&" ".repeat(cols - rb.used - right_w), Style::new().bg(t.bar_bg));
+                rb.push_spaces(cols - rb.used - right_w, t.bar_bg);
             }
             for (lbl, act, active) in right_pills {
                 let x0 = rb.used;
@@ -3086,10 +3151,33 @@ impl EditorApp {
             let top_h = ed_sz.rows.saturating_sub(2);
             let top_focused = !is_split || !self.split_focus_term;
             if let Some(tid) = self.active_term {
+                let mut scroll_delta: isize = 0;
+                let prev_v = self.last_top_term_view;
+                let mut next_v = None;
+                if let Some(tm) = self.term_by_id_mut(tid) {
+                    let cur_v = (tid, top_h, tm.vt.scroll_offset, tm.vt.in_alt);
+                    let pushed = tm.vt.take_pending_scroll_up();
+                    if let Some((t0, h0, sb0, alt0)) = prev_v {
+                        if t0 == tid && h0 == top_h && !alt0 && !tm.vt.in_alt && top_h >= 4 {
+                            if sb0 == 0 && tm.vt.scroll_offset == 0 && pushed > 0 {
+                                scroll_delta = pushed as isize;
+                            } else if sb0 != tm.vt.scroll_offset {
+                                // scroll_offset increases when scrolling UP into scrollback -> content moves DOWN (delta < 0)
+                                scroll_delta = (sb0 as isize) - (tm.vt.scroll_offset as isize);
+                            }
+                        }
+                    }
+                    next_v = Some(cur_v);
+                }
+                self.last_top_term_view = next_v;
+                if scroll_delta != 0 {
+                    prefix.push_str(&self.screen.scroll_region(cols, rows, 1, 1 + top_h, scroll_delta));
+                }
                 cursor_screen =
                     self.draw_term_rows(&mut screen_rows, tid, 1, cols, top_h, &t, top_focused);
                 top_is_term_cursor = true;
             } else {
+                self.last_top_term_view = None;
                 for r in 0..top_h {
                     screen_rows.push(RowBuf::new(r + 2, cols, t.fg, t.bg).finish(t.bg));
                 }
@@ -3099,6 +3187,7 @@ impl EditorApp {
             }
             self.last_drawn_view = None;
         } else {
+            self.last_top_term_view = None;
             let bbar_rows = self.bottom_bar_rows();
             let peek_h = self.peek_rows(ed_sz);
             let hscroll = self.hscroll_layout(ed_sz);
@@ -3203,6 +3292,33 @@ impl EditorApp {
         if let Some((div_row, term_top, term_h)) = split_info {
             self.draw_split_divider(&mut screen_rows, div_row, cols, &t);
             if let Some(tid) = self.split_term_id {
+                let mut scroll_delta: isize = 0;
+                let prev_v = self.last_split_term_view;
+                let mut next_v = None;
+                if let Some(tm) = self.term_by_id_mut(tid) {
+                    let cur_v = (tid, term_h, tm.vt.scroll_offset, tm.vt.in_alt);
+                    let pushed = tm.vt.take_pending_scroll_up();
+                    if let Some((t0, h0, sb0, alt0)) = prev_v {
+                        if t0 == tid && h0 == term_h && !alt0 && !tm.vt.in_alt && term_h >= 4 {
+                            if sb0 == 0 && tm.vt.scroll_offset == 0 && pushed > 0 {
+                                scroll_delta = pushed as isize;
+                            } else if sb0 != tm.vt.scroll_offset {
+                                scroll_delta = (sb0 as isize) - (tm.vt.scroll_offset as isize);
+                            }
+                        }
+                    }
+                    next_v = Some(cur_v);
+                }
+                self.last_split_term_view = next_v;
+                if scroll_delta != 0 {
+                    prefix.push_str(&self.screen.scroll_region(
+                        cols,
+                        rows,
+                        term_top,
+                        term_top + term_h,
+                        scroll_delta,
+                    ));
+                }
                 term_cursor_screen = self.draw_term_rows(
                     &mut screen_rows,
                     tid,
@@ -3212,10 +3328,12 @@ impl EditorApp {
                     &t,
                     self.split_focus_term,
                 );
+            } else {
+                self.last_split_term_view = None;
             }
+        } else {
+            self.last_split_term_view = None;
         }
-
-        let diff_body = self.screen.diff(cols, screen_rows);
 
         // Show or hide terminal caret (Find bar > bottom split terminal > top pane!)
         let find_cursor = if !top_term && ed_sz.rows >= 2 {
@@ -3241,26 +3359,22 @@ impl EditorApp {
         } else {
             None
         };
-        if let Some((cy, cx)) = find_cursor {
-            suffix.push_str(&format!("\x1b[{};{}H\x1b[5 q\x1b[?25h", cy + 1, cx + 1));
+        let cursor = if let Some((cy, cx)) = find_cursor {
+            CursorState::Visible { row: cy, col: cx, shape: 5 }
         } else if self.split_focus_term && is_split {
-            if let Some((cy, cx)) = term_cursor_screen {
-                suffix.push_str(&format!("\x1b[{};{}H\x1b[2 q\x1b[?25h", cy + 1, cx + 1));
-            } else {
-                suffix.push_str("\x1b[?25l");
+            match term_cursor_screen {
+                Some((cy, cx)) => CursorState::Visible { row: cy, col: cx, shape: 2 },
+                None => CursorState::Hidden,
             }
         } else if let Some((cy, cx)) = cursor_screen {
             let shape = if top_is_term_cursor { 2 } else { 5 };
-            suffix.push_str(&format!("\x1b[{};{}H\x1b[{shape} q\x1b[?25h", cy + 1, cx + 1));
+            CursorState::Visible { row: cy, col: cx, shape }
         } else {
-            suffix.push_str("\x1b[?25l");
-        }
+            CursorState::Hidden
+        };
 
-        if !prefix.is_empty() || !diff_body.is_empty() || !suffix.is_empty() {
-            let mut frame = String::with_capacity(prefix.len() + diff_body.len() + suffix.len());
-            frame.push_str(&prefix);
-            frame.push_str(&diff_body);
-            frame.push_str(&suffix);
+        let frame = self.screen.compose_frame(cols, &prefix, screen_rows, &suffix, cursor);
+        if !frame.is_empty() {
             let _ = term.write_all(&frame);
         }
     }
@@ -3687,14 +3801,15 @@ impl EditorApp {
                         char_i += len;
                         continue;
                     }
+                    let mut ch_buf = [0u8; 4];
                     for ch in sp.text.chars() {
                         if is_caret_row && char_i == doc.col {
                             cursor_x = gw + vis_col.saturating_sub(doc.scroll_x);
                         }
-                        let ch_str: String = if ch == '\t' {
-                            "    ".to_string()
+                        let ch_str: &str = if ch == '\t' {
+                            "    "
                         } else {
-                            ch.to_string()
+                            ch.encode_utf8(&mut ch_buf)
                         };
                         let cw = if ch == '\t' {
                             4
@@ -3715,7 +3830,7 @@ impl EditorApp {
                         });
 
                         if vis_col + cw > doc.scroll_x && vis_col < doc.scroll_x + text_w {
-                            rb.push(&ch_str, st);
+                            rb.push(ch_str, st);
                         }
                         vis_col += cw;
                         char_i += 1;
@@ -3731,21 +3846,12 @@ impl EditorApp {
                     cursor_pos = Some((screen_row, cursor_x));
                 }
             } else {
-                rb.push(&" ".repeat(gw), Style::new().bg(t.bg));
+                rb.push_spaces(gw, t.bg);
             }
 
-            if cols > 1 {
-                let target_pad = cols - 1;
-                if rb.used < target_pad {
-                    rb.push(&" ".repeat(target_pad - rb.used), Style::new().bg(if line_idx < total { row_bg } else { t.bg }));
-                }
-                let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
-                rb.push(
-                    if on_thumb { "┃" } else { " " },
-                    Style::new().fg(t.thumb_fg).bg(t.bg),
-                );
-            }
-            rows_out.push(rb.finish(t.bg));
+            let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
+            let fill_bg = if line_idx < total { row_bg } else { t.bg };
+            rows_out.push(rb.finish_with_scrollbar(fill_bg, t.bg, on_thumb, t.thumb_fg));
         }
 
         cursor_pos
@@ -3816,17 +3922,9 @@ impl EditorApp {
 
         while screen_i < body_h {
             if line_idx >= total {
-                let mut rb = RowBuf::new(screen_i + 2, cols, t.fg, t.bg);
-                if cols > 1 {
-                    let target_pad = cols - 1;
-                    rb.push(&" ".repeat(target_pad), Style::new().bg(t.bg));
-                    let on_thumb = thumb_h > 0 && screen_i >= thumb_y && screen_i < thumb_y + thumb_h;
-                    rb.push(
-                        if on_thumb { "┃" } else { " " },
-                        Style::new().fg(t.thumb_fg).bg(t.bg),
-                    );
-                }
-                rows_out.push(rb.finish(t.bg));
+                let rb = RowBuf::new(screen_i + 2, cols, t.fg, t.bg);
+                let on_thumb = thumb_h > 0 && screen_i >= thumb_y && screen_i < thumb_y + thumb_h;
+                rows_out.push(rb.finish_with_scrollbar(t.bg, t.bg, on_thumb, t.thumb_fg));
                 self.wrap_rows.push((total.saturating_sub(1), 0));
                 screen_i += 1;
                 continue;
@@ -3942,9 +4040,7 @@ impl EditorApp {
                     rb.push(" ", Style::new().bg(row_bg));
                 } else {
                     let pad = gw.saturating_sub(2);
-                    if pad > 0 {
-                        rb.push(&" ".repeat(pad), Style::new().bg(row_bg));
-                    }
+                    rb.push_spaces(pad, row_bg);
                     rb.push("↪ ", Style::new().fg(t.guide_fg).bg(row_bg));
                 }
 
@@ -3961,18 +4057,8 @@ impl EditorApp {
                     cursor_pos = Some((screen_row, (gw + vis).min(cols.saturating_sub(2))));
                 }
 
-                if cols > 1 {
-                    let target_pad = cols - 1;
-                    if rb.used < target_pad {
-                        rb.push(&" ".repeat(target_pad - rb.used), Style::new().bg(row_bg));
-                    }
-                    let on_thumb = thumb_h > 0 && screen_i >= thumb_y && screen_i < thumb_y + thumb_h;
-                    rb.push(
-                        if on_thumb { "┃" } else { " " },
-                        Style::new().fg(t.thumb_fg).bg(t.bg),
-                    );
-                }
-                rows_out.push(rb.finish(t.bg));
+                let on_thumb = thumb_h > 0 && screen_i >= thumb_y && screen_i < thumb_y + thumb_h;
+                rows_out.push(rb.finish_with_scrollbar(row_bg, t.bg, on_thumb, t.thumb_fg));
                 self.wrap_rows.push((line_idx, c_start));
                 screen_i += 1;
             }
@@ -4328,9 +4414,7 @@ impl EditorApp {
                         let shown = truncate(&hdr, cols.saturating_sub(2));
                         rb.push(&shown, Style::new().fg(t.hunk_fg).bg(row_bg).bold());
                         let pad = cols.saturating_sub(rb.used + 2);
-                        if pad > 0 {
-                            rb.push(&"─".repeat(pad), Style::new().fg(t.border).bg(row_bg));
-                        }
+                        rb.push_repeat('─', pad, Style::new().fg(t.border).bg(row_bg));
                     }
                     DiffRow::Info(msg) => {
                         rb.push("  ", Style::new().bg(row_bg));
@@ -4417,18 +4501,8 @@ impl EditorApp {
                     }
                 }
             }
-            if cols > 1 {
-                let target_pad = cols - 1;
-                if rb.used < target_pad {
-                    rb.push(&" ".repeat(target_pad - rb.used), Style::new().bg(row_bg));
-                }
-                let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
-                rb.push(
-                    if on_thumb { "┃" } else { " " },
-                    Style::new().fg(t.thumb_fg).bg(t.bg),
-                );
-            }
-            rows_out.push(rb.finish(t.bg));
+            let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
+            rows_out.push(rb.finish_with_scrollbar(row_bg, t.bg, on_thumb, t.thumb_fg));
         }
     }
 
@@ -4496,8 +4570,22 @@ impl EditorApp {
             rows_out.push(rb.finish(t.bg));
         }
         if let Some(ref img) = self.docs[self.active].image {
-            if let Some(seq) = render_kitty_image(img, (self.active as u32) + 10, 0, 1, cols, body_h, cell_px) {
-                suffix.push_str(&seq);
+            let img_id = (self.active as u32) + 10;
+            let key = (
+                img.png_path.clone(),
+                self.docs[self.active].disk_mtime,
+                img_id,
+                cols,
+                body_h,
+                cell_px.0.to_bits(),
+                cell_px.1.to_bits(),
+            );
+            // Cache Kitty graphics upload: never re-read/re-base64/re-transmit MBs on every redraw!
+            if self.last_image_key.as_ref() != Some(&key) {
+                if let Some(seq) = render_kitty_image(img, img_id, 0, 1, cols, body_h, cell_px) {
+                    suffix.push_str(&seq);
+                    self.last_image_key = Some(key);
+                }
             }
         } else {
             let mid = body_h / 2;
@@ -4540,7 +4628,7 @@ impl EditorApp {
 
     fn draw_status_bar(&mut self, rows_out: &mut Vec<String>, row_idx: usize, cols: usize, t: &Theme) {
         if let Some(mut fb) = self.find_bar.take() {
-            let (cur_m, total_m) = self.count_find_matches(fb.query.as_str(), fb.case_sensitive);
+            let (cur_m, total_m) = self.count_find_matches_cached(fb.query.as_str(), fb.case_sensitive);
             let match_lbl = if fb.query.is_empty() {
                 String::new()
             } else if total_m == 0 {
@@ -5902,6 +5990,7 @@ impl EditorApp {
                             if let Some(ref srv) = self.live_server {
                                 srv.notify_change();
                             }
+                            self.notify_sidebar_refresh();
                             self.set_msg("Saved");
                         }
                         Some(Err(e)) => self.set_msg(e),
@@ -6228,7 +6317,10 @@ pub fn run_editor(
     let mut sz = TermSize::query(libc::STDIN_FILENO);
     let mut input_buf = Vec::new();
     let mut dirty = true;
+    let mut pty_dirty = false;
+    let mut last_pty_draw = Instant::now() - Duration::from_secs(1);
     let mut last_theme_poll = Instant::now();
+    let mut seen_color_scheme = false;
     let mut last_input_at = Instant::now();
 
     // If launched with no files and `REXBENCH_INIT_TERM=1` (e.g. `rexbench new`), open a ready
@@ -6271,10 +6363,23 @@ pub fn run_editor(
             drained += 1;
             if chunk.is_empty() {
                 exited_terms.push(tid);
-            } else if let Some(tm) = app.term_by_id_mut(tid) {
-                tm.vt.process(&chunk);
-                tm.flush_replies();
-                dirty = true;
+            } else {
+                let is_visible = app.active_term == Some(tid)
+                    || (app.split_term_open && app.split_term_id == Some(tid));
+                if let Some(tm) = app.term_by_id_mut(tid) {
+                    let prev_title = if !is_visible {
+                        Some(tm.vt.title.clone())
+                    } else {
+                        None
+                    };
+                    tm.vt.process(&chunk);
+                    tm.flush_replies();
+                    if is_visible {
+                        pty_dirty = true;
+                    } else if prev_title.as_deref() != Some(tm.vt.title.as_str()) {
+                        dirty = true;
+                    }
+                }
             }
         }
         if drained == 32 {
@@ -6440,9 +6545,18 @@ pub fn run_editor(
             if let Some(ref srv) = app.live_server {
                 srv.notify_change();
             }
+            app.notify_sidebar_refresh();
         }
         for (p, lang) in to_lint {
             app.queue_lint(&p, lang);
+        }
+
+        // Clear expired toast message cleanly
+        if let Some((_, exp)) = app.status_msg {
+            if Instant::now() >= exp {
+                app.status_msg = None;
+                dirty = true;
+            }
         }
 
         // Always verify live terminal size (<1µs ioctl) so missed SIGWINCH can never stale-clamp scroll!
@@ -6451,17 +6565,29 @@ pub fn run_editor(
             sz = cur_sz;
             app.sync_term_sizes(sz);
             app.screen.invalidate();
+            app.last_image_key = None;
+            app.last_top_term_view = None;
+            app.last_split_term_view = None;
             dirty = true;
         }
-        // Only poll OSC 10/11 when idle so replies never interleave with active scrolling!
-        if last_theme_poll.elapsed() >= Duration::from_secs(3)
-            && last_input_at.elapsed() >= Duration::from_millis(500)
+        // Only fall back to rare OSC 10/11 polling if the terminal doesn't support CSI ?2031/?997!
+        if !seen_color_scheme
+            && last_theme_poll.elapsed() >= Duration::from_secs(60)
+            && last_input_at.elapsed() >= Duration::from_secs(2)
         {
             last_theme_poll = Instant::now();
             term.query_theme();
         }
-        if dirty {
+
+        // Coalesce high-throughput PTY output bursts (~33ms / 30fps cap) while keeping keyboard/mouse 0ms!
+        const PTY_FRAME_PACE: Duration = Duration::from_millis(33);
+        let pty_due = pty_dirty && (dirty || last_pty_draw.elapsed() >= PTY_FRAME_PACE);
+        if dirty || pty_due {
             app.draw(&term, sz);
+            if pty_dirty {
+                last_pty_draw = Instant::now();
+                pty_dirty = false;
+            }
             dirty = false;
         }
 
@@ -6477,7 +6603,47 @@ pub fn run_editor(
                 revents: 0,
             },
         ];
-        let poll_ms = if input_buf.as_slice() == b"\x1b" { 30 } else { 250 };
+        let now = Instant::now();
+        let poll_ms: i32 = if input_buf.as_slice() == b"\x1b" {
+            25
+        } else {
+            let mut wait_ms: i32 = if app.docs.is_empty() {
+                5000
+            } else if last_input_at.elapsed() >= Duration::from_secs(10) {
+                4000
+            } else {
+                2000
+            };
+            if pty_dirty {
+                let rem = PTY_FRAME_PACE
+                    .saturating_sub(last_pty_draw.elapsed())
+                    .as_millis() as i32;
+                wait_ms = wait_ms.min(rem.max(5));
+            }
+            if let Some((_, exp)) = app.status_msg {
+                let rem = exp.saturating_duration_since(now).as_millis() as i32;
+                wait_ms = wait_ms.min(rem.max(50));
+            }
+            for d in &app.docs {
+                if d.gutter_dirty {
+                    if let Some(t) = d.last_edit {
+                        let rem = Duration::from_millis(180)
+                            .saturating_sub(t.elapsed())
+                            .as_millis() as i32;
+                        wait_ms = wait_ms.min(rem.max(20));
+                    }
+                }
+                if autosave && d.dirty && !d.disk_conflict {
+                    if let Some(t) = d.last_edit {
+                        let rem = AUTOSAVE_DELAY
+                            .saturating_sub(t.elapsed())
+                            .as_millis() as i32;
+                        wait_ms = wait_ms.min(rem.max(50));
+                    }
+                }
+            }
+            wait_ms
+        };
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, poll_ms) };
         if rc > 0 {
             if (fds[1].revents & libc::POLLIN) != 0 {
@@ -6550,6 +6716,7 @@ pub fn run_editor(
                         }
                     }
                     if matches!(ev, Event::ColorScheme { .. }) {
+                        seen_color_scheme = true;
                         term.query_theme();
                     }
                     let (keep, changed) = app.handle_event(ev, sz);

@@ -10,7 +10,7 @@ use crate::git::{
 use crate::ipc::{IpcMsg, pane_socket, send_msg};
 use crate::syntax::{Lang, highlight_line};
 use crate::term::{Event, Key, MouseBtn, MouseKind, RawTerminal, TermSize, take_resized};
-use crate::theme::{LineInput, RowBuf, ScreenDiff, Style, Theme, str_width, truncate};
+use crate::theme::{CursorState, LineInput, RowBuf, ScreenDiff, Style, Theme, str_width, truncate};
 
 use super::{
     InputMouseState, git_kind_color, open_diff_in_browser_from_modal, open_file_from_modal,
@@ -117,18 +117,20 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
     };
 
     let mut diff_lines = refresh_diff(&entries, sel, &status, compare_ref.as_deref());
+    let mut screen = ScreenDiff::default();
     let mut dirty = true;
 
     loop {
         if take_resized() {
             sz = TermSize::query(libc::STDIN_FILENO);
+            screen.invalidate();
             dirty = true;
         }
         if dirty {
             btns.clear();
             let cols = sz.cols;
             let rows = sz.rows;
-            let mut frame = String::with_capacity(cols * rows * 6);
+            let mut screen_rows: Vec<String> = Vec::with_capacity(rows);
             let list_w = (cols * 34 / 100).clamp(24, 46).min(cols);
             let body_h = rows.saturating_sub(4);
 
@@ -158,11 +160,11 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                     rb.push(&ref_query, Style::new().fg(theme.heading_fg).bg(theme.bar_bg).bold());
                     rb.push("▏", Style::new().fg(theme.accent).bg(theme.bar_bg));
                 }
-                frame.push_str(&rb.finish(theme.bar_bg));
+                screen_rows.push(rb.finish(theme.bar_bg));
 
                 let mut rb = RowBuf::new(2, cols, theme.border, theme.bg);
-                rb.push(&"─".repeat(cols), Style::new().fg(theme.border).bg(theme.bg));
-                frame.push_str(&rb.finish(theme.bg));
+                rb.push_repeat('─', cols, Style::new().fg(theme.border).bg(theme.bg));
+                screen_rows.push(rb.finish(theme.bg));
 
                 let p_list_w = (cols * 58 / 100).clamp(32, 80).min(cols);
                 let stat_lines = filtered
@@ -197,7 +199,7 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                         rb.push(&truncate(&desc, rem), Style::new().fg(if is_sel { theme.heading_fg } else { theme.muted_fg }).bg(lbg));
                     }
                     if rb.used < p_list_w {
-                        rb.push(&" ".repeat(p_list_w - rb.used), Style::new().bg(lbg));
+                        rb.push_spaces(p_list_w - rb.used, lbg);
                     }
                     if cols > p_list_w + 1 {
                         rb.push("│", Style::new().fg(theme.border).bg(theme.bg));
@@ -210,14 +212,15 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                             );
                         }
                     }
-                    frame.push_str(&rb.finish(theme.bg));
+                    screen_rows.push(rb.finish(theme.bg));
                 }
 
                 if rows >= 3 {
                     let mut rb = RowBuf::new(rows, cols, theme.dim_fg, theme.bar_bg);
                     rb.push(" Enter or click a branch/commit to compare · Esc back", Style::new().fg(theme.dim_fg).bg(theme.bar_bg));
-                    frame.push_str(&rb.finish(theme.bar_bg));
+                    screen_rows.push(rb.finish(theme.bar_bg));
                 }
+                let frame = screen.compose_frame(cols, "", screen_rows, "", CursorState::Hidden);
                 let _ = term.write_all(&frame);
                 dirty = false;
             } else {
@@ -270,12 +273,12 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
             if lazygit_ok {
                 add_btn(&mut rb, 0, "lazygit ↗", false, false, GitBtn::Lazygit);
             }
-            frame.push_str(&rb.finish(theme.bar_bg));
+            screen_rows.push(rb.finish(theme.bar_bg));
 
             // Row 1: Separator
             let mut rb = RowBuf::new(2, cols, theme.border, theme.bg);
-            rb.push(&"─".repeat(cols), Style::new().fg(theme.border).bg(theme.bg));
-            frame.push_str(&rb.finish(theme.bg));
+            rb.push_repeat('─', cols, Style::new().fg(theme.border).bg(theme.bg));
+            screen_rows.push(rb.finish(theme.bg));
 
             if sel < top {
                 top = sel;
@@ -314,7 +317,7 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                     rb.push("  ✓ Working tree clean", Style::new().fg(theme.saved_fg).bg(theme.bg));
                 }
                 if rb.used < list_w {
-                    rb.push(&" ".repeat(list_w - rb.used), Style::new().bg(lbg));
+                    rb.push_spaces(list_w - rb.used, lbg);
                 }
 
                 // Diff pane on the right
@@ -326,17 +329,17 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                     for sp in spans {
                         rb.push(&sp.text, sp.style);
                     }
-                    frame.push_str(&rb.finish(dbg));
+                    screen_rows.push(rb.finish(dbg));
                 } else {
-                    frame.push_str(&rb.finish(theme.bg));
+                    screen_rows.push(rb.finish(theme.bg));
                 }
             }
 
             // Bottom commit bar
             if rows >= 4 {
                 let mut rb = RowBuf::new(rows - 1, cols, theme.border, theme.bg);
-                rb.push(&"─".repeat(cols), Style::new().fg(theme.border).bg(theme.bg));
-                frame.push_str(&rb.finish(theme.bg));
+                rb.push_repeat('─', cols, Style::new().fg(theme.border).bg(theme.bg));
+                screen_rows.push(rb.finish(theme.bg));
 
                 let mut rb = RowBuf::new(rows, cols, theme.fg, theme.bar_bg);
                 let box_x0 = 1usize;
@@ -360,7 +363,7 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                 );
                 let cend = cstart + box_w;
                 if rb.used < cend {
-                    rb.push(&" ".repeat(cend - rb.used), Style::new().bg(msg_bg));
+                    rb.push_spaces(cend - rb.used, msg_bg);
                 }
                 let box_x1 = rb.used;
                 rb.push(" ", Style::new().bg(theme.bar_bg));
@@ -372,15 +375,23 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                         rb.push(&truncate(m, cols - rb.used - 1), Style::new().fg(theme.saved_fg).bg(theme.bar_bg));
                     }
                 }
-                frame.push_str(&rb.finish(theme.bar_bg));
+                screen_rows.push(rb.finish(theme.bar_bg));
             }
 
+            let frame = screen.compose_frame(cols, "", screen_rows, "", CursorState::Hidden);
             let _ = term.write_all(&frame);
             dirty = false;
             }
         }
 
-        let Some(evs) = read_event_batch(&mut input_buf, 100) else {
+        let poll_ms = if let Some((_, exp)) = notice {
+            exp.saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(50, 1000) as i32
+        } else {
+            1000
+        };
+        let Some(evs) = read_event_batch(&mut input_buf, poll_ms) else {
             break;
         };
         let list_w = (sz.cols * 34 / 100).clamp(24, 46).min(sz.cols);
@@ -472,12 +483,14 @@ pub fn run_git_modal(root: PathBuf) -> std::io::Result<()> {
                         dirty = false;
                     } else {
                         theme = Theme::from_terminal(tbg, tfg, None);
+                        screen.invalidate();
                     }
                 }
                 Event::ColorScheme { light } => {
                     tbg = None;
                     tfg = None;
                     theme = Theme::from_terminal(None, None, Some(light));
+                    screen.invalidate();
                     term.query_theme();
                 }
                 Event::Mouse { kind, col, row, mods } => {
@@ -876,7 +889,7 @@ pub fn run_compare_modal(root: PathBuf, sidebar_block: Option<String>) -> std::i
             dirty = false;
         }
 
-        let Some(evs) = read_event_batch(&mut input_buf, 100) else {
+        let Some(evs) = read_event_batch(&mut input_buf, 1000) else {
             break;
         };
         let body_h = sz.rows.saturating_sub(3);

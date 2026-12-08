@@ -34,7 +34,9 @@ const MAX_HTML_INJECT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SERVE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_WATCHED_FILES: usize = 256;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const WATCH_INTERVAL: Duration = Duration::from_millis(450);
+const WATCH_INTERVAL: Duration = Duration::from_millis(800);
+const WATCH_IDLE_INTERVAL: Duration = Duration::from_millis(2000);
+const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(15);
 
 const RELOAD_ENDPOINT: &str = "/__rexbench_reload";
 const VIEW_ENDPOINT: &str = "/__rexbench_view";
@@ -45,18 +47,21 @@ const SVG_CSP: &str = "Content-Security-Policy: default-src 'none'; style-src 'u
 const RELOAD_SCRIPT: &str = concat!(
     "<script data-rexbench-live>",
     "(function(){",
-    "var r=null;",
+    "var r=null,busy=false;",
     "function p(){",
-    "if(document.visibilityState==='hidden')return;",
-    "fetch('/__rexbench_reload',{cache:'no-store'})",
+    "if(busy||document.visibilityState==='hidden')return;",
+    "busy=true;",
+    "var u=r===null?'/__rexbench_reload':'/__rexbench_reload?since='+encodeURIComponent(r);",
+    "fetch(u,{cache:'no-store'})",
     ".then(function(x){return x.ok?x.text():null;})",
     ".then(function(v){",
-    "if(!v)return;",
-    "if(r===null)r=v;",
-    "else if(v!==r)location.reload();",
-    "}).catch(function(){});",
+    "busy=false;",
+    "if(!v){setTimeout(p,1500);return;}",
+    "if(r===null){r=v;p();}",
+    "else if(v!==r){location.reload();}",
+    "else{p();}",
+    "}).catch(function(){busy=false;setTimeout(p,2000);});",
     "}",
-    "setInterval(p,550);",
     "document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')p();});",
     "p();",
     "})();",
@@ -85,13 +90,49 @@ struct SharedState {
     stop_mu: Mutex<bool>,
     stop_cv: Condvar,
     revision: AtomicU64,
+    rev_mu: Mutex<u64>,
+    rev_cv: Condvar,
     active_conns: AtomicUsize,
     watched: Mutex<HashMap<PathBuf, FileStamp>>,
 }
 
 impl SharedState {
     fn bump_revision(&self) {
-        self.revision.fetch_add(1, Ordering::SeqCst);
+        let next = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut g) = self.rev_mu.lock() {
+            *g = next;
+            self.rev_cv.notify_all();
+        }
+    }
+
+    fn wait_for_revision_change(&self, since: u64, timeout: Duration) -> u64 {
+        let cur = self.revision.load(Ordering::SeqCst);
+        if cur != since || self.stop.load(Ordering::SeqCst) {
+            return cur;
+        }
+        let deadline = Instant::now() + timeout;
+        let Ok(mut g) = self.rev_mu.lock() else {
+            return self.revision.load(Ordering::SeqCst);
+        };
+        while *g == since && !self.stop.load(Ordering::SeqCst) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (ng, res) = match self.rev_cv.wait_timeout(g, rem) {
+                Ok(pair) => pair,
+                Err(e) => e.into_inner(),
+            };
+            g = ng;
+            if res.timed_out() {
+                break;
+            }
+        }
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    fn has_watched(&self) -> bool {
+        self.watched.lock().map(|m| !m.is_empty()).unwrap_or(false)
     }
 
     fn watch_file(&self, canon_path: &Path) {
@@ -173,6 +214,8 @@ impl LiveServer {
             stop_mu: Mutex::new(false),
             stop_cv: Condvar::new(),
             revision: AtomicU64::new(1),
+            rev_mu: Mutex::new(1),
+            rev_cv: Condvar::new(),
             active_conns: AtomicUsize::new(0),
             watched: Mutex::new(HashMap::new()),
         });
@@ -237,7 +280,12 @@ impl LiveServer {
                     return;
                 };
                 while !*stopped && !watch_shared.stop.load(Ordering::SeqCst) {
-                    let (guard, _) = match watch_shared.stop_cv.wait_timeout(stopped, WATCH_INTERVAL) {
+                    let wait = if watch_shared.has_watched() {
+                        WATCH_INTERVAL
+                    } else {
+                        WATCH_IDLE_INTERVAL
+                    };
+                    let (guard, _) = match watch_shared.stop_cv.wait_timeout(stopped, wait) {
                         Ok(res) => res,
                         Err(e) => e.into_inner(),
                     };
@@ -371,6 +419,9 @@ impl Drop for LiveServer {
         if let Ok(mut stopped) = self.shared.stop_mu.lock() {
             *stopped = true;
             self.shared.stop_cv.notify_all();
+        }
+        if let Ok(_g) = self.shared.rev_mu.lock() {
+            self.shared.rev_cv.notify_all();
         }
         // Wake `poll()` on the listener immediately via a short loopback nudge.
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
@@ -553,9 +604,14 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) {
         return;
     }
 
-    // Live-reload polling endpoint.
+    // Live-reload endpoint: immediate when `?since=` is omitted, zero-CPU long-poll when `?since=N` is passed!
     if raw_path == RELOAD_ENDPOINT {
-        let rev = state.revision.load(Ordering::SeqCst).to_string();
+        let rev_num = if let Some(since) = query_param(raw_query, "since").and_then(|s| s.parse::<u64>().ok()) {
+            state.wait_for_revision_change(since, LONG_POLL_TIMEOUT)
+        } else {
+            state.revision.load(Ordering::SeqCst)
+        };
+        let rev = rev_num.to_string();
         let _ = write_bytes_response(
             &mut stream,
             "200 OK",
@@ -1484,6 +1540,33 @@ mod tests {
         );
         assert!(r_svg.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(r_svg.contains("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox"));
+
+        drop(srv);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reload_long_poll_wakes_immediately_on_notify() {
+        let base = std::env::temp_dir().join(format!("rb-live-lp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let srv = LiveServer::start(&base).unwrap();
+        let p = srv.port();
+
+        // Launch a long-poll request waiting for revision > 1 in a background thread
+        let t0 = Instant::now();
+        let handle = thread::spawn(move || {
+            send_raw_http(
+                p,
+                &format!("GET /__rexbench_reload?since=1 HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n"),
+            )
+        });
+        thread::sleep(Duration::from_millis(40));
+        srv.notify_change();
+        let resp = handle.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "long-poll should wake immediately");
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.ends_with("\r\n\r\n2"), "got: {resp:?}");
 
         drop(srv);
         let _ = fs::remove_dir_all(&base);
