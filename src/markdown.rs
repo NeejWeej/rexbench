@@ -78,6 +78,16 @@ pub fn render_markdown(src: &str, width: usize, theme: &Theme) -> Vec<RenderedLi
                     let code = std::mem::take(code_buf);
                     let label = info_label.clone();
                     in_code_block = None;
+                    if label.eq_ignore_ascii_case("mermaid") {
+                        let indent = " ".repeat(in_quote * 2 + list_stack.len() * 2);
+                        if let Some(diag_lines) =
+                            crate::mermaid::render_mermaid(&code, &indent, width, theme)
+                        {
+                            lines.extend(diag_lines);
+                            push_blank(&mut lines);
+                            continue;
+                        }
+                    }
                     render_code_card(&code, lang, &label, in_quote, list_stack.len(), width, theme, &mut lines);
                     push_blank(&mut lines);
                 }
@@ -668,5 +678,21 @@ fn main() {}
         for l in rendered_lines.iter().filter(|l| l.starts_with('│')) {
             assert!(str_width(l) <= 58, "table row overflowed: {l}");
         }
+    }
+
+    #[test]
+    fn test_markdown_renders_mermaid_code_block() {
+        let theme = Theme::from_terminal(None, None, None);
+        let md = "# Pipeline\n\n```mermaid\nflowchart TD\n    A[\"Step One<br/>(init)\"] --> B[\"Step Two<br/>(finish)\"]\n```\n";
+        let out = render_markdown(md, 64, &theme);
+        let all = out
+            .iter()
+            .map(|l| l.segs.iter().map(|s| s.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("◈ mermaid"), "got:\n{all}");
+        assert!(all.contains("Step One") && all.contains("(init)"));
+        assert!(all.contains("Step Two") && all.contains("(finish)"));
+        assert!(all.contains('▼'));
     }
 }

@@ -592,3 +592,27 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   workflow. Untested: live Rex sidebar collapse/expand E2E (no Rex server in
   sandbox) and live install on DGX Spark / physical macOS hardware until user
   runs the installer.
+
+## Native in-terminal Mermaid diagram rendering (2026-12-08)
+
+- **Pure-Rust Unicode Mermaid renderer (`src/mermaid.rs`, `src/markdown.rs`,
+  `src/editor.rs`, `src/main.rs`, `README.md`)**:
+  - Added zero-dependency `src/mermaid.rs` rendering fenced ```` ```mermaid ````
+    blocks inside Markdown Preview and standalone `.mmd`/`.mermaid` files
+    (auto-opened in Preview mode with `Edit`/`Preview` toggle).
+  - Supports `flowchart` / `graph` (`TD`/`TB`/`BT`/`LR`/`RL`) with multi-line
+    `<br/>` / `\n` labels, line-wrapped Mermaid statements, quoted labels,
+    multiple node shapes (`[rect]`, `(rounded)`, `{diamond}`, `[(cylinder)]`),
+    chained edges (`A --> B --> C`), `&` groups, edge styles (`-->`, `-.->`,
+    `==>`, `---`, `<-->`) and edge labels (`-->|lbl|`, `-- lbl -->`), cycle-safe
+    topological layering, horizontal `LR` layout with automatic vertical
+    fallback when narrower than the pane, plus `sequenceDiagram` and
+    `stateDiagram`/`stateDiagram-v2`.
+  - Unsupported Mermaid diagram types (`pie`, `gantt`, etc.) return `None` and
+    fall back cleanly to the normal code card.
+- **Verified**: `cargo test --offline --locked` (51/51 passing, 0 warnings,
+  including 4 new Mermaid & Markdown integration tests),
+  `cargo build --release --offline` (2.3 MB binary, 0 warnings), and
+  `sh -n install.sh uninstall.sh`.
+- **Untested**: live visual rendering inside physical macOS/iPad Rex clients
+  and macOS arm64 compilation (validated by CI on PR).
