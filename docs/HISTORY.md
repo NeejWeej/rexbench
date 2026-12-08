@@ -563,3 +563,15 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
 - **Untested**: live Rex server E2E (Rex server not running in this sandbox),
   physical macOS/iPad Rex client rendering over real high-latency SSH/cellular
   links, and macOS arm64 compilation (will be validated by CI on PR).
+
+## v2.3.0 Release (2026-12-08)
+
+- Bumped `Cargo.toml` / `Cargo.lock` and `install.sh` help examples to `2.3.0`
+  to publish prebuilt multi-arch release tarballs (`aarch64-apple-darwin`,
+  `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
+  `aarch64-unknown-linux-gnu`) bundling PR #10 (Live Server, embedded PTY
+  terminal tabs, inline sidebar Find/Search/Git, browser GIF & Git Diff viewers)
+  and PR #11 (low-bandwidth wire encoding & low-CPU idle/active optimizations).
+- Verified: `cargo test --offline --locked`, `sh -n install.sh uninstall.sh`,
+  and GitHub Actions multi-arch CI + Release workflow. Untested: live install on
+  DGX Spark / physical macOS hardware until user runs the installer.
