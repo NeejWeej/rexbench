@@ -564,14 +564,31 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   physical macOS/iPad Rex client rendering over real high-latency SSH/cellular
   links, and macOS arm64 compilation (will be validated by CI on PR).
 
-## v2.3.0 Release (2026-12-08)
+## v2.3.0 Release: Collapsible Sidebar + Multi-Arch Release (2026-12-08)
 
+- **Collapsible left sidebar (`src/ipc.rs`, `src/guard.rs`, `src/main.rs`,
+  `src/sidebar.rs`, `src/editor.rs`, `src/modals/{palette,help}.rs`,
+  `lua/rexbench.lua`, `README.md`)**:
+  - Added per-window `sidebar_collapsed` state (`set_sidebar_collapsed` /
+    `is_sidebar_collapsed`) + `IpcMsg::SetSidebarCollapsed` so `rb-guard` and
+    `_heal` respect intentional sidebar collapse instead of reviving it, while
+    keeping `rb-editor`'s toggle pill synced live.
+  - Added a 1-click **`«`** collapse button pinned on the right edge of
+    `rb-files` Row 0 (0ms exit + immediate editor expansion) and a 1-click
+    **`◧`** toggle button at the left edge of `rb-editor` Row 0 (accented when
+    collapsed so bringing the sidebar back on small/iPad screens is unmistakable).
+  - Added `rexbench sidebar [toggle|hide|show]`, wired `Cmd+Shift+E` in
+    `lua/rexbench.lua` to single-press collapse/expand, and added
+    `> Sidebar: Collapse / Expand` to Quick Open.
 - Bumped `Cargo.toml` / `Cargo.lock` and `install.sh` help examples to `2.3.0`
   to publish prebuilt multi-arch release tarballs (`aarch64-apple-darwin`,
   `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
   `aarch64-unknown-linux-gnu`) bundling PR #10 (Live Server, embedded PTY
-  terminal tabs, inline sidebar Find/Search/Git, browser GIF & Git Diff viewers)
-  and PR #11 (low-bandwidth wire encoding & low-CPU idle/active optimizations).
-- Verified: `cargo test --offline --locked`, `sh -n install.sh uninstall.sh`,
-  and GitHub Actions multi-arch CI + Release workflow. Untested: live install on
-  DGX Spark / physical macOS hardware until user runs the installer.
+  terminal tabs, inline sidebar Find/Search/Git, browser GIF & Git Diff viewers),
+  PR #11 (low-bandwidth wire encoding & low-CPU idle/active optimizations), and
+  the collapsible sidebar.
+- Verified: `cargo test --offline --locked`, `cargo build --release --offline`,
+  `sh -n install.sh uninstall.sh`, and GitHub Actions multi-arch CI + Release
+  workflow. Untested: live Rex sidebar collapse/expand E2E (no Rex server in
+  sandbox) and live install on DGX Spark / physical macOS hardware until user
+  runs the installer.

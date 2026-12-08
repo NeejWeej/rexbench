@@ -207,17 +207,13 @@ function M.setup(opts)
   end
 
   local function toggle_sidebar(ctx)
-    local focused = ctx.block_id and block_info(ctx, ctx.block_id)
-    if not focused then return false end
-    local existing = sidebar_in(ctx, focused.window_id)
-    if existing and existing ~= focused.block_id then
-      rex.session.focus_block(sess_args(ctx, { block_id = existing }))
-      return true
-    elseif existing then
-      rex.call("block.close", sess_args(ctx, { block_id = existing }))
-      return true
-    end
-    open_sidebar(ctx, focused)
+    if not ctx.block_id then return false end
+    rex.exec.start({ bin, "sidebar" }, {
+      env = exec_env(ctx, opts),
+      stdout = false,
+      stderr = false,
+      detach = true,
+    })
     return true
   end
 

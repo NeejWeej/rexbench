@@ -27,8 +27,9 @@ use std::time::Duration;
 
 use crate::fuzzy::parse_query;
 use crate::ipc::{
-    IpcMsg, load_current_file, load_focused_editor, load_tab_root, pane_socket,
-    save_focused_editor, save_tab_root, send_msg_wait, state_dir, window_key,
+    IpcMsg, is_sidebar_collapsed, load_current_file, load_focused_editor, load_tab_root,
+    pane_socket, save_focused_editor, save_tab_root, send_msg, send_msg_wait,
+    set_sidebar_collapsed, state_dir, window_key,
 };
 use crate::rex::{
     LABEL_COMPARE, LABEL_EDITOR, LABEL_GIT, LABEL_HELP, LABEL_HISTORY, LABEL_PALETTE, LABEL_SEARCH,
@@ -47,6 +48,7 @@ Usage:
   rexbench here [DIR]          Wrap THIS current tab around your running terminal at DIR
   rexbench unwrap              Close workbench panes and keep your running terminal full-screen
   rexbench toggle [DIR]        Toggle workbench wrap/unwrap in THIS tab (Cmd+Shift+B)
+  rexbench sidebar [hide|show] Collapse or expand the left sidebar (Cmd+Shift+E)
   rexbench reload              Restart sidebar & editor with the latest binary (keeps terminal!)
   rexbench update [--reload]   Download and install the latest prebuilt GitHub release
   rexbench doctor              Check Rex CLI, Lua plugin, keymap conflicts, and LSPs
@@ -227,7 +229,7 @@ fn ensure_layout(
         );
     }
 
-    if sidebar.is_none() {
+    if sidebar.is_none() && !is_sidebar_collapsed(window_id) {
         let cmd = vec![bin.clone(), "_sidebar".into(), root.display().to_string()];
         let fresh_view = session_view(session_id);
         let root_anchor = fresh_view
@@ -310,6 +312,7 @@ fn cmd_here(dir_arg: Option<&str>) {
         }
     }
 
+    set_sidebar_collapsed(&who.window_id, false);
     if let Some(ed_id) = ensure_layout(&who.session_id, &who.window_id, &who.block_id, &root, false) {
         save_focused_editor(&who.window_id, &ed_id);
         start_guard(&who.session_id, &who.window_id, &root);
@@ -326,6 +329,7 @@ fn cmd_unwrap() {
         exit(1);
     };
     stop_guard(&who.window_id);
+    set_sidebar_collapsed(&who.window_id, false);
     let Some(view) = session_view(&who.session_id) else {
         return;
     };
@@ -378,6 +382,110 @@ fn cmd_unwrap() {
     if let Some(ref t) = keep_term {
         focus_block(t);
     }
+}
+
+/// Collapse or expand the left file-tree sidebar in the current tab (`rexbench sidebar [toggle|hide|show]`).
+fn cmd_sidebar(args: &[String]) {
+    let Some(who) = whoami() else {
+        eprintln!("rexbench: run this inside a Rex terminal");
+        exit(1);
+    };
+    let mode = args.first().map(|s| s.as_str()).unwrap_or("toggle");
+    let Some(view) = session_view(&who.session_id) else {
+        return;
+    };
+    let blocks = window_blocks(&view, &who.window_id);
+    let sidebar_id = blocks
+        .iter()
+        .find(|b| b.label == LABEL_SIDEBAR && b.placement == "placed")
+        .map(|b| b.block_id.clone());
+    let editors: Vec<String> = blocks
+        .iter()
+        .filter(|b| b.label == LABEL_EDITOR && b.placement == "placed")
+        .map(|b| b.block_id.clone())
+        .collect();
+
+    let notify_editors = |collapsed: bool| {
+        for ed in &editors {
+            let _ = send_msg(&pane_socket(ed), &IpcMsg::SetSidebarCollapsed { collapsed });
+        }
+    };
+
+    let want_hide = match mode {
+        "hide" | "close" | "collapse" => true,
+        "show" | "open" | "expand" => false,
+        _ => sidebar_id.is_some(),
+    };
+
+    if want_hide {
+        set_sidebar_collapsed(&who.window_id, true);
+        notify_editors(true);
+        if let Some(sb_id) = sidebar_id {
+            if who.block_id == sb_id {
+                if let Some(target) = load_focused_editor(&who.window_id)
+                    .filter(|id| editors.contains(id))
+                    .or_else(|| editors.first().cloned())
+                    .or_else(|| {
+                        blocks
+                            .iter()
+                            .find(|b| b.placement == "placed" && b.block_id != sb_id)
+                            .map(|b| b.block_id.clone())
+                    })
+                {
+                    focus_block(&target);
+                }
+            }
+            close_block(&sb_id);
+        }
+        return;
+    }
+
+    // Show / expand sidebar
+    set_sidebar_collapsed(&who.window_id, false);
+    if let Some(sb_id) = sidebar_id {
+        notify_editors(false);
+        focus_block(&sb_id);
+        return;
+    }
+
+    let root = resolve_root(&who.window_id)
+        .or_else(|| {
+            terminal_cwd(&who.block_id)
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+        })
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let root = git::toplevel(&root).unwrap_or(root);
+    let bin = self_bin();
+    let mut cmd = vec![bin, "_sidebar".into()];
+    // Outside a workbench tab (no editor pane), follow the terminal's live working directory
+    if editors.is_empty() {
+        let term_anchor = blocks
+            .iter()
+            .find(|b| b.placement == "placed" && !is_rexbench_label(&b.label))
+            .map(|b| b.block_id.clone())
+            .unwrap_or_else(|| who.block_id.clone());
+        cmd.push("--follow".into());
+        cmd.push(term_anchor);
+    }
+    cmd.push(root.display().to_string());
+    let env = pane_env(&root, None);
+    let root_anchor = layout_root_anchor(&view, &who.window_id)
+        .or_else(|| editors.first().cloned())
+        .unwrap_or_else(|| who.block_id.clone());
+    let _ = new_split(
+        &who.session_id,
+        &root_anchor,
+        "horizontal",
+        "before",
+        0.27,
+        LABEL_SIDEBAR,
+        &root,
+        &env,
+        Some(&cmd),
+        true,
+    );
+    notify_editors(false);
 }
 
 /// Toggle workbench mode in the current tab: unwrap if already wrapped, else wrap around this terminal.
@@ -969,11 +1077,13 @@ fn main() {
         "history" => cmd_history(),
         "help" => cmd_modal(LABEL_HELP, [0.14, 0.08, 0.72, 0.82], true, "_help", &[]),
         "split" => cmd_split(args.get(1).map(|s| s.as_str())),
+        "sidebar" => cmd_sidebar(&args[1..]),
         "live" => cmd_live(&args[1..]),
         "term" => cmd_term(),
         "term-tab" => cmd_term_tab(&args[1..]),
         "fix" => {
             if let Some(who) = whoami() {
+                set_sidebar_collapsed(&who.window_id, false);
                 let root = resolve_root(&who.window_id).unwrap_or_else(|| PathBuf::from("."));
                 if let Some(ed) = ensure_layout(&who.session_id, &who.window_id, &who.block_id, &root, false) {
                     start_guard(&who.session_id, &who.window_id, &root);

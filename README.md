@@ -77,7 +77,7 @@ Almost everything is a clickable button in the sidebar or tab bar. Keyboard shor
 
 | Shortcut | Action |
 |---|---|
-| `Cmd+Shift+E` | Open, focus, or hide the file tree in **any** Rex tab |
+| `Cmd+Shift+E` / `«` / `◧` | Collapse or expand the left file tree sidebar in **any** Rex tab |
 | `Cmd+Shift+B` | Toggle full workbench on/off in **this** tab (keeps your running terminal intact) |
 | `Cmd+Shift+O` / `Ctrl+P` | Quick Open file (`name:42`, `~/path`), `@symbol` in current file, or `> command` |
 | `Cmd+Shift+F` / `Ctrl+Shift+F` | Search text across the project (or `dir:~/other`) |

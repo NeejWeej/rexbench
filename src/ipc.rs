@@ -78,6 +78,8 @@ pub enum IpcMsg {
     NewTerminal,
     /// Toggle bottom stacked embedded terminal split inside this editor pane.
     ToggleSplitTerm,
+    /// Notify editor pane whether the left sidebar is currently collapsed.
+    SetSidebarCollapsed { collapsed: bool },
     /// Refresh integrated terminal tabs (legacy no-op for compatibility).
     RefreshTerms,
     /// Lightweight liveness check.
@@ -201,6 +203,25 @@ pub fn save_current_file(block_id: &str, path: &Path) {
 
 pub fn load_current_file(block_id: &str) -> Option<PathBuf> {
     read_state_file("current", &window_key(block_id)).map(PathBuf::from)
+}
+
+pub fn set_sidebar_collapsed(window_id: &str, collapsed: bool) {
+    if window_id.is_empty() {
+        return;
+    }
+    if collapsed {
+        write_state_file("sb_collapsed", &window_key(window_id), "1\n");
+    } else {
+        let path = state_dir().join("sb_collapsed").join(window_key(window_id));
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn is_sidebar_collapsed(window_id: &str) -> bool {
+    if window_id.is_empty() {
+        return false;
+    }
+    read_state_file("sb_collapsed", &window_key(window_id)).as_deref() == Some("1")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,5 +403,20 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         let _ = fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn test_sidebar_collapsed_state_roundtrip() {
+        let win = format!("test-win-collapse-{}", std::process::id());
+        set_sidebar_collapsed(&win, false);
+        assert!(!is_sidebar_collapsed(&win));
+        set_sidebar_collapsed(&win, true);
+        assert!(is_sidebar_collapsed(&win));
+        set_sidebar_collapsed(&win, false);
+        assert!(!is_sidebar_collapsed(&win));
+
+        let json = serde_json::to_string(&IpcMsg::SetSidebarCollapsed { collapsed: true }).unwrap();
+        let parsed: IpcMsg = serde_json::from_str(&json).unwrap();
+        assert!(matches!(parsed, IpcMsg::SetSidebarCollapsed { collapsed: true }));
     }
 }
