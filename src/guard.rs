@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::ipc::{IpcMsg, load_current_file, pane_socket, save_focused_editor, send_msg};
+use crate::ipc::{
+    IpcMsg, is_sidebar_collapsed, load_current_file, pane_socket, save_focused_editor, send_msg,
+    set_sidebar_collapsed,
+};
 use crate::rex::{
     LABEL_COMPARE, LABEL_EDITOR, LABEL_GIT, LABEL_HISTORY, LABEL_SEARCH, LABEL_SIDEBAR,
     active_window_id, close_block, focused_block_in_window, is_rexbench_label, list_sessions,
@@ -33,6 +36,7 @@ struct Guard {
     heal_after: Option<Instant>,
     last_heal: Instant,
     last_focused_editor: Option<String>,
+    last_has_sidebar: Option<bool>,
     anchor: Option<String>,
     swipe_disabled: bool,
     swipe_backoff_until: Option<Instant>,
@@ -48,6 +52,7 @@ impl Guard {
             heal_after: None,
             last_heal: Instant::now() - Duration::from_secs(10),
             last_focused_editor: None,
+            last_has_sidebar: None,
             anchor: None,
             swipe_disabled: false,
             swipe_backoff_until: None,
@@ -109,11 +114,13 @@ impl Guard {
             return true;
         };
         if !window_exists(&view, &self.window) {
+            set_sidebar_collapsed(&self.window, false);
             self.restore_swipe_on_exit();
             return false;
         }
         let blocks = window_blocks(&view, &self.window);
         if !blocks.iter().any(|b| is_rexbench_label(&b.label)) {
+            set_sidebar_collapsed(&self.window, false);
             self.restore_swipe_on_exit();
             return false;
         }
@@ -187,6 +194,24 @@ impl Guard {
             .iter()
             .any(|b| b.label == LABEL_EDITOR && b.placement == "placed");
 
+        // Keep editor's `◧` sidebar toggle pill in sync whenever sidebar visibility changes
+        if self.last_has_sidebar != Some(has_sidebar) {
+            self.last_has_sidebar = Some(has_sidebar);
+            if has_sidebar && is_sidebar_collapsed(&self.window) {
+                set_sidebar_collapsed(&self.window, false);
+            }
+            for b in &blocks {
+                if b.label == LABEL_EDITOR && b.placement == "placed" {
+                    let _ = send_msg(
+                        &pane_socket(&b.block_id),
+                        &IpcMsg::SetSidebarCollapsed {
+                            collapsed: !has_sidebar,
+                        },
+                    );
+                }
+            }
+        }
+
         // Sync sidebar active-file highlight when switching focus between split editor panes
         if let Some(ed_blk) = newly_focused_editor {
             if let Some(path) = load_current_file(&ed_blk) {
@@ -201,7 +226,8 @@ impl Guard {
             }
         }
 
-        if !has_sidebar || !has_editor {
+        let want_sidebar = !is_sidebar_collapsed(&self.window);
+        if (want_sidebar && !has_sidebar) || !has_editor {
             if self.heal_after.is_none() {
                 self.heal_after = Some(Instant::now() + Duration::from_secs(1));
             }

@@ -28,8 +28,8 @@ use crate::git::{
 use crate::history::{format_time_hms, save_snapshot};
 use crate::image::{PreparedImage, is_image_path, prepare_image, render_kitty_image};
 use crate::ipc::{
-    IpcMsg, Settings, load_settings, pane_socket, save_current_file, save_focused_editor,
-    save_settings, send_msg, spawn_socket_server,
+    IpcMsg, Settings, is_sidebar_collapsed, load_settings, pane_socket, save_current_file,
+    save_focused_editor, save_settings, send_msg, spawn_socket_server,
 };
 use crate::liveserver::LiveServer;
 use crate::lsp::{
@@ -128,6 +128,7 @@ enum TabHit {
     LiveStop,
     OpenDiffBrowser,
     // Unified Row 0 Tabs (files + embedded terminals) & Bottom Split Terminal Panel
+    ToggleSidebar,
     TabScrollLeft,
     TabScrollRight,
     TermSelect(u64),
@@ -1228,6 +1229,7 @@ struct EditorApp {
     last_top_term_view: Option<(u64, usize, usize, bool)>,
     last_split_term_view: Option<(u64, usize, usize, bool)>,
     find_count_cache: Option<(PathBuf, u64, String, bool, usize, usize, usize, usize)>,
+    sidebar_collapsed: bool,
 }
 
 impl EditorApp {
@@ -1308,6 +1310,7 @@ impl EditorApp {
         let (live_open_tx, live_open_rx) = mpsc::channel::<(String, Result<(), String>)>();
         let (term_out_tx, term_out_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(64);
 
+        let sidebar_collapsed = is_sidebar_collapsed(&window_id);
         let mut app = Self {
             root,
             docs: Vec::new(),
@@ -1375,6 +1378,7 @@ impl EditorApp {
             last_top_term_view: None,
             last_split_term_view: None,
             find_count_cache: None,
+            sidebar_collapsed,
         };
 
         for (p, line, col) in initial_files {
@@ -2899,7 +2903,30 @@ impl EditorApp {
             let right_w: usize = right_pills.iter().map(|(s, _, _)| str_width(s) + 1).sum();
             let plus_lbl = if self.terms.is_empty() && cols >= 54 { " + ❯ " } else { " + " };
             let plus_w = str_width(plus_lbl) + 1;
-            let tabs_area_w = cols.saturating_sub(right_w + plus_w + 1);
+
+            // Left-edge 1-click collapsible sidebar toggle (` ◧ `): accented when collapsed so it's
+            // unmistakable on small/iPad screens, subtle when open so it stays out of the way.
+            let show_sb_btn = cols >= 24;
+            let left_w = if show_sb_btn { 4 } else { 0 };
+            if show_sb_btn {
+                let sx0 = rb.used;
+                let sb_st = if self.sidebar_collapsed {
+                    Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                } else {
+                    Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                };
+                rb.push(" ◧ ", sb_st);
+                self.hits.push(HitBox {
+                    row: 0,
+                    x0: sx0,
+                    x1: rb.used,
+                    action: TabHit::ToggleSidebar,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+            }
+
+            let tabs_area_w = cols.saturating_sub(left_w + right_w + plus_w + 1);
+            let tabs_end = left_w + tabs_area_w;
 
             let max_lbl_w = if self.tab_order.len() <= 2 {
                 22
@@ -3033,7 +3060,7 @@ impl EditorApp {
                     let s = &specs[idx];
                     let has_more_after = idx + 1 < specs.len();
                     let right_arrow_need = if has_more_after { 2 } else { 0 };
-                    let rem = tabs_area_w.saturating_sub(rb.used + right_arrow_need);
+                    let rem = tabs_end.saturating_sub(rb.used + right_arrow_need);
                     if idx > self.tab_scroll && s.width > rem {
                         break;
                     }
@@ -3051,7 +3078,7 @@ impl EditorApp {
                             .bg(tab_bg),
                     );
                     rb.push(" ", Style::new().bg(tab_bg));
-                    let name_cap = tabs_area_w
+                    let name_cap = tabs_end
                         .saturating_sub(rb.used + right_arrow_need + 4)
                         .max(3);
                     let shown_lbl = truncate(&s.label, name_cap);
@@ -3092,7 +3119,7 @@ impl EditorApp {
                     drawn_end = idx + 1;
                 }
 
-                if drawn_end < specs.len() && rb.used + 2 <= tabs_area_w {
+                if drawn_end < specs.len() && rb.used + 2 <= tabs_end {
                     let rx0 = rb.used;
                     rb.push("▶ ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
                     let rx1 = rb.used;
@@ -5776,6 +5803,7 @@ impl EditorApp {
             TabHit::OpenDiffBrowser => self.open_diff_in_browser(None, None, true),
             TabHit::TermSelect(id) => self.select_term_tab(id),
             TabHit::TermClose(id) => self.close_term_tab(id),
+            TabHit::ToggleSidebar => self.spawn_cli(&["sidebar"]),
             TabHit::TermNew => self.spawn_term_tab_in(sz, false),
             TabHit::TermToggleSplit => self.toggle_split_term(sz),
             TabHit::SplitTermSelect(id) => self.select_split_term_tab(id),
@@ -6511,6 +6539,12 @@ pub fn run_editor(
                 IpcMsg::ToggleSplitTerm => {
                     app.toggle_split_term(sz);
                     dirty = true;
+                }
+                IpcMsg::SetSidebarCollapsed { collapsed } => {
+                    if app.sidebar_collapsed != collapsed {
+                        app.sidebar_collapsed = collapsed;
+                        dirty = true;
+                    }
                 }
                 IpcMsg::RefreshTerms => {}
                 _ => {}

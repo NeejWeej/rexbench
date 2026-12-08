@@ -20,7 +20,7 @@ pub fn run_help_modal() -> std::io::Result<()> {
 
     let lines: &[(&str, &str)] = &[
         ("WORKBENCH & SIDEBAR", ""),
-        ("Cmd+Shift+E", "Show, focus, or hide the file tree in ANY Rex tab"),
+        ("Cmd+Shift+E / « / ◧", "Collapse or expand the left file tree sidebar in ANY Rex tab"),
         ("Cmd+Shift+B / `rexbench`", "Wrap THIS tab as a workbench (keeps your chat terminal at bottom!)"),
         ("Click a file / folder", "Open file in editor / expand or collapse folder"),
         ("Right-click / + in sidebar", "Context bar: +File (a), +Dir (A), Rename (R/F2), Delete (D), or Diff"),

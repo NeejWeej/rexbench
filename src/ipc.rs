@@ -78,6 +78,8 @@ pub enum IpcMsg {
     NewTerminal,
     /// Toggle bottom stacked embedded terminal split inside this editor pane.
     ToggleSplitTerm,
+    /// Notify editor pane whether the left sidebar is currently collapsed.
+    SetSidebarCollapsed { collapsed: bool },
     /// Refresh integrated terminal tabs (legacy no-op for compatibility).
     RefreshTerms,
     /// Lightweight liveness check.
@@ -201,6 +203,45 @@ pub fn save_current_file(block_id: &str, path: &Path) {
 
 pub fn load_current_file(block_id: &str) -> Option<PathBuf> {
     read_state_file("current", &window_key(block_id)).map(PathBuf::from)
+}
+
+pub fn set_sidebar_collapsed(window_id: &str, collapsed: bool) {
+    set_sidebar_collapsed_in(&state_dir(), window_id, collapsed);
+}
+
+pub fn is_sidebar_collapsed(window_id: &str) -> bool {
+    is_sidebar_collapsed_in(&state_dir(), window_id)
+}
+
+fn set_sidebar_collapsed_in(base: &Path, window_id: &str, collapsed: bool) {
+    if window_id.is_empty() {
+        return;
+    }
+    let dir = base.join("sb_collapsed");
+    let key = window_key(window_id);
+    if collapsed {
+        ensure_private_dir(&dir);
+        let path = dir.join(&key);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
+        if fs::write(&tmp, "1\n").is_ok() {
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            let _ = fs::rename(&tmp, &path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(dir.join(key));
+    }
+}
+
+fn is_sidebar_collapsed_in(base: &Path, window_id: &str) -> bool {
+    if window_id.is_empty() {
+        return false;
+    }
+    fs::read_to_string(base.join("sb_collapsed").join(window_key(window_id)))
+        .ok()
+        .is_some_and(|s| s.trim() == "1")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,5 +423,23 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         let _ = fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn test_sidebar_collapsed_state_roundtrip() {
+        let base = std::env::temp_dir().join(format!("rexbench-sb-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let win = "test-win-collapse";
+        set_sidebar_collapsed_in(&base, win, false);
+        assert!(!is_sidebar_collapsed_in(&base, win));
+        set_sidebar_collapsed_in(&base, win, true);
+        assert!(is_sidebar_collapsed_in(&base, win));
+        set_sidebar_collapsed_in(&base, win, false);
+        assert!(!is_sidebar_collapsed_in(&base, win));
+        let _ = fs::remove_dir_all(&base);
+
+        let json = serde_json::to_string(&IpcMsg::SetSidebarCollapsed { collapsed: true }).unwrap();
+        let parsed: IpcMsg = serde_json::from_str(&json).unwrap();
+        assert!(matches!(parsed, IpcMsg::SetSidebarCollapsed { collapsed: true }));
     }
 }

@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/NeejWeej/rexbench/main/install.sh | sh
 #   ./install.sh                  # download prebuilt binary (falls back to cargo build)
 #   ./install.sh --from-source    # build locally from source with cargo
-#   ./install.sh --version v2.2.0 # install a specific release tag
+#   ./install.sh --version v2.3.0 # install a specific release tag
 #   ./install.sh --clean          # run `cargo clean` after a source build
 set -eu
 
@@ -42,7 +42,7 @@ Usage: install.sh [OPTIONS]
 
 Options:
   --from-source       Build locally from source with cargo instead of downloading a release
-  --version TAG       Install a specific GitHub release tag (e.g. v2.2.0)
+  --version TAG       Install a specific GitHub release tag (e.g. v2.3.0)
   --clean             Run `cargo clean` after building from source
   -h, --help          Show this help message
 EOF

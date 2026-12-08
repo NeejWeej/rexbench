@@ -28,7 +28,7 @@ use crate::git::{
 use crate::history::save_snapshot;
 use crate::ipc::{
     IpcMsg, Settings, load_current_file, load_focused_editor, load_settings, pane_socket,
-    save_settings, send_msg_wait, spawn_socket_server,
+    save_settings, send_msg_wait, set_sidebar_collapsed, spawn_socket_server,
 };
 use crate::modals::search::{SearchHit, run_rg_search};
 use crate::rex::{
@@ -125,6 +125,7 @@ enum BtnAction {
     Search,
     Git,
     Split,
+    Collapse,
     TrustWorkspace,
     ToggleFollow,
     ComparePick,
@@ -193,6 +194,7 @@ impl BtnAction {
             Self::GitClose => "Close inline Git and return to Explorer (Esc)",
             Self::GitStageFile(_) => "Stage or unstage this file (Space)",
             Self::Split => "Open a second editor pane side by side",
+            Self::Collapse => "Collapse sidebar to give full width to the editor (Cmd+Shift+E)",
             Self::TrustWorkspace => "Trust this workspace to enable LSP Go-to-Definition & linters",
             Self::ToggleFollow => "Toggle auto-reveal of active editor file in folder view (f)",
             Self::ComparePick => "Compare working tree against any commit or branch (B)",
@@ -1411,6 +1413,10 @@ impl Sidebar {
             }
             BtnAction::GitStageFile(idx) => self.toggle_stage_git_row(idx),
             BtnAction::Split => self.spawn_cli(&["split"]),
+            BtnAction::Collapse => {
+                set_sidebar_collapsed(&self.window_id, true);
+                let _ = self.send_to_editor(IpcMsg::SetSidebarCollapsed { collapsed: true }, false);
+            }
             BtnAction::History => self.spawn_cli(&["history"]),
             BtnAction::Terminal => {
                 if let Err(e) = self.send_to_editor(IpcMsg::NewTerminal, true) {
@@ -1750,7 +1756,58 @@ impl Sidebar {
             ]
         };
         if rows >= 1 {
-            screen_rows.push(draw_pills(0, &top_items, t.bar_bg, &mut new_hits));
+            // Leave room on the far right of Row 0 for the 3-cell ` « ` collapse pill!
+            let reserve_collapse = if cols >= 16 { 4 } else { 0 };
+            let mut rb = RowBuf::new(1, cols, t.fg, t.bar_bg);
+            rb.push(" ", Style::new().bg(t.bar_bg));
+            let pill_limit = cols.saturating_sub(reserve_collapse);
+            for (i, &(label, action, active, highlight)) in top_items.iter().enumerate() {
+                if i > 0 {
+                    rb.push(" ", Style::new().bg(t.bar_bg));
+                }
+                let x0 = rb.used;
+                let pill_text = format!(" {label} ");
+                if x0 + str_width(&pill_text) > pill_limit {
+                    break;
+                }
+                let hovered = hover_row == Some(0)
+                    && hover_col.is_some_and(|c| c >= x0 && c < x0 + str_width(&pill_text));
+                let st = if active {
+                    Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                } else if highlight {
+                    Style::new().fg(t.accent_fg).bg(t.unsaved_fg).bold()
+                } else if hovered {
+                    Style::new().fg(t.heading_fg).bg(t.pill_hover_bg).bold()
+                } else {
+                    Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                };
+                rb.push(&pill_text, st);
+                let x1 = rb.used;
+                if x1 > x0 {
+                    new_hits.push(HitBox { row: 0, x0, x1, action });
+                }
+            }
+            if reserve_collapse > 0 {
+                let target_x = cols.saturating_sub(3);
+                if rb.used < target_x {
+                    rb.push_spaces(target_x - rb.used, t.bar_bg);
+                }
+                let cx0 = rb.used;
+                let hov = hover_row == Some(0) && hover_col.is_some_and(|c| c >= cx0 && c < cx0 + 3);
+                let st = if hov {
+                    Style::new().fg(t.heading_fg).bg(t.pill_hover_bg).bold()
+                } else {
+                    Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                };
+                rb.push(" « ", st);
+                new_hits.push(HitBox {
+                    row: 0,
+                    x0: cx0,
+                    x1: rb.used,
+                    action: BtnAction::Collapse,
+                });
+            }
+            screen_rows.push(rb.finish(t.bar_bg));
         }
 
         // Row 1: Workspace Trust banner (if untrusted) OR hover tooltip / status toast / hairline
@@ -3080,6 +3137,10 @@ impl Sidebar {
                                 let rel = col.saturating_sub(self.search.input_x0);
                                 self.search.query.click(rel, mods.shift);
                                 return (true, true);
+                            }
+                            if hit.action == BtnAction::Collapse {
+                                self.trigger_action(BtnAction::Collapse);
+                                return (false, false);
                             }
                             self.trigger_action(hit.action);
                             return (true, true);

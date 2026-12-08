@@ -27,6 +27,7 @@ const PALETTE_CMDS: &[(&str, &str)] = &[
     ("> Compare against any branch or commit (GitLens)", "compare"),
     ("> File history (earlier versions)", "history"),
     ("> Side-by-side editor split", "split"),
+    ("> Sidebar: Collapse / Expand (Cmd+Shift+E)", "sidebar"),
     ("> Terminal: New tab (Ctrl+T)", "term-tab new"),
     ("> Terminal: Toggle Bottom Split Drawer", "term-tab toggle-split"),
     ("> Terminal: Split external shell side by side", "term-tab split"),
