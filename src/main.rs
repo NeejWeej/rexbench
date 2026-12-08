@@ -11,6 +11,7 @@ mod ipc;
 mod liveserver;
 mod lsp;
 mod markdown;
+mod mermaid;
 mod modals;
 mod rex;
 mod sidebar;

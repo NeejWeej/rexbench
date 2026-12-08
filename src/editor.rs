@@ -224,6 +224,16 @@ pub struct Doc {
     pub edit_rev: u64,
 }
 
+fn is_mermaid_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("mmd" | "mermaid")
+    )
+}
+
 impl Doc {
     pub fn open(path: PathBuf, root: &Path, req_mode: Option<&str>, diff_base: Option<String>) -> Self {
         let canon = fs::canonicalize(&path).unwrap_or(path);
@@ -239,7 +249,7 @@ impl Doc {
             DocMode::Image
         } else if req_mode == Some("diff") {
             DocMode::Diff
-        } else if lang == Lang::Markdown && req_mode != Some("edit") {
+        } else if (lang == Lang::Markdown || is_mermaid_path(&canon)) && req_mode != Some("edit") {
             DocMode::MarkdownPreview
         } else {
             DocMode::Edit
@@ -1025,7 +1035,13 @@ impl Doc {
             None => true,
         };
         if needs {
-            let rendered = render_markdown(&self.rope.to_string(), width, theme);
+            let text = self.rope.to_string();
+            let rendered = if is_mermaid_path(&self.path) {
+                crate::mermaid::render_mermaid(&text, "", width, theme)
+                    .unwrap_or_else(|| render_markdown(&format!("```mermaid\n{text}\n```"), width, theme))
+            } else {
+                render_markdown(&text, width, theme)
+            };
             self.md_cache = Some((width, theme.bg, theme.fg, rendered));
         }
         &self.md_cache.as_ref().unwrap().3
@@ -2888,7 +2904,7 @@ impl EditorApp {
                             right_pills.push((lbl.into(), TabHit::LiveStartOrOpen, false));
                         }
                     }
-                    if d.lang == Lang::Markdown {
+                    if d.lang == Lang::Markdown || is_mermaid_path(&d.path) {
                         let lbl = if d.mode == DocMode::MarkdownPreview {
                             " Edit "
                         } else {
