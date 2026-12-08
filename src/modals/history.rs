@@ -7,7 +7,7 @@ use crate::git::diff_strings;
 use crate::history::{list_snapshots, restore_snapshot};
 use crate::ipc::{IpcMsg, pane_socket, send_msg};
 use crate::term::{Event, Key, MouseBtn, MouseKind, RawTerminal, TermSize, take_resized};
-use crate::theme::{RowBuf, Style, Theme, str_width, truncate};
+use crate::theme::{CursorState, RowBuf, ScreenDiff, Style, Theme, str_width, truncate};
 
 use super::read_event_batch;
 
@@ -38,17 +38,19 @@ pub fn run_history_modal(root: PathBuf, file: PathBuf, origin_editor: Option<Str
         diff_strings(&old, &current_text)
     };
     let mut diff = build_diff(0);
+    let mut screen = ScreenDiff::default();
 
     loop {
         if take_resized() {
             sz = TermSize::query(libc::STDIN_FILENO);
+            screen.invalidate();
             dirty = true;
         }
         if dirty {
             restore_btn = None;
             let cols = sz.cols;
             let rows = sz.rows;
-            let mut frame = String::with_capacity(cols * rows * 6);
+            let mut screen_rows: Vec<String> = Vec::with_capacity(rows);
             let name = file.strip_prefix(&root).unwrap_or(&file).display().to_string();
 
             // Header
@@ -70,11 +72,11 @@ pub fn run_history_modal(root: PathBuf, file: PathBuf, origin_editor: Option<Str
                 );
                 restore_btn = Some((x0, rb.used));
             }
-            frame.push_str(&rb.finish(theme.bar_bg));
+            screen_rows.push(rb.finish(theme.bar_bg));
 
             let mut rb = RowBuf::new(2, cols, theme.border, theme.bg);
-            rb.push(&"─".repeat(cols), Style::new().fg(theme.border).bg(theme.bg));
-            frame.push_str(&rb.finish(theme.bg));
+            rb.push_repeat('─', cols, Style::new().fg(theme.border).bg(theme.bg));
+            screen_rows.push(rb.finish(theme.bg));
 
             let body_h = rows.saturating_sub(3);
             let list_w = (cols * 38 / 100).clamp(26, 46).min(cols);
@@ -88,7 +90,7 @@ pub fn run_history_modal(root: PathBuf, file: PathBuf, origin_editor: Option<Str
                     } else if i == 4 {
                         rb.push("  Before you edit a file, Rexbench automatically keeps a copy here.", Style::new().fg(theme.dim_fg).bg(theme.bg));
                     }
-                    frame.push_str(&rb.finish(theme.bg));
+                    screen_rows.push(rb.finish(theme.bg));
                     continue;
                 }
                 let is_sel = i == sel;
@@ -106,7 +108,7 @@ pub fn run_history_modal(root: PathBuf, file: PathBuf, origin_editor: Option<Str
                     );
                 }
                 if rb.used < list_w {
-                    rb.push(&" ".repeat(list_w - rb.used), Style::new().bg(lbg));
+                    rb.push_spaces(list_w - rb.used, lbg);
                 }
                 rb.push("│", Style::new().fg(theme.border).bg(theme.bg));
                 if let Some((tag, line)) = diff.get(diff_scroll + i) {
@@ -117,9 +119,9 @@ pub fn run_history_modal(root: PathBuf, file: PathBuf, origin_editor: Option<Str
                     };
                     rb.push(prefix, Style::new().fg(fg).bg(bg));
                     rb.push(line, Style::new().fg(fg).bg(bg));
-                    frame.push_str(&rb.finish(bg));
+                    screen_rows.push(rb.finish(bg));
                 } else {
-                    frame.push_str(&rb.finish(theme.bg));
+                    screen_rows.push(rb.finish(theme.bg));
                 }
             }
 
@@ -129,13 +131,14 @@ pub fn run_history_modal(root: PathBuf, file: PathBuf, origin_editor: Option<Str
                     " Enter or click Restore to put this version back (current file is saved too) · Esc closes",
                     Style::new().fg(theme.dim_fg).bg(theme.bar_bg),
                 );
-                frame.push_str(&rb.finish(theme.bar_bg));
+                screen_rows.push(rb.finish(theme.bar_bg));
             }
+            let frame = screen.compose_frame(cols, "", screen_rows, "", CursorState::Hidden);
             let _ = term.write_all(&frame);
             dirty = false;
         }
 
-        let Some(evs) = read_event_batch(&mut input_buf, 100) else {
+        let Some(evs) = read_event_batch(&mut input_buf, 1000) else {
             break;
         };
         let list_w = (sz.cols * 38 / 100).clamp(26, 46).min(sz.cols);
@@ -157,6 +160,7 @@ pub fn run_history_modal(root: PathBuf, file: PathBuf, origin_editor: Option<Str
                         dirty = false;
                     } else {
                         theme = Theme::from_terminal(tbg, tfg, None);
+                        screen.invalidate();
                     }
                 }
                 Event::ColorScheme { light } => {
