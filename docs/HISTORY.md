@@ -616,3 +616,12 @@ with minimal dependencies (`libc`, `serde`, `serde_json`, `ropey`, `similar`,
   `sh -n install.sh uninstall.sh`.
 - **Untested**: live visual rendering inside physical macOS/iPad Rex clients
   and macOS arm64 compilation (validated by CI on PR).
+
+## Nested untracked files in change lists (2026-12-11)
+
+The Files sidebar and Git view now list individual files inside new directories.
+The shared status query requests all untracked files and keeps explicitly ignored
+directories collapsed. A real-repository regression test failed before the fix
+and passed afterward. All 52 tests, the offline release build, and shell syntax
+checks passed. Both views showed the nested files in isolated Linux Rex tabs.
+Physical macOS clicks, Cmd shortcuts, macOS Rex Server, and SSH were untested.

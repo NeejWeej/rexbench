@@ -57,8 +57,8 @@ impl GitStatus {
                 "--porcelain=v1",
                 "-b",
                 "-z",
-                "--ignored",
-                "--untracked-files=normal",
+                "--ignored=matching",
+                "--untracked-files=all",
             ],
         ) else {
             return Self::default();
@@ -809,6 +809,32 @@ mod tests {
         assert_eq!(hd.new_end, 1);
         assert_eq!(hd.old_lines, vec!["b"]);
         assert!(hd.new_lines.is_empty());
+    }
+
+    #[test]
+    fn status_lists_files_in_new_directories() {
+        let dir = std::env::temp_dir().join(format!("rexbench-nested-status-{}", std::process::id()));
+        fs::create_dir_all(dir.join("new/deep")).unwrap();
+        fs::create_dir_all(dir.join("new/cache")).unwrap();
+        run_git(&dir, &["init", "-q"]).unwrap();
+        fs::write(dir.join(".gitignore"), "cache/\n").unwrap();
+        run_git(&dir, &["add", ".gitignore"]).unwrap();
+        for path in ["new/first.txt", "new/deep/second.txt", "new/cache/output"] {
+            fs::write(dir.join(path), "").unwrap();
+        }
+
+        let status = GitStatus::load(&dir, false);
+        fs::remove_dir_all(dir).unwrap();
+        for path in ["new/first.txt", "new/deep/second.txt"] {
+            assert_eq!(
+                status.files.get(path).map(|(kind, xy)| (*kind, xy.as_str())),
+                Some((GitKind::Untracked, "??")),
+                "{path}"
+            );
+        }
+        assert_eq!(status.of("new/deep", true), Some((GitKind::DirtyDir, "")));
+        assert_eq!(status.of("new/cache", true), Some((GitKind::Ignored, "!!")));
+        assert!(!status.files.contains_key("new/cache/output"));
     }
 
     #[test]
