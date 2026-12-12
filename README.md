@@ -102,6 +102,10 @@ From any terminal inside Rex:
 - `rexbench compare` — open the branch/commit picker to compare working tree against any ref
 - `rexbench whereami` — tells scripts/agents whether they're inside a Rexbench tab
 
+For scripts outside or inside Rex, [read-only JSON inspection](docs/INSPECT.md)
+provides `rexbench --inspect-json changes`, `diff PATH`, `list [DIR]` and
+`read PATH` in an already trusted Git checkout.
+
 ### Custom LSP servers
 
 Add or override any language server by file extension in `~/.local/state/rexbench/settings.json`:

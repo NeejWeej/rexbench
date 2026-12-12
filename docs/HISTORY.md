@@ -625,3 +625,16 @@ directories collapsed. A real-repository regression test failed before the fix
 and passed afterward. All 52 tests, the offline release build, and shell syntax
 checks passed. Both views showed the nested files in isolated Linux Rex tabs.
 Physical macOS clicks, Cmd shortcuts, macOS Rex Server, and SSH were untested.
+
+## Read-only JSON inspection experiment (2026-12-12)
+
+Added `--inspect-json` for scripts to list changes, compare working files
+against HEAD, browse paths and read bounded text without opening Rex.
+The standalone command checks existing workspace trust and reports explicit
+errors. See [the v1 contract](INSPECT.md) for limits and assumptions.
+
+All 52 unit tests and nine CLI integration tests passed on Linux, including
+mixed edits, ignored replacements, path restrictions and Git side effects.
+The offline release build, all four release commands in a disposable repository
+and both installer syntax checks passed. Live Rex UI, macOS and SSH were
+untested. No installation or deployment.

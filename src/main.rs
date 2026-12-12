@@ -7,6 +7,7 @@ mod git;
 mod guard;
 mod history;
 mod image;
+mod inspect;
 mod ipc;
 mod liveserver;
 mod lsp;
@@ -46,6 +47,7 @@ rexbench — fast, mouse-first VS Code/IntelliJ-style workbench for Rex
 
 Usage:
   rexbench                     Wrap THIS current tab around your running terminal (or repair it)
+  rexbench --inspect-json ...  Print read-only JSON for changes, diff, list or read
   rexbench here [DIR]          Wrap THIS current tab around your running terminal at DIR
   rexbench unwrap              Close workbench panes and keep your running terminal full-screen
   rexbench toggle [DIR]        Toggle workbench wrap/unwrap in THIS tab (Cmd+Shift+B)
@@ -1048,6 +1050,9 @@ fn parse_file_spec(spec: &str, root: &Path) -> (PathBuf, Option<usize>, Option<u
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--inspect-json")) {
+        exit(inspect::run());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
 
