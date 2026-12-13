@@ -2,7 +2,9 @@
 # Install or update Rexbench (single-binary Rust workbench + native Rex Lua plugin).
 #
 #   curl -fsSL https://raw.githubusercontent.com/NeejWeej/rexbench/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/NeejWeej/rexbench/main/install.sh | sh -s -- --nightly
 #   ./install.sh                  # download prebuilt binary (falls back to cargo build)
+#   ./install.sh --nightly        # install the latest rolling build off main (pre-release)
 #   ./install.sh --from-source    # build locally from source with cargo
 #   ./install.sh --version v2.3.0 # install a specific release tag
 #   ./install.sh --clean          # run `cargo clean` after a source build
@@ -24,12 +26,14 @@ fi
 
 FROM_SOURCE=0
 CLEAN=0
+NIGHTLY=0
 VERSION=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --from-source) FROM_SOURCE=1 ;;
         --clean) CLEAN=1 ;;
+        --nightly) NIGHTLY=1 ;;
         --version)
             shift
             [ "$#" -gt 0 ] || { printf 'rexbench: --version requires a value\n' >&2; exit 1; }
@@ -41,8 +45,9 @@ while [ "$#" -gt 0 ]; do
 Usage: install.sh [OPTIONS]
 
 Options:
+  --nightly           Install the latest rolling build from main (GitHub pre-release)
   --from-source       Build locally from source with cargo instead of downloading a release
-  --version TAG       Install a specific GitHub release tag (e.g. v2.3.0)
+  --version TAG       Install a specific GitHub release tag (e.g. v2.3.0 or nightly)
   --clean             Run `cargo clean` after building from source
   -h, --help          Show this help message
 EOF
@@ -55,6 +60,14 @@ EOF
     esac
     shift
 done
+
+if [ "$NIGHTLY" = 1 ]; then
+    if [ -n "$VERSION" ] && [ "$VERSION" != "nightly" ]; then
+        printf 'rexbench: cannot combine --nightly with --version %s\n' "$VERSION" >&2
+        exit 1
+    fi
+    VERSION="nightly"
+fi
 
 say() { printf 'rexbench: %s\n' "$*"; }
 die() { printf 'rexbench: %s\n' "$*" >&2; exit 1; }
@@ -128,15 +141,17 @@ install_prebuilt() {
 
     if [ -n "$VERSION" ]; then
         base="https://github.com/$REPO/releases/download/$VERSION"
+        release_label="$VERSION"
     else
         base="https://github.com/$REPO/releases/latest/download"
+        release_label="latest"
     fi
     tarball="rexbench-$target.tar.gz"
 
     tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/rexbench-install.XXXXXX")
     trap 'rm -rf "$tmpdir"' EXIT
 
-    say "downloading prebuilt $tarball..."
+    say "downloading prebuilt $tarball ($release_label)..."
     if ! download "$base/$tarball" "$tmpdir/$tarball" 2>/dev/null; then
         rm -rf "$tmpdir"
         trap - EXIT
@@ -172,7 +187,12 @@ install_prebuilt() {
 
     rm -rf "$tmpdir"
     trap - EXIT
-    say "installed prebuilt $BIN_DIR/rexbench ($(du -h "$BIN_DIR/rexbench" | awk '{print $1}'))"
+    installed_ver=$("$BIN_DIR/rexbench" --version 2>/dev/null || true)
+    if [ -n "$installed_ver" ]; then
+        say "installed prebuilt $BIN_DIR/rexbench ($installed_ver, $(du -h "$BIN_DIR/rexbench" | awk '{print $1}'))"
+    else
+        say "installed prebuilt $BIN_DIR/rexbench ($(du -h "$BIN_DIR/rexbench" | awk '{print $1}'))"
+    fi
     return 0
 }
 
@@ -211,9 +231,11 @@ if [ "$FROM_SOURCE" = 1 ]; then
     install_from_source
 else
     if ! install_prebuilt; then
-        if [ -n "$HERE" ] && [ -f "$HERE/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+        if [ -z "$VERSION" ] && [ -n "$HERE" ] && [ -f "$HERE/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
             say "prebuilt release unavailable; falling back to local source build..."
             install_from_source
+        elif [ -n "$VERSION" ]; then
+            die "could not download prebuilt release '$VERSION' for $(uname -s)/$(uname -m). Check https://github.com/$REPO/releases or wait for CI to finish."
         else
             die "could not download a prebuilt release for $(uname -s)/$(uname -m). Clone https://github.com/$REPO and run ./install.sh --from-source"
         fi

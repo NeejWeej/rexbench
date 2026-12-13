@@ -61,7 +61,8 @@ cd rexbench
 To upgrade later:
 
 ```sh
-rexbench update
+rexbench update                    # latest stable release
+rexbench update --nightly --reload # latest rolling build off main (pre-release)
 ```
 
 To uninstall:
@@ -97,7 +98,7 @@ From any terminal inside Rex:
 - `rexbench term-tab new` — open a new integrated terminal tab (keeps existing shells running in the background)
 - `rexbench symbols` — open Quick Open straight into `@symbol` outline mode for the active file
 - `rexbench doctor` — verify Rex CLI, Lua plugin wiring, `client.keymap` conflicts, and detected LSPs/tools
-- `rexbench update [--reload]` — download and install the latest prebuilt GitHub release (pass `--reload` to refresh open panes)
+- `rexbench update [--nightly] [--reload]` — download and install the latest stable release, or pass `--nightly` for the rolling `main` pre-release (pass `--reload` to refresh open panes)
 - `rexbench reload` — restart sidebar/editor panes on a new binary without touching your terminal
 - `rexbench compare` — open the branch/commit picker to compare working tree against any ref
 - `rexbench whereami` — tells scripts/agents whether they're inside a Rexbench tab

@@ -4,10 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test-and-build:
@@ -19,10 +23,16 @@ jobs:
         include:
           - name: Linux x86_64
             os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            extra_target: ""
           - name: Linux arm64
             os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            extra_target: ""
           - name: macOS arm64
             os: macos-latest
+            target: aarch64-apple-darwin
+            extra_target: x86_64-apple-darwin
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -40,7 +50,141 @@ jobs:
         run: cargo test --locked
 
       - name: Build release binary
+        env:
+          REXBENCH_BUILD_CHANNEL: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) && 'nightly' || '' }}
+          REXBENCH_BUILD_SHA: ${{ github.sha }}
         run: cargo build --release --locked
 
-      - name: Check release binary size
-        run: ls -lh target/release/rexbench
+      - name: Check release binary size and version
+        run: |
+          ls -lh target/release/rexbench
+          ./target/release/rexbench --version
+
+      - name: Package nightly tarballs
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_target() {
+            local target="$1"
+            local bin="$2"
+            local stage="stage-${target}"
+            rm -rf "${stage}"
+            mkdir -p dist "${stage}/lua"
+            cp "${bin}" "${stage}/rexbench"
+            chmod +x "${stage}/rexbench"
+            cp lua/rexbench.lua "${stage}/lua/rexbench.lua"
+            cp LICENSE README.md "${stage}/"
+            local tarball="rexbench-${target}.tar.gz"
+            tar -C "${stage}" -czf "dist/${tarball}" rexbench lua/rexbench.lua LICENSE README.md
+            (
+              cd dist
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum "${tarball}" > "${tarball}.sha256"
+              else
+                shasum -a 256 "${tarball}" > "${tarball}.sha256"
+              fi
+            )
+          }
+
+          package_target "${{ matrix.target }}" "target/release/rexbench"
+
+          if [ -n "${{ matrix.extra_target }}" ]; then
+            rustup target add "${{ matrix.extra_target }}"
+            REXBENCH_BUILD_CHANNEL=nightly REXBENCH_BUILD_SHA="${{ github.sha }}" \
+              cargo build --release --locked --target "${{ matrix.extra_target }}"
+            package_target "${{ matrix.extra_target }}" "target/${{ matrix.extra_target }}/release/rexbench"
+          fi
+
+          ls -lh dist/
+
+      - name: Upload nightly artifacts
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@v4
+        with:
+          name: rexbench-nightly-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+
+  publish-nightly:
+    name: Publish Nightly Pre-release
+    needs: test-and-build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download nightly artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          set -euo pipefail
+          cd artifacts
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Update rolling nightly pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${SHA:0:7}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LAST_TAG="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+
+          {
+            echo "Rolling pre-release built automatically from \`main\` commit \`${SHORT_SHA}\` (${BUILD_DATE})."
+            echo ""
+            echo "Update an existing install:"
+            echo '```sh'
+            echo "rexbench update --nightly --reload"
+            echo '```'
+            echo ""
+            echo "Or fresh install:"
+            echo '```sh'
+            echo "curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh -s -- --nightly"
+            echo '```'
+            if [ -n "$LAST_TAG" ]; then
+              COMMITS="$(git log "${LAST_TAG}..${SHA}" --no-merges -n 30 --pretty=format:'- %h %s')"
+              if [ -n "$COMMITS" ]; then
+                echo ""
+                echo "### Commits since ${LAST_TAG}"
+                printf '%s\n' "$COMMITS"
+              fi
+            fi
+          } > notes.md
+
+          git tag -f nightly "$SHA"
+          git push --force origin refs/tags/nightly
+
+          if gh release view nightly --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload nightly artifacts/*.tar.gz artifacts/SHA256SUMS.txt \
+              --repo "$REPO" --clobber
+            gh release edit nightly \
+              --repo "$REPO" \
+              --prerelease \
+              --latest=false \
+              --title "Rexbench Nightly (${SHORT_SHA})" \
+              --notes-file notes.md
+          else
+            gh release create nightly artifacts/*.tar.gz artifacts/SHA256SUMS.txt \
+              --repo "$REPO" \
+              --prerelease \
+              --latest=false \
+              --title "Rexbench Nightly (${SHORT_SHA})" \
+              --notes-file notes.md
+          fi
