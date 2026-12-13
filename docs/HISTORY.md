@@ -638,3 +638,34 @@ mixed edits, ignored replacements, path restrictions and Git side effects.
 The offline release build, all four release commands in a disposable repository
 and both installer syntax checks passed. Live Rex UI, macOS and SSH were
 untested. No installation or deployment.
+
+## Rolling `nightly` pre-release builds off `main` (2026-12-13)
+
+- **Why**: Allow installing and testing commits merged to `main` across Linux
+  (`x86_64` / `arm64`) and macOS (`arm64` / `x86_64`) without cutting a new
+  tagged `v*` release every time, while keeping `/releases/latest` untouched
+  for stable releases.
+- **Changes (`build.rs`, `src/main.rs`, `src/doctor.rs`, `install.sh`, `.github/workflows/ci.yml`, `README.md`)**:
+  - Added zero-dependency `build.rs` stamping `REXBENCH_VERSION` as
+    `<pkg_version>-<channel>+<short_sha>` when `REXBENCH_BUILD_CHANNEL` is set
+    (e.g. `2.3.0-nightly+305c94c`) while leaving tagged and local dev builds
+    clean (`2.3.0`), and wired `VERSION` into `--version`, `rexbench update`,
+    and `rexbench doctor`.
+  - Added `--nightly` to `install.sh` (targeting the `nightly` GitHub
+    pre-release, rejecting conflicting `--version` flags, printing the installed
+    version string, and failing explicitly instead of silently falling back to a
+    local checkout when a specific release tag is requested).
+  - Extended `.github/workflows/ci.yml` so pushes to `main` (and manual
+    `workflow_dispatch`) package all four target tarballs + `SHA256SUMS.txt`
+    and force-update the rolling `nightly` GitHub Pre-release (`--prerelease
+    --latest=false`) with commit SHA and changelog since the last `v*` tag.
+- **Verified**: `cargo test --offline --locked` (52 unit + 9 CLI integration
+  tests passing, 0 warnings), `cargo build --release --offline --locked`
+  (2.4 MB binary, `rexbench 2.3.0`), nightly-stamped dev build
+  (`rexbench 2.3.0-nightly+deadbee`), `sh -n install.sh uninstall.sh`,
+  `./install.sh --help` & `--nightly --version` conflict rejection, and YAML
+  validation of `.github/workflows/ci.yml`.
+- **Untested locally**: GitHub Actions macOS/Linux arm64 runners, live `nightly`
+  pre-release publication on `main`, and live `rexbench update --nightly`
+  install on remote Linux arm64 / macOS machines (verified via PR CI + post-merge
+  publish run).

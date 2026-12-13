@@ -131,7 +131,7 @@ pub fn run_doctor() -> i32 {
         println!("  ✗ {label:<18} {detail}");
     };
 
-    println!("Rexbench Doctor (v{})\n", env!("CARGO_PKG_VERSION"));
+    println!("Rexbench Doctor (v{})\n", crate::VERSION);
 
     // 1. Binary & State
     let exe = env::current_exe()

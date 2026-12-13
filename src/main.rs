@@ -40,6 +40,8 @@ use crate::rex::{
     terminal_cwd, toggle_float, whoami, window_blocks,
 };
 
+pub const VERSION: &str = env!("REXBENCH_VERSION");
+
 fn usage() {
     eprintln!(
         "\
@@ -53,7 +55,8 @@ Usage:
   rexbench toggle [DIR]        Toggle workbench wrap/unwrap in THIS tab (Cmd+Shift+B)
   rexbench sidebar [hide|show] Collapse or expand the left sidebar (Cmd+Shift+E)
   rexbench reload              Restart sidebar & editor with the latest binary (keeps terminal!)
-  rexbench update [--reload]   Download and install the latest prebuilt GitHub release
+  rexbench update [--nightly] [--reload]
+                               Download and install the latest release (or rolling nightly build)
   rexbench doctor              Check Rex CLI, Lua plugin, keymap conflicts, and LSPs
   rexbench new [DIR]           Open a brand-new workbench tab
   rexbench DIR                 Open a workbench tab for DIR
@@ -610,7 +613,7 @@ fn cmd_update(extra_args: &[String]) {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "NeejWeej/rexbench".to_string());
     let url = format!("https://raw.githubusercontent.com/{repo}/main/install.sh");
-    eprintln!("rexbench: updating from v{} ({repo})...", env!("CARGO_PKG_VERSION"));
+    eprintln!("rexbench: updating from v{VERSION} ({repo})...");
 
     let script = Command::new("curl")
         .args(["-fsSL", &url])
@@ -1059,7 +1062,7 @@ fn main() {
     match cmd {
         "-h" | "--help" => usage(),
         "-V" | "--version" | "version" => {
-            println!("rexbench {}", env!("CARGO_PKG_VERSION"));
+            println!("rexbench {VERSION}");
         }
         "whereami" => exit(cmd_whereami()),
         "doctor" => exit(doctor::run_doctor()),
