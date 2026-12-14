@@ -332,3 +332,69 @@ fn head_blob_and_entry_limits_fail_instead_of_partial_success() {
     f.error(&["changes"], "limit_exceeded");
     f.error(&["list", "many"], "limit_exceeded");
 }
+
+/// Pins the v1 contract: every documented field exists with its documented
+/// type. Extra fields are allowed (additive changes); removing or retyping one
+/// fails here and requires schema_version 2. See docs/INSPECT.md.
+#[test]
+fn v1_documented_fields_keep_their_types() {
+    fn has(v: &Value, fields: &[(&str, fn(&Value) -> bool)]) {
+        for (name, check) in fields {
+            assert!(check(&v[*name]), "field {name:?} missing or retyped in {v}");
+        }
+    }
+    let string = Value::is_string as fn(&Value) -> bool;
+    let boolean = Value::is_boolean as fn(&Value) -> bool;
+    let array = Value::is_array as fn(&Value) -> bool;
+    let number = Value::is_u64 as fn(&Value) -> bool;
+    let line_no = (|v: &Value| v.is_u64() || v.is_null()) as fn(&Value) -> bool;
+    let status = [
+        ("path", string),
+        ("xy", string),
+        ("staged", boolean),
+        ("unstaged", boolean),
+        ("conflict", boolean),
+    ];
+    let envelope = [("schema_version", number), ("ok", boolean), ("operation", string)];
+
+    let f = Fixture::new();
+    let path = "sub/data file";
+    f.write(path, "before\nchanged\nafter\n");
+
+    let v = f.ok(&["changes"]);
+    has(&v, &envelope);
+    has(&v, &[("branch", string), ("files", array)]);
+    has(&v["files"][0], &status);
+
+    let v = f.ok(&["diff", path]);
+    has(&v, &envelope);
+    has(&v, &status);
+    has(&v, &[("cancelled", boolean), ("hunks", array)]);
+    let hunk = &v["hunks"][0];
+    has(hunk, &[("old_start", number), ("new_start", number), ("lines", array)]);
+    has(
+        &hunk["lines"][0],
+        &[
+            ("kind", string),
+            ("old_line", line_no),
+            ("new_line", line_no),
+            ("text", string),
+            ("newline", boolean),
+        ],
+    );
+
+    let v = f.ok(&["list"]);
+    has(&v, &envelope);
+    has(&v, &[("path", string), ("entries", array)]);
+    has(&v["entries"][0], &[("path", string), ("kind", string)]);
+
+    let v = f.ok(&["read", path]);
+    has(&v, &envelope);
+    has(&v, &[("path", string), ("text", string), ("truncated", boolean)]);
+
+    let v = f.call(&["read", "missing"], 1);
+    has(&v, &envelope);
+    has(&v["error"], &[("code", string), ("message", string)]);
+    let v = f.call(&["bogus"], 2);
+    assert!(v["operation"].is_null() && v["error"]["code"] == "usage");
+}

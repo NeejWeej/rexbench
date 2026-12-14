@@ -669,3 +669,20 @@ untested. No installation or deployment.
   pre-release publication on `main`, and live `rexbench update --nightly`
   install on remote Linux arm64 / macOS machines (verified via PR CI + post-merge
   publish run).
+
+## `--inspect-json` v1 compatibility policy (2026-12-14)
+
+- **Why**: External consumers (such as an inbox dashboard) depend on the v1
+  output. The spec said to ignore extra fields but never promised what Rexbench
+  may change within v1, and nothing stopped a refactor from silently dropping
+  a field.
+- **Changes (`docs/INSPECT.md`, `tests/inspect.rs`)**: Added a Compatibility
+  section: additive-only within v1 (new fields, enum values, error codes and
+  operations), with removals, renames, retyping or new nullability requiring
+  `schema_version` 2, and INSPECT.md as the single spec to link to. Added
+  `v1_documented_fields_keep_their_types`, which checks every documented field
+  and type for all four operations and the error envelope.
+- **Verified**: The full `cargo test --offline` suite passed. Temporarily
+  renaming `truncated` in `src/inspect.rs` made the new test fail. There were
+  no runtime code changes.
+- **Untested**: macOS (left to PR CI). No live Rex UI is involved.
