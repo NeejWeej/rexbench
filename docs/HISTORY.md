@@ -686,3 +686,19 @@ untested. No installation or deployment.
   renaming `truncated` in `src/inspect.rs` made the new test fail. There were
   no runtime code changes.
 - **Untested**: macOS (left to PR CI). No live Rex UI is involved.
+
+## v2.4.0 release (2026-12-14)
+
+- **What**: Bumped the version from 2.3.0 to 2.4.0 in `Cargo.toml`,
+  `Cargo.lock` and the `install.sh` examples, so tagging `v2.4.0` publishes a
+  stable release.
+- **Why**: The latest stable release (v2.3.0) was missing everything merged
+  since, and so was `/releases/latest`, which `install.sh` and
+  `rexbench update` use by default. That includes `--inspect-json` and its v1
+  compatibility policy (#15, #17), the in-terminal Mermaid renderer (#13), the
+  nested untracked file listing (#14) and nightly builds (#16).
+- **Verified**: `cargo test --offline`, `cargo build --release --offline
+  --locked`, `sh -n install.sh uninstall.sh`, and `rexbench --version` prints
+  `2.4.0`.
+- **Untested**: The tag-triggered release workflow and the macOS builds (left
+  to CI on the tag).

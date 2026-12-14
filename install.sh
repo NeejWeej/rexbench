@@ -6,7 +6,7 @@
 #   ./install.sh                  # download prebuilt binary (falls back to cargo build)
 #   ./install.sh --nightly        # install the latest rolling build off main (pre-release)
 #   ./install.sh --from-source    # build locally from source with cargo
-#   ./install.sh --version v2.3.0 # install a specific release tag
+#   ./install.sh --version v2.4.0 # install a specific release tag
 #   ./install.sh --clean          # run `cargo clean` after a source build
 set -eu
 
@@ -47,7 +47,7 @@ Usage: install.sh [OPTIONS]
 Options:
   --nightly           Install the latest rolling build from main (GitHub pre-release)
   --from-source       Build locally from source with cargo instead of downloading a release
-  --version TAG       Install a specific GitHub release tag (e.g. v2.3.0 or nightly)
+  --version TAG       Install a specific GitHub release tag (e.g. v2.4.0 or nightly)
   --clean             Run `cargo clean` after building from source
   -h, --help          Show this help message
 EOF

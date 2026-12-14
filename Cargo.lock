@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "rexbench"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "libc",
  "pulldown-cmark",
