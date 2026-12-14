@@ -80,6 +80,27 @@ human-readable `message` may change.
 | 1 | `not_text` | NUL or invalid UTF-8 in inspected data |
 | 1 | `limit_exceeded` | A bound below was exceeded |
 
+## Compatibility
+
+This page is the single specification for version 1. Consumers should link
+here rather than copy it.
+
+Within version 1, changes are additive only:
+
+- New fields may appear at any level. Ignore fields you do not recognize.
+- New values may appear in string enumerations: error `code`, list entry
+  `kind`, diff line `kind` and Git `xy` codes. Treat an unknown error code
+  as a generic failure and skip or plainly display other unknown values.
+- New operations may be added. Existing operations keep their arguments.
+- Limits in the section below may change. A request that newly exceeds one
+  fails with `limit_exceeded` rather than returning partial data, except the
+  documented `read` truncation.
+
+Removing or renaming a field, changing its type or meaning, or making a
+non-null field nullable requires `schema_version` 2. Consumers should reject
+any version they do not support instead of guessing. The documented fields and
+types are pinned by `tests/inspect.rs`.
+
 ## Bounds and limitations
 
 - Maximum 1 MiB serialized response including LF, 4 MiB of stdout per Git
