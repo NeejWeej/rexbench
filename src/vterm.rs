@@ -21,12 +21,14 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthChar;
 
 use crate::term::{Key, Modifiers, MouseBtn, MouseKind};
 use crate::theme::{Rgb, RowBuf, Style, Theme};
 
 const MAX_SCROLLBACK: usize = 4000;
+const MAX_TRANSFER_SCROLLBACK: usize = 1500;
 const MAX_OSC_LEN: usize = 4096;
 const MAX_LINKS: usize = 256;
 const MAX_PENDING_REPLIES: usize = 512;
@@ -41,7 +43,7 @@ const FL_INVERSE: u8 = 1 << 4;
 const FL_STRIKE: u8 = 1 << 5;
 const FL_WIDE_CONT: u8 = 1 << 6;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TermColor {
     #[default]
     Default,
@@ -88,7 +90,7 @@ fn indexed_color(idx: u8, light: bool) -> Rgb {
     Rgb(g, g, g)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {
     pub ch: char,
     pub fg: TermColor,
@@ -109,7 +111,7 @@ impl Default for Cell {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct CursorSave {
     row: usize,
     col: usize,
@@ -236,6 +238,124 @@ impl VTerm {
     pub fn set_theme_colors(&mut self, fg: Rgb, bg: Rgb) {
         self.theme_fg = fg;
         self.theme_bg = bg;
+    }
+
+    pub fn snapshot(&self) -> VTermSnapshot {
+        let trim_row = |row: &[Cell]| -> Vec<Cell> {
+            let def = Cell::default();
+            let end = row
+                .iter()
+                .rposition(|c| *c != def)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            row[..end].to_vec()
+        };
+        let sb_skip = self.scrollback.len().saturating_sub(MAX_TRANSFER_SCROLLBACK);
+        let scrollback: Vec<Vec<Cell>> = self
+            .scrollback
+            .iter()
+            .skip(sb_skip)
+            .map(|r| trim_row(r))
+            .collect();
+        VTermSnapshot {
+            cols: self.cols,
+            rows: self.rows,
+            grid: self.grid.iter().map(|r| trim_row(r)).collect(),
+            alt_grid: self.alt_grid.iter().map(|r| trim_row(r)).collect(),
+            in_alt: self.in_alt,
+            scrollback,
+            scroll_offset: self.scroll_offset.min(MAX_TRANSFER_SCROLLBACK),
+            cur_row: self.cur_row,
+            cur_col: self.cur_col,
+            pending_wrap: self.pending_wrap,
+            scroll_top: self.scroll_top,
+            scroll_bottom: self.scroll_bottom,
+            fg: self.fg,
+            bg: self.bg,
+            flags: self.flags,
+            active_link: self.active_link,
+            links: self.links.clone(),
+            saved: self.saved,
+            alt_saved: self.alt_saved,
+            cursor_visible: self.cursor_visible,
+            app_cursor_keys: self.app_cursor_keys,
+            bracketed_paste: self.bracketed_paste,
+            mouse_mode: self.mouse_mode,
+            mouse_sgr: self.mouse_sgr,
+            auto_wrap: self.auto_wrap,
+            origin_mode: self.origin_mode,
+            title: self.title.clone(),
+            cwd: self.cwd.as_ref().map(|p| p.display().to_string()),
+        }
+    }
+
+    pub fn from_snapshot(snap: VTermSnapshot, fg: Rgb, bg: Rgb) -> Self {
+        let cols = snap.cols.max(2);
+        let rows = snap.rows.max(1);
+        let pad_row = |mut r: Vec<Cell>| -> Vec<Cell> {
+            r.truncate(cols);
+            if r.len() < cols {
+                r.resize(cols, Cell::default());
+            }
+            r
+        };
+        let mut grid: Vec<Vec<Cell>> = snap.grid.into_iter().take(rows).map(pad_row).collect();
+        while grid.len() < rows {
+            grid.push(vec![Cell::default(); cols]);
+        }
+        let mut alt_grid: Vec<Vec<Cell>> = snap.alt_grid.into_iter().take(rows).map(pad_row).collect();
+        while alt_grid.len() < rows {
+            alt_grid.push(vec![Cell::default(); cols]);
+        }
+        let scrollback: VecDeque<Vec<Cell>> = snap
+            .scrollback
+            .into_iter()
+            .take(MAX_SCROLLBACK)
+            .map(pad_row)
+            .collect();
+        let sb_len = scrollback.len();
+        let scroll_top = snap.scroll_top.min(rows - 1);
+        let scroll_bottom = snap.scroll_bottom.min(rows - 1).max(scroll_top);
+        Self {
+            cols,
+            rows,
+            grid,
+            alt_grid,
+            in_alt: snap.in_alt,
+            scrollback,
+            scroll_offset: snap.scroll_offset.min(sb_len),
+            cur_row: snap.cur_row.min(rows - 1),
+            cur_col: snap.cur_col.min(cols - 1),
+            pending_wrap: snap.pending_wrap,
+            scroll_top,
+            scroll_bottom,
+            fg: snap.fg,
+            bg: snap.bg,
+            flags: snap.flags,
+            active_link: snap.active_link,
+            links: snap.links,
+            saved: snap.saved,
+            alt_saved: snap.alt_saved,
+            cursor_visible: snap.cursor_visible,
+            app_cursor_keys: snap.app_cursor_keys,
+            bracketed_paste: snap.bracketed_paste,
+            mouse_mode: snap.mouse_mode,
+            mouse_sgr: snap.mouse_sgr,
+            auto_wrap: snap.auto_wrap,
+            origin_mode: snap.origin_mode,
+            title: snap.title,
+            cwd: snap.cwd.map(PathBuf::from),
+            state: ParseState::Ground,
+            csi_buf: Vec::with_capacity(64),
+            osc_buf: Vec::with_capacity(128),
+            utf8_buf: [0; 4],
+            utf8_len: 0,
+            utf8_need: 0,
+            pending_replies: Vec::new(),
+            theme_fg: fg,
+            theme_bg: bg,
+            pending_scroll_up: 0,
+        }
     }
 
     pub fn scrollback_len(&self) -> usize {
@@ -1519,6 +1639,48 @@ pub fn encode_mouse_sgr(kind: MouseKind, col: usize, row: usize, mods: Modifiers
     Some(format!("\x1b[<{cb};{};{}{suffix}", col + 1, row + 1).into_bytes())
 }
 
+/// Serializable snapshot of a `VTerm`'s live screen, scrollback, and modes
+/// used when migrating an `EmbeddedTerm` across `rb-editor` panes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VTermSnapshot {
+    pub cols: usize,
+    pub rows: usize,
+    pub grid: Vec<Vec<Cell>>,
+    pub alt_grid: Vec<Vec<Cell>>,
+    pub in_alt: bool,
+    pub scrollback: Vec<Vec<Cell>>,
+    pub scroll_offset: usize,
+    pub cur_row: usize,
+    pub cur_col: usize,
+    pub pending_wrap: bool,
+    pub scroll_top: usize,
+    pub scroll_bottom: usize,
+    pub fg: TermColor,
+    pub bg: TermColor,
+    pub flags: u8,
+    pub active_link: u16,
+    pub links: Vec<String>,
+    saved: CursorSave,
+    alt_saved: CursorSave,
+    pub cursor_visible: bool,
+    pub app_cursor_keys: bool,
+    pub bracketed_paste: bool,
+    pub mouse_mode: u16,
+    pub mouse_sgr: bool,
+    pub auto_wrap: bool,
+    pub origin_mode: bool,
+    pub title: String,
+    pub cwd: Option<String>,
+}
+
+/// Extracted live PTY + terminal state ready to pass over a Unix domain socket (`SCM_RIGHTS`).
+pub struct TransferredTerm {
+    pub label: String,
+    pub child_pid: i32,
+    pub snapshot: VTermSnapshot,
+    pub master_fd: OwnedFd,
+}
+
 /// A live embedded PTY-backed terminal tab running inside `rb-editor`.
 pub struct EmbeddedTerm {
     pub id: u64,
@@ -1526,6 +1688,8 @@ pub struct EmbeddedTerm {
     pub vt: VTerm,
     master_fd: Arc<OwnedFd>,
     stop: Arc<AtomicBool>,
+    stop_wr: Option<OwnedFd>,
+    reader_join: Option<thread::JoinHandle<()>>,
     pub exited: bool,
     pub sel_anchor: Option<(usize, usize)>,
     pub sel_cursor: Option<(usize, usize)>,
@@ -1534,7 +1698,98 @@ pub struct EmbeddedTerm {
     child_pid: libc::pid_t,
 }
 
+fn spawn_pty_reader(
+    id: u64,
+    master_fd: Arc<OwnedFd>,
+    stop: Arc<AtomicBool>,
+    out_tx: SyncSender<(u64, Vec<u8>)>,
+    wake_fd: Arc<OwnedFd>,
+) -> io::Result<(OwnedFd, thread::JoinHandle<()>)> {
+    let mut sp = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(sp.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    set_cloexec(sp[0]);
+    set_cloexec(sp[1]);
+    set_nonblock(sp[0]);
+    set_nonblock(sp[1]);
+    let stop_rd = unsafe { OwnedFd::from_raw_fd(sp[0]) };
+    let stop_wr = unsafe { OwnedFd::from_raw_fd(sp[1]) };
+
+    let handle = thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let wake_raw = wake_fd.as_raw_fd();
+        let read_raw = master_fd.as_raw_fd();
+        let stop_raw = stop_rd.as_raw_fd();
+        loop {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let mut pfds = [
+                libc::pollfd {
+                    fd: read_raw,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stop_raw,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 1000) };
+            if rc == 0 {
+                continue;
+            }
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if stop.load(Ordering::Acquire) || (pfds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                break;
+            }
+            let n = unsafe {
+                libc::read(read_raw, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+            };
+            if n > 0 {
+                if out_tx.send((id, buf[..n as usize].to_vec())).is_err() {
+                    break;
+                }
+                let b = [1u8];
+                unsafe {
+                    libc::write(wake_raw, b.as_ptr() as *const libc::c_void, 1);
+                }
+            } else if n == 0 {
+                let _ = out_tx.try_send((id, Vec::new()));
+                let b = [1u8];
+                unsafe {
+                    libc::write(wake_raw, b.as_ptr() as *const libc::c_void, 1);
+                }
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted
+                    || err.kind() == io::ErrorKind::WouldBlock
+                {
+                    continue;
+                }
+                let _ = out_tx.try_send((id, Vec::new()));
+                let b = [1u8];
+                unsafe {
+                    libc::write(wake_raw, b.as_ptr() as *const libc::c_void, 1);
+                }
+                break;
+            }
+        }
+    });
+    Ok((stop_wr, handle))
+}
+
 impl EmbeddedTerm {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         id: u64,
         cwd: &Path,
@@ -1544,6 +1799,22 @@ impl EmbeddedTerm {
         bg: Rgb,
         out_tx: SyncSender<(u64, Vec<u8>)>,
         wake_fd: Arc<OwnedFd>,
+    ) -> io::Result<Self> {
+        Self::spawn_with_rex(id, cwd, cols, rows, fg, bg, out_tx, wake_fd, "", "")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_rex(
+        id: u64,
+        cwd: &Path,
+        cols: usize,
+        rows: usize,
+        fg: Rgb,
+        bg: Rgb,
+        out_tx: SyncSender<(u64, Vec<u8>)>,
+        wake_fd: Arc<OwnedFd>,
+        session_id: &str,
+        window_id: &str,
     ) -> io::Result<Self> {
         let cols = cols.max(2);
         let rows = rows.max(1);
@@ -1562,6 +1833,12 @@ impl EmbeddedTerm {
         cmd.current_dir(cwd)
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor");
+        if !session_id.is_empty() {
+            cmd.env("REX_SESSION", session_id);
+        }
+        if !window_id.is_empty() {
+            cmd.env("REXBENCH_WINDOW", window_id);
+        }
 
         let sfd = slave_fd;
         let mfd = master_fd.as_raw_fd();
@@ -1614,72 +1891,13 @@ impl EmbeddedTerm {
         let child_pid = child.id() as libc::pid_t;
         let stop = Arc::new(AtomicBool::new(false));
 
-        // Background PTY reader thread holds its own Arc<OwnedFd> for both master_fd and wake_fd
-        // so neither FD can ever be closed/recycled while this thread is still running.
-        let reader_fd = Arc::clone(&master_fd);
-        let reader_stop = Arc::clone(&stop);
-        let reader_wake = wake_fd;
-        thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            let wake_raw = reader_wake.as_raw_fd();
-            let read_raw = reader_fd.as_raw_fd();
-            loop {
-                if reader_stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let mut pfd = libc::pollfd {
-                    fd: read_raw,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // 1000ms idle poll (SIGHUP on Drop triggers immediate POLLHUP anyway)
-                let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
-                if rc == 0 {
-                    continue;
-                }
-                if rc < 0 {
-                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
-                }
-                if reader_stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let n = unsafe {
-                    libc::read(read_raw, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                };
-                if n > 0 {
-                    if out_tx.send((id, buf[..n as usize].to_vec())).is_err() {
-                        break;
-                    }
-                    let b = [1u8];
-                    unsafe {
-                        libc::write(wake_raw, b.as_ptr() as *const libc::c_void, 1);
-                    }
-                } else if n == 0 {
-                    let _ = out_tx.try_send((id, Vec::new()));
-                    let b = [1u8];
-                    unsafe {
-                        libc::write(wake_raw, b.as_ptr() as *const libc::c_void, 1);
-                    }
-                    break;
-                } else {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted
-                        || err.kind() == io::ErrorKind::WouldBlock
-                    {
-                        continue;
-                    }
-                    let _ = out_tx.try_send((id, Vec::new()));
-                    let b = [1u8];
-                    unsafe {
-                        libc::write(wake_raw, b.as_ptr() as *const libc::c_void, 1);
-                    }
-                    break;
-                }
-            }
-        });
+        let (stop_wr, reader_join) = spawn_pty_reader(
+            id,
+            Arc::clone(&master_fd),
+            Arc::clone(&stop),
+            out_tx,
+            wake_fd,
+        )?;
 
         Ok(Self {
             id,
@@ -1687,12 +1905,101 @@ impl EmbeddedTerm {
             vt: VTerm::new(cols, rows, fg, bg),
             master_fd,
             stop,
+            stop_wr: Some(stop_wr),
+            reader_join: Some(reader_join),
             exited: false,
             sel_anchor: None,
             sel_cursor: None,
             dragging_sel: false,
             child: Some(child),
             child_pid,
+        })
+    }
+
+    /// Reconstruct a live `EmbeddedTerm` from an FD and `VTermSnapshot` received via `SCM_RIGHTS`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_transferred(
+        id: u64,
+        master_fd: OwnedFd,
+        label: String,
+        child_pid: i32,
+        snapshot: VTermSnapshot,
+        cols: usize,
+        rows: usize,
+        fg: Rgb,
+        bg: Rgb,
+        out_tx: SyncSender<(u64, Vec<u8>)>,
+        wake_fd: Arc<OwnedFd>,
+    ) -> io::Result<Self> {
+        let raw = master_fd.as_raw_fd();
+        set_cloexec(raw);
+        set_nonblock(raw);
+        let master_fd = Arc::new(master_fd);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stop_wr, reader_join) = spawn_pty_reader(
+            id,
+            Arc::clone(&master_fd),
+            Arc::clone(&stop),
+            out_tx,
+            wake_fd,
+        )?;
+        let mut term = Self {
+            id,
+            label,
+            vt: VTerm::from_snapshot(snapshot, fg, bg),
+            master_fd,
+            stop,
+            stop_wr: Some(stop_wr),
+            reader_join: Some(reader_join),
+            exited: false,
+            sel_anchor: None,
+            sel_cursor: None,
+            dragging_sel: false,
+            child: None,
+            child_pid: child_pid as libc::pid_t,
+        };
+        term.resize(cols, rows);
+        Ok(term)
+    }
+
+    /// Stop this pane's PTY reader thread cleanly and detach the live PTY master FD
+    /// WITHOUT sending `SIGHUP` to the running child shell.
+    pub fn take_for_transfer(&mut self) -> Option<TransferredTerm> {
+        if self.exited {
+            return None;
+        }
+        self.stop.store(true, Ordering::Release);
+        if let Some(ref sw) = self.stop_wr {
+            let b = [1u8];
+            unsafe {
+                libc::write(sw.as_raw_fd(), b.as_ptr() as *const libc::c_void, 1);
+            }
+        }
+        if let Some(handle) = self.reader_join.take() {
+            let _ = handle.join();
+        }
+        let dup_raw = unsafe { libc::dup(self.master_fd.as_raw_fd()) };
+        if dup_raw < 0 {
+            return None;
+        }
+        set_cloexec(dup_raw);
+        let transferred_fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
+        let pid = self.child_pid as i32;
+        // Mark detached so `Drop` never sends SIGHUP to the transferred child.
+        self.child_pid = 0;
+        self.exited = true;
+        // If this source process stays alive, passively reap the child when it eventually exits
+        // (never killing it) so it doesn't sit as a zombie.
+        if let Some(mut child) = self.child.take() {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Some(TransferredTerm {
+            label: self.label.clone(),
+            child_pid: pid,
+            snapshot: self.vt.snapshot(),
+            master_fd: transferred_fd,
         })
     }
 
@@ -1790,6 +2097,12 @@ impl EmbeddedTerm {
 impl Drop for EmbeddedTerm {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(ref sw) = self.stop_wr {
+            let b = [1u8];
+            unsafe {
+                libc::write(sw.as_raw_fd(), b.as_ptr() as *const libc::c_void, 1);
+            }
+        }
         if self.child_pid > 1 {
             unsafe {
                 libc::kill(-self.child_pid, libc::SIGHUP);
@@ -2056,5 +2369,109 @@ mod tests {
             "must not transmit trailing spaces on blank cells"
         );
         assert!(row.len() < 100, "wire row should stay compact: {} bytes", row.len());
+    }
+
+    #[test]
+    fn vterm_snapshot_roundtrip_preserves_colors_scrollback_and_title() {
+        let mut vt = VTerm::new(30, 4, Rgb(220, 220, 220), Rgb(20, 20, 20));
+        vt.process(b"\x1b]2;proj-shell\x07\x1b[38;2;42;142;242mtop\x1b[0m\r\nl2\r\nl3\r\nl4\r\nl5");
+        let snap = vt.snapshot();
+        let json = serde_json::to_string(&snap).expect("serialize snapshot");
+        let back: VTermSnapshot = serde_json::from_str(&json).expect("deserialize snapshot");
+        let mut restored = VTerm::from_snapshot(back, Rgb(220, 220, 220), Rgb(20, 20, 20));
+        assert_eq!(restored.title, "proj-shell");
+        assert_eq!(restored.scrollback_len(), 1);
+        assert_eq!(row_text(&restored, 0), "l2");
+        assert_eq!(row_text(&restored, 3), "l5");
+        restored.scroll_up(1);
+        assert_eq!(row_text(&restored, 0), "top");
+        assert_eq!(
+            restored.visible_row(0).unwrap()[0].fg,
+            TermColor::Rgb(42, 142, 242)
+        );
+    }
+
+    #[test]
+    fn live_pty_transfer_keeps_shell_state_alive() {
+        let mut pipe_fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let wake_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let wake_wr = Arc::new(unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) });
+
+        let (tx1, rx1) = std::sync::mpsc::sync_channel(64);
+        let mut src = EmbeddedTerm::spawn(
+            1,
+            Path::new("/tmp"),
+            40,
+            10,
+            Rgb(255, 255, 255),
+            Rgb(0, 0, 0),
+            tx1,
+            Arc::clone(&wake_wr),
+        )
+        .expect("spawn src pty");
+
+        src.write_input(b"RB_MIGRATE_VAR=kept_alive_777; echo READY_SRC\n");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok((_, chunk)) = rx1.recv_timeout(std::time::Duration::from_millis(50)) {
+                if !chunk.is_empty() {
+                    src.vt.process(&chunk);
+                    if (0..src.vt.rows).any(|r| row_text(&src.vt, r).contains("READY_SRC")) {
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(ready, "source shell did not become ready");
+
+        let transferred = src.take_for_transfer().expect("take_for_transfer");
+        // Dropping src must NOT kill the migrated shell!
+        drop(src);
+
+        let (tx2, rx2) = std::sync::mpsc::sync_channel(64);
+        let mut dst = EmbeddedTerm::from_transferred(
+            2,
+            transferred.master_fd,
+            transferred.label,
+            transferred.child_pid,
+            transferred.snapshot,
+            50,
+            12,
+            Rgb(255, 255, 255),
+            Rgb(0, 0, 0),
+            tx2,
+            Arc::clone(&wake_wr),
+        )
+        .expect("from_transferred");
+
+        // Snapshot content survived before any new output
+        assert!(
+            (0..dst.vt.rows).any(|r| row_text(&dst.vt, r).contains("READY_SRC")),
+            "previous screen text should survive migration"
+        );
+
+        dst.write_input(b"printf 'MIGRATED:%s\\n' \"$RB_MIGRATE_VAR\"\n");
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut found = false;
+        while std::time::Instant::now() < deadline2 {
+            if let Ok((_, chunk)) = rx2.recv_timeout(std::time::Duration::from_millis(50)) {
+                if !chunk.is_empty() {
+                    dst.vt.process(&chunk);
+                    if (0..dst.vt.rows)
+                        .any(|r| row_text(&dst.vt, r).contains("MIGRATED:kept_alive_777"))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        drop(dst);
+        drop(wake_wr);
+        drop(wake_rd);
+        assert!(found, "migrated shell did not stay alive with preserved env");
     }
 }
