@@ -7,7 +7,7 @@
 Built as a **single compiled Rust binary** with minimal dependencies (7 direct crates, no async runtime or heavy TUI framework) plus a native Rex Lua plugin (`lua/rexbench.lua`). No external TUI stack required — just Rex and `git` (plus optional `rg`, `lazygit`, and language servers).
 
 Works **both ways**:
-- **Wrap your current tab in-place**: press **Cmd+Shift+B** (or run `rexbench` / `rexbench here`) right inside any active terminal tab — your running shell moves cleanly into the bottom slot with the Sidebar on the left and Editor above it, without interrupting the running process. Press **Cmd+Shift+B** again to unwrap back to your full-screen terminal.
+- **In-place CLI or non-destructive wrap**: run `rexbench` / `rexbench .` right in your shell to open the workbench **in-place** (zero extra tab or stacked pane; inherits your `.venv`/env in memory and returns to your prompt on `Ctrl+Q` / **Cmd+Shift+B**). Or press **Cmd+Shift+B** (`rexbench wrap`) on any live terminal/coding agent to wrap it **side-by-side** without touching the running process, then press **Cmd+Shift+J** (or click the live `[● agent ▾]` pill in the editor) to float/minimize it to 0px in the background and re-dock anytime.
 - **On-demand sidebar in any Rex tab**: press **Cmd+Shift+E** to toggle just the git-colored project tree; click a file to open the editor above your terminal.
 - **Fresh workbench tab**: run `rexbench ~/my-project` (or `rexbench new`) to open a dedicated self-healing workbench tab (`Files | Editor / Terminal`).
 
@@ -79,13 +79,14 @@ Almost everything is a clickable button in the sidebar or tab bar. Keyboard shor
 | Shortcut | Action |
 |---|---|
 | `Cmd+Shift+E` / `«` / `◧` | Collapse or expand the left file tree sidebar in **any** Rex tab |
-| `Cmd+Shift+B` | Toggle full workbench on/off in **this** tab (keeps your running terminal intact) |
+| `Cmd+Shift+B` | Toggle non-destructive side-by-side workbench wrap/unwrap in **this** tab (or exit in-place mode) |
+| `Cmd+Shift+J` | Float / minimize your wrapped terminal or coding agent drawer (`[● agent ▾]` pill in editor) |
 | `Cmd+Shift+O` / `Ctrl+P` | Quick Open file (`name:42`, `~/path`), `@symbol` in current file, or `> command` |
 | `Cmd+Shift+F` / `Ctrl+Shift+F` | Search text across the project (or `dir:~/other`) |
 | `Cmd+Shift+G` / `Ctrl+G` | Built-in Git changes, diff & commit |
 | `Ctrl+Cmd+←` / `Ctrl+Cmd+→` | Make sidebar narrower / wider |
 | `Cmd+S` / `Cmd+Z` / `Shift+Cmd+Z` | Save / Undo / Redo inside Rexbench editors |
-| `Ctrl+F` / `Option+Cmd+F` (`Ctrl+H`) / `Ctrl+W` / `Ctrl+T` / `Ctrl+Shift+T` / `Cmd+/` / `Ctrl+D` | Editor Find / Find & Replace / Close file or terminal tab (or `×`) / New terminal tab (in `rb-term`) / Reopen tab / Comment / Duplicate *(Rex's native `Cmd+W/D/F/Shift+T` are never shadowed)* |
+| `Ctrl+F` / `Option+Cmd+F` (`Ctrl+H`) / `Ctrl+W` / `Ctrl+T` / `Ctrl+Shift+T` / `Cmd+/` / `Ctrl+D` | Editor Find / Find & Replace / Close file or embedded terminal tab (or `×`) / New embedded terminal tab / Reopen tab / Comment / Duplicate *(Rex's native `Cmd+W/D/F/Shift+T` and wrapped terminal `Ctrl+W/T` are never shadowed)* |
 | `Alt+Z` / `Wrap` pill | Toggle soft word wrap in the editor |
 | `Alt+]` / `Alt+[` (`F7` / `▲` `▼`) | Jump to next / previous git change in editor or Diff view |
 | `Alt+K` / `F8` / diag badge | Inspect LSP hover docs & jump diagnostics |

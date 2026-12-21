@@ -28,11 +28,12 @@ use crate::git::{
 use crate::history::save_snapshot;
 use crate::ipc::{
     IpcMsg, Settings, load_current_file, load_focused_editor, load_settings, pane_socket,
-    save_settings, send_msg_wait, set_sidebar_collapsed, spawn_socket_server,
+    save_settings, save_sidebar_ratio, send_msg_wait, set_sidebar_collapsed, spawn_socket_server,
 };
 use crate::modals::search::{SearchHit, run_rg_search};
 use crate::rex::{
-    LABEL_EDITOR, LABEL_TERM, focus_block, new_split, session_view, whoami, window_blocks,
+    LABEL_EDITOR, LABEL_TERM, focus_block, new_split, session_view, sidebar_ratio, whoami,
+    window_blocks,
 };
 use crate::term::{
     Event, Key, Modifiers, MouseBtn, MouseKind, RawTerminal, TermSize, drain_stdin,
@@ -1414,6 +1415,13 @@ impl Sidebar {
             BtnAction::GitStageFile(idx) => self.toggle_stage_git_row(idx),
             BtnAction::Split => self.spawn_cli(&["split"]),
             BtnAction::Collapse => {
+                if !self.session_id.is_empty() && !self.window_id.is_empty() && !self.rex_block.is_empty() {
+                    if let Some(view) = session_view(&self.session_id) {
+                        if let Some(r) = sidebar_ratio(&view, &self.window_id, &self.rex_block) {
+                            save_sidebar_ratio(&self.window_id, r);
+                        }
+                    }
+                }
                 set_sidebar_collapsed(&self.window_id, true);
                 let _ = self.send_to_editor(IpcMsg::SetSidebarCollapsed { collapsed: true }, false);
             }

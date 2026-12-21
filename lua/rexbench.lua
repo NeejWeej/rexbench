@@ -4,8 +4,9 @@
 --
 -- Workflows:
 --   - Cmd+Shift+E : Toggle File Tree in ANY Rex tab (follows your terminal's directory)
---   - Cmd+Shift+B : Wrap THIS current tab around your running terminal as a full workbench
---                   (keeps your running terminal session in the bottom slot!)
+--   - Cmd+Shift+B : Wrap/unwrap THIS tab side-by-side around your running terminal/agent
+--                   (keeps your live process 100% intact, restores original label on unwrap)
+--   - Cmd+Shift+J : Float / minimize your wrapped terminal or coding agent drawer (0px when hidden!)
 --   - Cmd+Shift+O : Quick Open file or > command
 --   - Cmd+Shift+F : Project-wide text search
 --   - Cmd+Shift+G : Built-in Git diff, stage & commit
@@ -262,9 +263,16 @@ function M.setup(opts)
   rex.action{
     name = "rexbench_wrap",
     title = "Rexbench: Toggle Workbench in This Tab",
-    description = "Wrap or unwrap the current tab around your running terminal (keeps live chat/shell intact)",
+    description = "Wrap or unwrap the current tab side-by-side around your running terminal/agent",
     keywords = "rexbench wrap unwrap toggle attach detach here terminal workbench ide",
     run = function(ctx) return toggle_workbench(ctx) end,
+  }
+  rex.action{
+    name = "rexbench_agent",
+    title = "Rexbench: Toggle Floating Terminal / Agent Drawer",
+    description = "Float or minimize your wrapped terminal/agent without losing screen space",
+    keywords = "rexbench agent drawer float minimize terminal dock",
+    run = function(ctx) return run_subcmd("agent", ctx) end,
   }
   rex.action{
     name = "rexbench_reload",
@@ -356,20 +364,19 @@ function M.setup(opts)
     end
   end
 
-  -- In an external wrapped Rexbench terminal pane (rb-term), Ctrl+W closes the pane and
-  -- Ctrl+T opens an instant integrated terminal tab inside the editor. Returns false
-  -- everywhere else so rb-editor handles Ctrl+W / Ctrl+T natively in 0ms and normal Rex
-  -- terminals keep backward-kill-word / Ctrl+T untouched.
-  if opts.term_close_key ~= false then
-    rex.bind(opts.term_close_key or "ctrl+w", function(ctx)
+  -- Do NOT bind Ctrl+W or Ctrl+T by default inside wrapped `rb-term` panes: live coding
+  -- agents and shells rely on Ctrl+W (delete word) and Ctrl+T (todos / fzf / readline).
+  -- Users who still want custom bindings can opt in explicitly by passing a key string.
+  if type(opts.term_close_key) == "string" and opts.term_close_key ~= "" then
+    rex.bind(opts.term_close_key, function(ctx)
       local b = ctx.block_id and block_info(ctx, ctx.block_id)
       if not (b and b.label == TERM) then return false end
       rex.call("block.close", sess_args(ctx, { block_id = ctx.block_id }))
       return true
     end)
   end
-  if opts.term_new_key ~= false then
-    rex.bind(opts.term_new_key or "ctrl+t", function(ctx)
+  if type(opts.term_new_key) == "string" and opts.term_new_key ~= "" then
+    rex.bind(opts.term_new_key, function(ctx)
       local b = ctx.block_id and block_info(ctx, ctx.block_id)
       if not (b and b.label == TERM) then return false end
       rex.exec.start({ bin, "term" }, {
@@ -389,6 +396,9 @@ function M.setup(opts)
   end
   if opts.wrap_key ~= false then
     rex.bind(opts.wrap_key or "cmd+shift+b", function(ctx) return toggle_workbench(ctx) end)
+  end
+  if opts.agent_key ~= false then
+    rex.bind(opts.agent_key or "cmd+shift+j", function(ctx) return run_subcmd("agent", ctx) end)
   end
   if opts.find_key ~= false then
     rex.bind(opts.find_key or "cmd+shift+o", function(ctx) return run_subcmd("palette", ctx) end)

@@ -21,7 +21,9 @@ pub fn run_help_modal() -> std::io::Result<()> {
     let lines: &[(&str, &str)] = &[
         ("WORKBENCH & SIDEBAR", ""),
         ("Cmd+Shift+E / « / ◧", "Collapse or expand the left file tree sidebar in ANY Rex tab"),
-        ("Cmd+Shift+B / `rexbench`", "Wrap THIS tab as a workbench (keeps your chat terminal at bottom!)"),
+        ("Cmd+Shift+B / `rexbench wrap`", "Wrap/unwrap THIS tab side-by-side around your running terminal/agent"),
+        ("Cmd+Shift+J / [● agent ▾]", "Float/minimize wrapped agent drawer to 0px (▾ or right-click to dock)"),
+        ("`rexbench` / `rexbench .`", "Open workbench IN-PLACE in your current shell (Ctrl+Q / Cmd+Shift+B exits)"),
         ("Click a file / folder", "Open file in editor / expand or collapse folder"),
         ("Right-click / + in sidebar", "Context bar: +File (a), +Dir (A), Rename (R/F2), Delete (D), or Diff"),
         ("CHANGED / FILES / COMMITS", "Click section headers to expand/collapse; click any commit to compare against it"),

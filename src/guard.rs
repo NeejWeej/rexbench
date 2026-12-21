@@ -19,13 +19,14 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::ipc::{
-    IpcMsg, is_sidebar_collapsed, load_current_file, pane_socket, save_focused_editor, send_msg,
-    set_sidebar_collapsed,
+    ExternalTermInfo, IpcMsg, clear_sidebar_ratio, is_sidebar_collapsed, load_current_file,
+    pane_socket, save_focused_editor, save_sidebar_ratio, send_msg, set_sidebar_collapsed,
 };
 use crate::rex::{
     LABEL_COMPARE, LABEL_EDITOR, LABEL_GIT, LABEL_HISTORY, LABEL_SEARCH, LABEL_SIDEBAR,
     active_window_id, close_block, focused_block_in_window, is_rexbench_label, list_sessions,
-    session_view, set_mac_sidebar_swipe, window_blocks, window_exists,
+    query_external_terms_from_view, session_view, set_mac_sidebar_swipe, sidebar_ratio,
+    window_blocks, window_exists,
 };
 
 struct Guard {
@@ -37,6 +38,10 @@ struct Guard {
     last_heal: Instant,
     last_focused_editor: Option<String>,
     last_has_sidebar: Option<bool>,
+    last_sidebar_ratio: Option<f64>,
+    sidebar_appeared_at: Option<Instant>,
+    last_ext_terms: Option<Vec<ExternalTermInfo>>,
+    last_editor_ids: Vec<String>,
     anchor: Option<String>,
     swipe_disabled: bool,
     swipe_backoff_until: Option<Instant>,
@@ -53,6 +58,10 @@ impl Guard {
             last_heal: Instant::now() - Duration::from_secs(10),
             last_focused_editor: None,
             last_has_sidebar: None,
+            last_sidebar_ratio: None,
+            sidebar_appeared_at: None,
+            last_ext_terms: None,
+            last_editor_ids: Vec::new(),
             anchor: None,
             swipe_disabled: false,
             swipe_backoff_until: None,
@@ -115,6 +124,7 @@ impl Guard {
         };
         if !window_exists(&view, &self.window) {
             set_sidebar_collapsed(&self.window, false);
+            clear_sidebar_ratio(&self.window);
             self.restore_swipe_on_exit();
             return false;
         }
@@ -190,9 +200,39 @@ impl Guard {
         }
 
         let has_sidebar = !sidebars.is_empty();
-        let has_editor = blocks
+        if has_sidebar && self.last_has_sidebar != Some(true) {
+            self.sidebar_appeared_at = Some(Instant::now());
+            self.last_sidebar_ratio = None;
+        } else if !has_sidebar {
+            self.sidebar_appeared_at = None;
+            self.last_sidebar_ratio = None;
+        }
+        // Continuously remember custom sidebar width whenever the user resizes the divider,
+        // skipping the first 700 ms after mount so a client's transient 0.50 snap never overwrites
+        // the saved width before `_apply_sb_ratio` settles.
+        let past_mount_grace = self
+            .sidebar_appeared_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(700));
+        if past_mount_grace {
+            if let Some(sb_id) = sidebars.first() {
+                if let Some(r) = sidebar_ratio(&view, &self.window, sb_id) {
+                    if self
+                        .last_sidebar_ratio
+                        .is_none_or(|prev| (prev - r).abs() >= 0.002)
+                    {
+                        self.last_sidebar_ratio = Some(r);
+                        save_sidebar_ratio(&self.window, r);
+                    }
+                }
+            }
+        }
+        let mut editor_ids: Vec<String> = blocks
             .iter()
-            .any(|b| b.label == LABEL_EDITOR && b.placement == "placed");
+            .filter(|b| b.label == LABEL_EDITOR && b.placement == "placed")
+            .map(|b| b.block_id.clone())
+            .collect();
+        editor_ids.sort();
+        let has_editor = !editor_ids.is_empty();
 
         // Keep editor's `◧` sidebar toggle pill in sync whenever sidebar visibility changes
         if self.last_has_sidebar != Some(has_sidebar) {
@@ -200,15 +240,27 @@ impl Guard {
             if has_sidebar && is_sidebar_collapsed(&self.window) {
                 set_sidebar_collapsed(&self.window, false);
             }
-            for b in &blocks {
-                if b.label == LABEL_EDITOR && b.placement == "placed" {
-                    let _ = send_msg(
-                        &pane_socket(&b.block_id),
-                        &IpcMsg::SetSidebarCollapsed {
-                            collapsed: !has_sidebar,
-                        },
-                    );
-                }
+            for ed_id in &editor_ids {
+                let _ = send_msg(
+                    &pane_socket(ed_id),
+                    &IpcMsg::SetSidebarCollapsed {
+                        collapsed: !has_sidebar,
+                    },
+                );
+            }
+        }
+
+        // Sync wrapped external terminal (`rb-term`) state & live OSC 7501 status to editors
+        // whenever external terms change OR a new editor pane appears (0 extra subprocesses when
+        // no `rb-term` exists in the tab).
+        let ext_terms = query_external_terms_from_view(&view, &self.window);
+        let editors_changed = editor_ids != self.last_editor_ids;
+        if self.last_ext_terms.as_ref() != Some(&ext_terms) || editors_changed {
+            self.last_ext_terms = Some(ext_terms.clone());
+            self.last_editor_ids = editor_ids.clone();
+            let msg = IpcMsg::SyncExternalTerms { terms: ext_terms };
+            for ed_id in &editor_ids {
+                let _ = send_msg(&pane_socket(ed_id), &msg);
             }
         }
 
@@ -328,13 +380,21 @@ pub fn run_guard(session: String, window: String, root: PathBuf) {
         let (tx, rx) = std::sync::mpsc::channel::<bool>();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if line.contains("session_view_changed") && tx.send(true).is_err() {
+                if (line.contains("session_view_changed")
+                    || line.contains("program_status_changed")
+                    || line.contains("process_changed"))
+                    && tx.send(true).is_err()
+                {
                     break;
                 }
             }
         });
 
         loop {
+            let has_ext_terms = guard
+                .last_ext_terms
+                .as_ref()
+                .is_some_and(|v| !v.is_empty());
             let ev = if let Some(due) = guard.heal_after {
                 let wait = due
                     .saturating_duration_since(Instant::now())
@@ -347,8 +407,16 @@ pub fn run_guard(session: String, window: String, root: PathBuf) {
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
                 }
+            } else if has_ext_terms {
+                // Lightweight 2.5s refresh while a wrapped `rb-term` / agent exists in the tab so
+                // foreground program name & OSC 7501 status stay fresh even without process events.
+                match rx.recv_timeout(Duration::from_millis(2500)) {
+                    Ok(_) => Some(true),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(true),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                }
             } else {
-                // Zero idle CPU wakeups when the tab is healthy!
+                // Zero idle CPU wakeups when no external wrapped terminal exists!
                 rx.recv().ok()
             };
             let Some(_) = ev else {

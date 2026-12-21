@@ -49,6 +49,18 @@ pub struct TransferTermPayload {
     pub snapshot: crate::vterm::VTermSnapshot,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalTermInfo {
+    pub block_id: String,
+    pub name: String,
+    /// `"docked"` | `"floating"` | `"minimized"`
+    pub placement: String,
+    /// `"blocked"` | `"working"` | `"error"` | `"done"` | `"idle"`
+    pub status: String,
+    #[serde(default)]
+    pub layer_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcMsg {
@@ -114,6 +126,11 @@ pub enum IpcMsg {
     ToggleSplitTerm,
     /// Notify editor pane whether the left sidebar is currently collapsed.
     SetSidebarCollapsed { collapsed: bool },
+    /// Sync wrapped external terminal (`rb-term`) state & live OSC 7501 status into `rb-editor`.
+    SyncExternalTerms {
+        #[serde(default)]
+        terms: Vec<ExternalTermInfo>,
+    },
     /// Broadcast by a source `rb-editor` pane to light up drop zones on sibling `rb-editor` panes.
     MoveOffer {
         source_block: String,
@@ -291,6 +308,141 @@ pub fn set_sidebar_collapsed(window_id: &str, collapsed: bool) {
 
 pub fn is_sidebar_collapsed(window_id: &str) -> bool {
     is_sidebar_collapsed_in(&state_dir(), window_id)
+}
+
+pub fn save_sidebar_ratio(window_id: &str, ratio: f64) {
+    save_sidebar_ratio_in(&state_dir(), window_id, ratio);
+}
+
+pub fn load_sidebar_ratio(window_id: &str) -> Option<f64> {
+    load_sidebar_ratio_in(&state_dir(), window_id)
+}
+
+pub fn clear_sidebar_ratio(window_id: &str) {
+    clear_sidebar_ratio_in(&state_dir(), window_id);
+}
+
+fn save_sidebar_ratio_in(base: &Path, window_id: &str, ratio: f64) {
+    if window_id.is_empty() || !ratio.is_finite() {
+        return;
+    }
+    let clamped = ratio.clamp(0.10, 0.60);
+    let dir = base.join("sb_ratio");
+    ensure_private_dir(&dir);
+    let body = format!("{clamped:.4}\n");
+    for key in [window_key(window_id), "default".to_string()] {
+        let path = dir.join(&key);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
+        if fs::write(&tmp, &body).is_ok() {
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            let _ = fs::rename(&tmp, &path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn load_sidebar_ratio_in(base: &Path, window_id: &str) -> Option<f64> {
+    let dir = base.join("sb_ratio");
+    let read_key = |key: &str| -> Option<f64> {
+        fs::read_to_string(dir.join(key))
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|r| r.is_finite())
+            .map(|r| r.clamp(0.10, 0.60))
+    };
+    if !window_id.is_empty() {
+        if let Some(r) = read_key(&window_key(window_id)) {
+            return Some(r);
+        }
+    }
+    read_key("default")
+}
+
+fn clear_sidebar_ratio_in(base: &Path, window_id: &str) {
+    if window_id.is_empty() {
+        return;
+    }
+    let _ = fs::remove_file(base.join("sb_ratio").join(window_key(window_id)));
+}
+
+pub fn save_block_orig_label(block_id: &str, label: &str) {
+    save_block_orig_label_in(&state_dir(), block_id, label);
+}
+
+pub fn take_block_orig_label(block_id: &str) -> Option<String> {
+    take_block_orig_label_in(&state_dir(), block_id)
+}
+
+fn save_block_orig_label_in(base: &Path, block_id: &str, label: &str) {
+    if block_id.is_empty() || label.is_empty() {
+        return;
+    }
+    let dir = base.join("orig_label");
+    ensure_private_dir(&dir);
+    let key = window_key(block_id);
+    let path = dir.join(&key);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
+    if fs::write(&tmp, format!("{label}\n")).is_ok() {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let _ = fs::rename(&tmp, &path);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn take_block_orig_label_in(base: &Path, block_id: &str) -> Option<String> {
+    if block_id.is_empty() {
+        return None;
+    }
+    let path = base.join("orig_label").join(window_key(block_id));
+    let val = fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let _ = fs::remove_file(&path);
+    val
+}
+
+pub fn set_inplace_editor(block_id: &str, active: bool) {
+    set_inplace_editor_in(&state_dir(), block_id, active);
+}
+
+pub fn is_inplace_editor(block_id: &str) -> bool {
+    is_inplace_editor_in(&state_dir(), block_id)
+}
+
+fn set_inplace_editor_in(base: &Path, block_id: &str, active: bool) {
+    if block_id.is_empty() {
+        return;
+    }
+    let dir = base.join("inplace");
+    let key = window_key(block_id);
+    if active {
+        ensure_private_dir(&dir);
+        let path = dir.join(&key);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
+        if fs::write(&tmp, "1\n").is_ok() {
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            let _ = fs::rename(&tmp, &path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(dir.join(key));
+    }
+}
+
+fn is_inplace_editor_in(base: &Path, block_id: &str) -> bool {
+    if block_id.is_empty() {
+        return false;
+    }
+    fs::read_to_string(base.join("inplace").join(window_key(block_id)))
+        .ok()
+        .is_some_and(|s| s.trim() == "1")
 }
 
 fn set_sidebar_collapsed_in(base: &Path, window_id: &str, collapsed: bool) {
@@ -721,6 +873,16 @@ mod tests {
         assert!(is_sidebar_collapsed_in(&base, win));
         set_sidebar_collapsed_in(&base, win, false);
         assert!(!is_sidebar_collapsed_in(&base, win));
+        assert_eq!(load_sidebar_ratio_in(&base, win), None);
+        save_sidebar_ratio_in(&base, win, 0.175);
+        let got = load_sidebar_ratio_in(&base, win).unwrap();
+        assert!((got - 0.175).abs() < 1e-4);
+        save_sidebar_ratio_in(&base, win, 0.95);
+        assert!((load_sidebar_ratio_in(&base, win).unwrap() - 0.60).abs() < 1e-4);
+        clear_sidebar_ratio_in(&base, win);
+        // Per-tab clear still falls back to global default saved width for new tabs
+        assert!((load_sidebar_ratio_in(&base, win).unwrap() - 0.60).abs() < 1e-4);
+        assert!((load_sidebar_ratio_in(&base, "other-win").unwrap() - 0.60).abs() < 1e-4);
         let _ = fs::remove_dir_all(&base);
 
         let json = serde_json::to_string(&IpcMsg::SetSidebarCollapsed { collapsed: true }).unwrap();
@@ -788,5 +950,44 @@ mod tests {
         };
         assert_eq!(&out[..n as usize], payload);
         let _ = fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn test_orig_label_and_inplace_state_roundtrip() {
+        let base = std::env::temp_dir().join(format!("rexbench-lbl-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let blk = "block:test-1234";
+        assert_eq!(take_block_orig_label_in(&base, blk), None);
+        save_block_orig_label_in(&base, blk, "agent-pane");
+        assert_eq!(
+            take_block_orig_label_in(&base, blk).as_deref(),
+            Some("agent-pane")
+        );
+        // Taking removes the saved label
+        assert_eq!(take_block_orig_label_in(&base, blk), None);
+
+        assert!(!is_inplace_editor_in(&base, blk));
+        set_inplace_editor_in(&base, blk, true);
+        assert!(is_inplace_editor_in(&base, blk));
+        set_inplace_editor_in(&base, blk, false);
+        assert!(!is_inplace_editor_in(&base, blk));
+        let _ = fs::remove_dir_all(&base);
+
+        let info = ExternalTermInfo {
+            block_id: blk.into(),
+            name: "claude".into(),
+            placement: "minimized".into(),
+            status: "blocked".into(),
+            layer_id: "layer:1".into(),
+        };
+        let msg = IpcMsg::SyncExternalTerms {
+            terms: vec![info.clone()],
+        };
+        let raw = serde_json::to_string(&msg).unwrap();
+        let parsed: IpcMsg = serde_json::from_str(&raw).unwrap();
+        match parsed {
+            IpcMsg::SyncExternalTerms { terms } => assert_eq!(terms, vec![info]),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }
