@@ -702,3 +702,50 @@ untested. No installation or deployment.
   `2.4.0`.
 - **Untested**: The tag-triggered release workflow and the macOS builds (left
   to CI on the tag).
+
+## General top/bottom split, intra-pane tab drag & cross-pane Pick & Drop merge (2026-12-21)
+
+- **What**:
+  - Generalized `rb-editor`'s bottom split (`⬓`) to host **both files and live
+    embedded terminals** using stable `Doc` IDs and disjoint top (`tab_order`)
+    / bottom (`bot_tabs`) tab groups. Collapsing the bottom split (`⬓` or `×`)
+    merges docked tabs back into Row 0 (zero hidden files or background
+    terminals) while keeping soft `last_docked` memory so tapping `⬓` again
+    snaps still-open tabs right back into the bottom split.
+  - Added **intra-pane tab drag** (horizontal live reorder along Row 0 or the
+    bottom divider bar, drag downward to dock in the bottom split, drag upward
+    to promote to top tabs, or drag to left/right edges to pop out into a new
+    Rex split pane for both files and live terminals).
+  - Added **2-tap cross-pane Pick & Drop** (`⇄` pill in Row 0 — including empty
+    `Welcome` panes — and on the bottom split divider bar next to `▲ ▼ ×`, or
+    right-clicking any tab) to move a single tab, a whole bottom split group,
+    or every tab in a pane into a sibling `rb-editor`'s Top Tabs / Bottom Split,
+    pop out into a new Rex split, or tile/swap/close empty panes via a 5-zone
+    spatial overlay (`above` / `below` / `left` / `right` / `swap` via
+    `rex move` / `rex swap` in `src/rex.rs`).
+  - Added cross-platform Unix socket **`SCM_RIGHTS` FD passing** (`src/ipc.rs`)
+    and `VTermSnapshot` serialization (`src/vterm.rs`) for zero-downtime live
+    PTY migration across `rb-editor` panes, plus **Smart Survivor** (keeping
+    the terminal-owning pane alive on full-pane merge so `$REX_BLOCK` stays
+    live) and `REX_SESSION`/`REXBENCH_WINDOW` fallback in `rex::whoami()` for
+    `rexbench` commands inside migrated shells.
+- **Why**: Allow seamlessly merging a side-by-side split pane (or moving an
+  individual file/terminal tab) into another editor pane's top tabs or bottom
+  split without fighting Rex's per-pane mouse boundary or killing live shells.
+- **Verified**:
+  - `cargo test --offline` (60 unit tests + 10 CLI integration tests passing,
+    0 warnings, including `VTermSnapshot` roundtrip, live PTY transfer keeping
+    shell env alive, `SCM_RIGHTS` Unix-socket FD passing, general top/bottom
+    file+terminal split with soft `⬓` memory, intra-pane drag reorder/dock/
+    promote, and cross-pane transfer + Smart Survivor merge).
+  - `cargo build --release --offline` (2.6 MB release binary, 0 warnings) and
+    `sh -n install.sh uninstall.sh`.
+  - Live headless Linux Rex E2E in an isolated temporary tab
+    (`REXBENCH_STATE=/tmp/...`) using synthetic SGR mouse clicks verifying
+    2-pane `⇄` → drop overlay → Smart Survivor merge to bottom split (keeping
+    live bash env + valid `$REX_BLOCK`), collapse-merge to Row 0 + soft `⬓`
+    re-dock, real cross-process `SCM_RIGHTS` live PTY pop-out to a new Rex
+    pane, and 5.1 MB live RSS.
+- **Untested**: Real macOS/iPadOS Rex client touch/trackpad drags, macOS arm64
+  `SCM_RIGHTS` compilation/runtime (to be validated by GitHub Actions CI on PR),
+  and SSH hosts.

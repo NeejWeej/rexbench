@@ -28,15 +28,19 @@ use crate::git::{
 use crate::history::{format_time_hms, save_snapshot};
 use crate::image::{PreparedImage, is_image_path, prepare_image, render_kitty_image};
 use crate::ipc::{
-    IpcMsg, Settings, is_sidebar_collapsed, load_settings, pane_socket, save_current_file,
-    save_focused_editor, save_settings, send_msg, spawn_socket_server,
+    DropZone, IpcMsg, Settings, TransferDocPayload, TransferTermPayload, is_sidebar_collapsed,
+    load_settings, pane_socket, save_current_file, save_focused_editor, save_settings, send_msg,
+    send_msg_with_fds, send_msg_with_fds_wait, spawn_socket_server_with_fds,
 };
 use crate::liveserver::LiveServer;
 use crate::lsp::{
     Diagnostic, LspClient, find_symbol_definition, lint_python_file, server_label_for, word_at_col,
 };
 use crate::markdown::{RenderedLine, render_markdown};
-use crate::rex::{LABEL_SIDEBAR, open_url, session_view, whoami, window_blocks};
+use crate::rex::{
+    LABEL_EDITOR, LABEL_SIDEBAR, are_direct_siblings, close_block, focus_block, move_block,
+    new_split, open_url, session_view, sibling_editors, swap_blocks, whoami, window_blocks,
+};
 use crate::syntax::{
     Lang, LexState, Span, advance_lex_state, highlight_line, highlight_line_with_state,
 };
@@ -47,7 +51,7 @@ use crate::term::{
 use crate::theme::{
     CursorState, LineInput, Rgb, RowBuf, ScreenDiff, Style, Theme, icon_for, str_width, truncate,
 };
-use crate::vterm::{EmbeddedTerm, encode_key, encode_mouse_sgr};
+use crate::vterm::{EmbeddedTerm, TransferredTerm, encode_key, encode_mouse_sgr};
 
 const MAX_EDIT_BYTES: u64 = 4 * 1024 * 1024;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(1000);
@@ -88,8 +92,8 @@ struct ClosedTab {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TabHit {
-    SelectTab(usize),
-    CloseTab(usize),
+    SelectDoc(u64),
+    CloseDoc(u64),
     ReopenTab,
     GoBack,
     ToggleWrap,
@@ -127,7 +131,7 @@ enum TabHit {
     LiveStartOrOpen,
     LiveStop,
     OpenDiffBrowser,
-    // Unified Row 0 Tabs (files + embedded terminals) & Bottom Split Terminal Panel
+    // Unified Row 0 Tabs (files + embedded terminals) & General Bottom Split Panel
     ToggleSidebar,
     TabScrollLeft,
     TabScrollRight,
@@ -135,17 +139,83 @@ enum TabHit {
     TermClose(u64),
     TermNew,
     TermToggleSplit,
-    SplitTermSelect(u64),
+    SplitSelect(UnifiedTab),
+    SplitCloseTab(UnifiedTab),
     SplitTermNew,
     SplitGrow,
     SplitShrink,
     SplitClose,
+    // Cross-pane Pick & Drop / Move & Merge actions
+    ToggleMoveMode,
+    ToggleBottomMoveMode,
+    MoveScopeAll,
+    MoveScopeSingle,
+    MoveCancel,
+    MoveSingleDock,
+    MoveSingleSplitRight,
+    MoveSingleSplitLeft,
+    MoveSingleSplitBelow,
+    MoveCloseEmptyPane,
+    DropAccept(DropZone),
+    DropPaneMove(&'static str),
+    DropCancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveBarOrigin {
+    Top,
+    Bottom,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnifiedTab {
-    Doc(usize),
+    Doc(u64),
     Term(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragSourceBar {
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntraDropHint {
+    DockBottom,
+    PromoteTop,
+    SplitLeft,
+    SplitRight,
+}
+
+#[derive(Debug, Clone)]
+struct TabDrag {
+    item: UnifiedTab,
+    source_bar: DragSourceBar,
+    start_row: usize,
+    start_col: usize,
+    cur_row: usize,
+    cur_col: usize,
+    active: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OutgoingMove {
+    origin: MoveBarOrigin,
+    all_tabs: bool,
+    single_item: Option<UnifiedTab>,
+    siblings: Vec<String>,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct IncomingOffer {
+    source_block: String,
+    tab_count: usize,
+    single_label: String,
+    all_tabs: bool,
+    whole_pane: bool,
+    term_count: usize,
+    expires_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +255,7 @@ struct HitBox {
 }
 
 pub struct Doc {
+    pub id: u64,
     pub path: PathBuf,
     pub lang: Lang,
     pub mode: DocMode,
@@ -308,6 +379,7 @@ impl Doc {
         let diagnostics = Vec::new();
 
         Self {
+            id: 0,
             path: canon,
             lang,
             mode,
@@ -346,6 +418,62 @@ impl Doc {
             last_history_snap: None,
             edit_rev: 0,
         }
+    }
+
+    pub fn to_transfer_payload(&self) -> TransferDocPayload {
+        let mode = match self.mode {
+            DocMode::Edit => "edit",
+            DocMode::MarkdownPreview => "preview",
+            DocMode::Diff => "diff",
+            DocMode::Image => "image",
+            DocMode::Binary => "binary",
+        };
+        TransferDocPayload {
+            path: self.path.display().to_string(),
+            text: if self.mode == DocMode::Image || self.mode == DocMode::Binary {
+                String::new()
+            } else {
+                self.rope.to_string()
+            },
+            dirty: self.dirty,
+            read_only: self.read_only,
+            row: self.row,
+            col: self.col,
+            scroll_y: self.scroll_y,
+            scroll_x: self.scroll_x,
+            mode: mode.to_string(),
+            diff_base: self.diff_base.clone(),
+            crlf: self.crlf,
+            final_nl: self.final_nl,
+        }
+    }
+
+    pub fn from_transfer_payload(p: TransferDocPayload, root: &Path) -> Self {
+        let req_mode = match p.mode.as_str() {
+            "edit" | "diff" | "preview" => Some(p.mode.as_str()),
+            _ => None,
+        };
+        let mut doc = Self::open(PathBuf::from(&p.path), root, req_mode, p.diff_base.clone());
+        if doc.mode != DocMode::Image
+            && doc.mode != DocMode::Binary
+            && (p.dirty || !p.text.is_empty())
+        {
+            doc.rope = Rope::from_str(&p.text);
+            doc.max_line_w = compute_max_line_w(&doc.rope);
+            doc.dirty = p.dirty;
+            doc.crlf = p.crlf;
+            doc.final_nl = p.final_nl;
+            doc.syn_cache.clear();
+            doc.syn_states.clear();
+            doc.md_cache = None;
+        }
+        doc.read_only = p.read_only;
+        doc.row = p.row.min(doc.line_count().saturating_sub(1));
+        doc.col = p.col.min(doc.line_len_chars(doc.row));
+        doc.scroll_y = p.scroll_y.min(doc.line_count().saturating_sub(1));
+        doc.scroll_x = p.scroll_x;
+        doc.follow_cursor = false;
+        doc
     }
 
     pub fn line_count(&self) -> usize {
@@ -1198,13 +1326,16 @@ struct EditorApp {
     hunk_peek: Option<HunkPeek>,
     info_peek: Option<InfoPeek>,
     wrap_rows: Vec<(usize, usize)>,
+    wrap_rows_bot: Vec<(usize, usize)>,
     status_msg: Option<(String, Instant)>,
     rex_block: String,
     session_id: String,
     window_id: String,
     last_click: (usize, usize, Instant, u8),
     dragging: bool,
+    dragging_in_bottom: bool,
     dragging_scrollbar: bool,
+    dragging_bot_scrollbar: bool,
     dragging_hscrollbar: bool,
     lsp_clients: HashMap<String, LspClient>,
     lsp_starting: HashSet<String>,
@@ -1212,7 +1343,7 @@ struct EditorApp {
     lsp_tx: Sender<(String, Option<LspClient>)>,
     lsp_rx: Receiver<(String, Option<LspClient>)>,
     wake_fd: Arc<OwnedFd>,
-    ipc_rx: Receiver<IpcMsg>,
+    ipc_rx: Receiver<(IpcMsg, Vec<OwnedFd>)>,
     lint_tx: Sender<PathBuf>,
     diag_rx: Receiver<(PathBuf, Vec<Diagnostic>)>,
     git_tx: Sender<(PathBuf, PathBuf, Option<String>, bool)>,
@@ -1222,19 +1353,28 @@ struct EditorApp {
     live_remote_control_off: bool,
     live_open_tx: Sender<(String, Result<(), String>)>,
     live_open_rx: Receiver<(String, Result<(), String>)>,
-    // Unified normal tabs (files + real embedded PTY terminals) & optional bottom split panel
+    // Unified tabs (files + real embedded PTY terminals) & general top/bottom split
+    next_doc_id: u64,
     tab_order: Vec<UnifiedTab>,
+    top_active: Option<UnifiedTab>,
+    bot_tabs: Vec<UnifiedTab>,
+    bot_active: Option<UnifiedTab>,
+    last_docked: Vec<UnifiedTab>,
     tab_scroll: usize,
     tab_follow_active: bool,
     terms: Vec<EmbeddedTerm>,
     next_term_id: u64,
-    active_term: Option<u64>,
     split_term_open: bool,
-    split_term_id: Option<u64>,
     split_term_frac: f32,
     split_focus_term: bool,
     dragging_split_divider: bool,
     dragging_term_scrollbar: bool,
+    tab_drag: Option<TabDrag>,
+    top_tab_slots: Vec<(usize, usize, UnifiedTab)>,
+    bot_tab_slots: Vec<(usize, usize, UnifiedTab)>,
+    outgoing_move: Option<OutgoingMove>,
+    incoming_offer: Option<IncomingOffer>,
+    should_quit: bool,
     term_out_tx: SyncSender<(u64, Vec<u8>)>,
     term_out_rx: Receiver<(u64, Vec<u8>)>,
     last_sz: TermSize,
@@ -1252,7 +1392,7 @@ impl EditorApp {
     fn new(
         root: PathBuf,
         initial_files: Vec<(PathBuf, Option<usize>, Option<usize>)>,
-        ipc_rx: Receiver<IpcMsg>,
+        ipc_rx: Receiver<(IpcMsg, Vec<OwnedFd>)>,
         wake_fd: Arc<OwnedFd>,
     ) -> Self {
         let root = fs::canonicalize(&root).unwrap_or(root);
@@ -1343,13 +1483,16 @@ impl EditorApp {
             hunk_peek: None,
             info_peek: None,
             wrap_rows: Vec::new(),
+            wrap_rows_bot: Vec::new(),
             status_msg: None,
             rex_block,
             session_id,
             window_id,
             last_click: (0, 0, Instant::now(), 0),
             dragging: false,
+            dragging_in_bottom: false,
             dragging_scrollbar: false,
+            dragging_bot_scrollbar: false,
             dragging_hscrollbar: false,
             lsp_clients: HashMap::new(),
             lsp_starting: HashSet::new(),
@@ -1367,18 +1510,27 @@ impl EditorApp {
             live_remote_control_off: false,
             live_open_tx,
             live_open_rx,
+            next_doc_id: 1,
             tab_order: Vec::new(),
+            top_active: None,
+            bot_tabs: Vec::new(),
+            bot_active: None,
+            last_docked: Vec::new(),
             tab_scroll: 0,
             tab_follow_active: true,
             terms: Vec::new(),
             next_term_id: 1,
-            active_term: None,
             split_term_open: false,
-            split_term_id: None,
             split_term_frac: 0.36,
             split_focus_term: false,
             dragging_split_divider: false,
             dragging_term_scrollbar: false,
+            tab_drag: None,
+            top_tab_slots: Vec::new(),
+            bot_tab_slots: Vec::new(),
+            outgoing_move: None,
+            incoming_offer: None,
+            should_quit: false,
             term_out_tx,
             term_out_rx,
             last_sz: TermSize {
@@ -1535,6 +1687,18 @@ impl EditorApp {
                 doc.follow_cursor = true;
                 doc.scroll_y = r.saturating_sub(8);
             }
+            let doc_id = self.docs[idx].id;
+            let item = UnifiedTab::Doc(doc_id);
+            if self.split_term_open && self.bot_tabs.contains(&item) {
+                self.bot_active = Some(item);
+                self.split_focus_term = true;
+            } else {
+                if !self.tab_order.contains(&item) {
+                    self.tab_order.push(item);
+                }
+                self.top_active = Some(item);
+                self.split_focus_term = false;
+            }
         } else {
             let mut doc = Doc::open(canon, &self.root, mode, diff_base.clone());
             if let Some(l) = line {
@@ -1548,15 +1712,19 @@ impl EditorApp {
             let lang = doc.lang;
             let p = doc.path.clone();
             let want_diff = doc.mode == DocMode::Diff;
+            let doc_id = self.next_doc_id;
+            self.next_doc_id += 1;
+            doc.id = doc_id;
             self.docs.push(doc);
-            self.active = self.docs.len() - 1;
-            self.tab_order.push(UnifiedTab::Doc(self.active));
+            let item = UnifiedTab::Doc(doc_id);
+            self.tab_order.push(item);
+            self.top_active = Some(item);
+            self.split_focus_term = false;
             self.queue_git(&p, diff_base, want_diff);
             self.queue_lint(&p, lang);
             self.warm_lsp_for(&p);
         }
-        self.active_term = None;
-        self.split_focus_term = false;
+        self.sync_active_doc();
         self.tab_follow_active = true;
         self.publish_active();
     }
@@ -1609,8 +1777,129 @@ impl EditorApp {
         });
     }
 
+    fn doc_idx_by_id(&self, id: u64) -> Option<usize> {
+        self.docs.iter().position(|d| d.id == id)
+    }
+
+    fn doc_by_id(&self, id: u64) -> Option<&Doc> {
+        self.docs.iter().find(|d| d.id == id)
+    }
+
+    fn top_doc_idx(&self) -> Option<usize> {
+        match self.top_active {
+            Some(UnifiedTab::Doc(id)) => self.doc_idx_by_id(id),
+            _ => None,
+        }
+    }
+
+    fn top_term_id(&self) -> Option<u64> {
+        match self.top_active {
+            Some(UnifiedTab::Term(id)) if self.terms.iter().any(|t| t.id == id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn bot_doc_idx(&self) -> Option<usize> {
+        if !self.split_term_open {
+            return None;
+        }
+        match self.bot_active {
+            Some(UnifiedTab::Doc(id)) => self.doc_idx_by_id(id),
+            _ => None,
+        }
+    }
+
+    fn bot_term_id(&self) -> Option<u64> {
+        if !self.split_term_open {
+            return None;
+        }
+        match self.bot_active {
+            Some(UnifiedTab::Term(id)) if self.terms.iter().any(|t| t.id == id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn focused_item(&self) -> Option<UnifiedTab> {
+        if self.split_term_open && self.split_focus_term {
+            self.bot_active.or(self.top_active)
+        } else {
+            self.top_active.or(self.bot_active)
+        }
+    }
+
+    fn total_tab_count(&self) -> usize {
+        self.tab_order.len() + self.bot_tabs.len()
+    }
+
+    fn tab_label(&self, item: UnifiedTab) -> String {
+        match item {
+            UnifiedTab::Doc(id) => self
+                .doc_by_id(id)
+                .and_then(|d| d.path.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_string(),
+            UnifiedTab::Term(id) => self
+                .term_by_id(id)
+                .map(|t| t.display_title())
+                .unwrap_or_else(|| "term".to_string()),
+        }
+    }
+
+    fn sync_active_doc(&mut self) {
+        let target = if self.split_term_open && self.split_focus_term {
+            self.bot_doc_idx().or_else(|| self.top_doc_idx())
+        } else {
+            self.top_doc_idx().or_else(|| self.bot_doc_idx())
+        };
+        if let Some(idx) = target {
+            self.active = idx;
+        } else if self.active >= self.docs.len() {
+            self.active = self.docs.len().saturating_sub(1);
+        }
+    }
+
+    fn ensure_valid_actives(&mut self) {
+        if let Some(top) = self.top_active {
+            if !self.tab_order.contains(&top) {
+                self.top_active = self.tab_order.first().copied();
+            }
+        } else if !self.tab_order.is_empty() {
+            self.top_active = self.tab_order.first().copied();
+        }
+        if self.bot_tabs.is_empty() {
+            self.split_term_open = false;
+            self.bot_active = None;
+            self.split_focus_term = false;
+        } else if let Some(bot) = self.bot_active {
+            if !self.bot_tabs.contains(&bot) {
+                self.bot_active = self.bot_tabs.first().copied();
+            }
+        } else {
+            self.bot_active = self.bot_tabs.first().copied();
+        }
+        // Never leave the top bar empty while tabs sit in the bottom split
+        if self.tab_order.is_empty() && !self.bot_tabs.is_empty() {
+            let promoted_active = self.bot_active.or_else(|| self.bot_tabs.first().copied());
+            let moved: Vec<UnifiedTab> = self.bot_tabs.drain(..).collect();
+            self.tab_order.extend(moved);
+            self.top_active = promoted_active;
+            self.bot_active = None;
+            self.split_term_open = false;
+            self.split_focus_term = false;
+        }
+        self.tab_scroll = self.tab_scroll.min(self.tab_order.len().saturating_sub(1));
+        self.sync_active_doc();
+    }
+
     fn close_tab(&mut self, idx: usize) {
         self.close_tab_inner(idx, true);
+    }
+
+    fn close_doc_by_id(&mut self, doc_id: u64) {
+        if let Some(idx) = self.doc_idx_by_id(doc_id) {
+            self.close_tab_inner(idx, true);
+        }
     }
 
     fn close_tab_inner(&mut self, idx: usize, record_closed: bool) {
@@ -1620,16 +1909,14 @@ impl EditorApp {
         if self.docs[idx].dirty {
             let _ = self.docs[idx].save(false);
         }
-        let prev_u_idx = self.tab_order.iter().position(|t| *t == UnifiedTab::Doc(idx));
+        let doc_id = self.docs[idx].id;
+        let item = UnifiedTab::Doc(doc_id);
+        let prev_top_idx = self.tab_order.iter().position(|t| *t == item);
+        let prev_bot_idx = self.bot_tabs.iter().position(|t| *t == item);
         let doc = self.docs.remove(idx);
-        self.tab_order.retain(|t| *t != UnifiedTab::Doc(idx));
-        for t in &mut self.tab_order {
-            if let UnifiedTab::Doc(j) = t {
-                if *j > idx {
-                    *j -= 1;
-                }
-            }
-        }
+        self.tab_order.retain(|t| *t != item);
+        self.bot_tabs.retain(|t| *t != item);
+        self.last_docked.retain(|t| *t != item);
         if record_closed {
             let fname = doc
                 .path
@@ -1652,44 +1939,45 @@ impl EditorApp {
                 "Closed {fname} · click ↺ or press Ctrl+Shift+T to undo"
             ));
         }
-        if self.active >= self.docs.len() {
-            self.active = self.docs.len().saturating_sub(1);
-        }
-        if self.active_term.is_none() && self.docs.is_empty() {
-            if let Some(u_idx) = prev_u_idx {
-                if let Some(&UnifiedTab::Term(tid)) = self
-                    .tab_order
-                    .get(u_idx.min(self.tab_order.len().saturating_sub(1)))
-                {
-                    if !self.split_term_open {
-                        self.active_term = Some(tid);
-                    }
+        if self.top_active == Some(item) {
+            self.top_active = prev_top_idx.and_then(|i| {
+                if self.tab_order.is_empty() {
+                    None
+                } else {
+                    Some(self.tab_order[i.saturating_sub(1).min(self.tab_order.len() - 1)])
                 }
-            }
+            });
         }
-        self.tab_scroll = self.tab_scroll.min(self.tab_order.len().saturating_sub(1));
+        if self.bot_active == Some(item) {
+            self.bot_active = prev_bot_idx.and_then(|i| {
+                if self.bot_tabs.is_empty() {
+                    None
+                } else {
+                    Some(self.bot_tabs[i.saturating_sub(1).min(self.bot_tabs.len() - 1)])
+                }
+            });
+        }
+        self.ensure_valid_actives();
         self.tab_follow_active = true;
+        self.sync_term_sizes(self.last_sz);
+        self.screen.invalidate();
         self.publish_active();
     }
 
     fn has_top_term(&self) -> bool {
-        self.active_term
-            .is_some_and(|id| self.terms.iter().any(|t| t.id == id))
+        self.top_term_id().is_some()
     }
 
     fn split_layout(&self, sz: TermSize) -> Option<(usize, usize, usize)> {
-        if !self.split_term_open || sz.rows < 8 {
+        if !self.split_term_open || sz.rows < 8 || self.bot_tabs.is_empty() {
             return None;
         }
-        let tid = self.split_term_id?;
-        if !self.terms.iter().any(|t| t.id == tid) {
-            return None;
-        }
-        let max_th = sz.rows.saturating_sub(5).max(3);
-        let term_rows = ((sz.rows as f32) * self.split_term_frac)
+        self.bot_active?;
+        let max_bh = sz.rows.saturating_sub(5).max(3);
+        let bot_rows = ((sz.rows as f32) * self.split_term_frac)
             .round()
-            .clamp(3.0, max_th as f32) as usize;
-        let divider_row = sz.rows.saturating_sub(term_rows + 1);
+            .clamp(3.0, max_bh as f32) as usize;
+        let divider_row = sz.rows.saturating_sub(bot_rows + 1);
         if divider_row < 3 {
             return None;
         }
@@ -1709,11 +1997,9 @@ impl EditorApp {
 
     fn focused_term_id(&self) -> Option<u64> {
         if self.split_term_open && self.split_focus_term {
-            self.split_term_id
-                .filter(|id| self.terms.iter().any(|t| t.id == *id))
+            self.bot_term_id()
         } else {
-            self.active_term
-                .filter(|id| self.terms.iter().any(|t| t.id == *id))
+            self.top_term_id()
         }
     }
 
@@ -1726,17 +2012,13 @@ impl EditorApp {
     }
 
     fn active_unified_index(&self) -> Option<usize> {
-        if let Some(tid) = self.active_term {
-            return self.tab_order.iter().position(|t| *t == UnifiedTab::Term(tid));
+        if let Some(top) = self.top_active {
+            if let Some(pos) = self.tab_order.iter().position(|t| *t == top) {
+                return Some(pos);
+            }
         }
-        if !self.docs.is_empty() {
-            return self
-                .tab_order
-                .iter()
-                .position(|t| *t == UnifiedTab::Doc(self.active));
-        }
-        if let Some(tid) = self.split_term_id {
-            return self.tab_order.iter().position(|t| *t == UnifiedTab::Term(tid));
+        if !self.tab_order.is_empty() {
+            return Some(0);
         }
         None
     }
@@ -1748,21 +2030,12 @@ impl EditorApp {
         let top_rows = ed_sz.rows.saturating_sub(2).max(1);
         let bot_rows = self
             .split_layout(sz)
-            .map(|(_, _, th)| th.max(1))
+            .map(|(_, _, bh)| bh.max(1))
             .unwrap_or(top_rows);
-        let split_id = if self.split_term_open {
-            self.split_term_id
-        } else {
-            None
-        };
-        let top_id = self.active_term;
         for tm in &mut self.terms {
             tm.vt.set_theme_colors(self.theme.fg, self.theme.bg);
-            let target_rows = if split_id == Some(tm.id) && top_id != Some(tm.id) {
-                bot_rows
-            } else {
-                top_rows
-            };
+            let in_bot = self.split_term_open && self.bot_tabs.contains(&UnifiedTab::Term(tm.id));
+            let target_rows = if in_bot { bot_rows } else { top_rows };
             tm.resize(term_cols, target_rows);
         }
     }
@@ -1780,11 +2053,13 @@ impl EditorApp {
         let term_rows = if in_bottom_split {
             self.split_layout(sz)
                 .map(|(_, _, th)| th.max(1))
-                .unwrap_or_else(|| sz.rows.saturating_sub(2).max(1))
+                .unwrap_or_else(|| {
+                    (((sz.rows as f32) * self.split_term_frac).round() as usize).max(3)
+                })
         } else {
             ed_sz.rows.saturating_sub(2).max(1)
         };
-        match EmbeddedTerm::spawn(
+        match EmbeddedTerm::spawn_with_rex(
             id,
             &self.root,
             term_cols,
@@ -1793,22 +2068,27 @@ impl EditorApp {
             self.theme.bg,
             self.term_out_tx.clone(),
             Arc::clone(&self.wake_fd),
+            &self.session_id,
+            &self.window_id,
         ) {
             Ok(tm) => {
                 self.terms.push(tm);
-                self.tab_order.push(UnifiedTab::Term(id));
-                if in_bottom_split {
+                let item = UnifiedTab::Term(id);
+                if in_bottom_split && !self.tab_order.is_empty() {
+                    self.bot_tabs.push(item);
+                    self.bot_active = Some(item);
                     self.split_term_open = true;
-                    self.split_term_id = Some(id);
                     self.split_focus_term = true;
                 } else {
-                    self.active_term = Some(id);
+                    self.tab_order.push(item);
+                    self.top_active = Some(item);
                     self.split_focus_term = false;
                 }
                 self.hunk_peek = None;
                 self.info_peek = None;
                 self.find_bar = None;
                 self.tab_follow_active = true;
+                self.ensure_valid_actives();
                 self.sync_term_sizes(sz);
                 self.screen.invalidate();
             }
@@ -1818,121 +2098,266 @@ impl EditorApp {
         }
     }
 
+    fn select_top_doc(&mut self, doc_id: u64) {
+        let item = UnifiedTab::Doc(doc_id);
+        if self.doc_idx_by_id(doc_id).is_none() {
+            return;
+        }
+        if !self.tab_order.contains(&item) {
+            self.promote_tab_top(item, self.last_sz);
+            return;
+        }
+        self.top_active = Some(item);
+        self.split_focus_term = false;
+        self.tab_follow_active = true;
+        self.hunk_peek = None;
+        self.info_peek = None;
+        self.sync_active_doc();
+        self.publish_active();
+    }
+
     fn select_term_tab(&mut self, id: u64) {
         if !self.terms.iter().any(|t| t.id == id) {
             return;
         }
-        // Selecting a terminal tab in Row 0 ALWAYS opens it in the TOP pane!
-        if self.split_term_open && self.split_term_id == Some(id) {
-            if let Some(other) = self.terms.iter().find(|t| t.id != id).map(|t| t.id) {
-                self.split_term_id = Some(other);
-            } else {
-                // Only one terminal exists: pop it cleanly into full top view instead of duplicating
-                self.split_term_open = false;
-            }
+        let item = UnifiedTab::Term(id);
+        if self.bot_tabs.contains(&item) {
+            self.promote_tab_top(item, self.last_sz);
+            return;
         }
-        self.active_term = Some(id);
+        if !self.tab_order.contains(&item) {
+            self.tab_order.push(item);
+        }
+        self.top_active = Some(item);
         self.split_focus_term = false;
         self.hunk_peek = None;
         self.info_peek = None;
         self.find_bar = None;
         self.tab_follow_active = true;
+        self.sync_active_doc();
         self.sync_term_sizes(self.last_sz);
         self.screen.invalidate();
     }
 
-    fn select_split_term_tab(&mut self, id: u64) {
-        if !self.terms.iter().any(|t| t.id == id) {
+    fn select_split_tab(&mut self, item: UnifiedTab) {
+        if !self.bot_tabs.contains(&item) {
             return;
         }
         self.split_term_open = true;
-        self.split_term_id = Some(id);
+        self.bot_active = Some(item);
         self.split_focus_term = true;
-        if self.active_term == Some(id) {
-            self.active_term = None;
-        }
+        self.hunk_peek = None;
+        self.info_peek = None;
+        self.sync_active_doc();
         self.sync_term_sizes(self.last_sz);
         self.screen.invalidate();
     }
 
+    fn dock_tab_bottom(&mut self, item: UnifiedTab, sz: TermSize) {
+        if self.bot_tabs.contains(&item) {
+            self.split_term_open = true;
+            self.bot_active = Some(item);
+            self.split_focus_term = true;
+            self.sync_active_doc();
+            self.sync_term_sizes(sz);
+            self.screen.invalidate();
+            return;
+        }
+        if self.tab_order.len() <= 1 && self.bot_tabs.is_empty() {
+            self.set_msg("Open another file or terminal first to split top & bottom");
+            return;
+        }
+        let prev_top_idx = self.tab_order.iter().position(|t| *t == item);
+        self.tab_order.retain(|t| *t != item);
+        if self.top_active == Some(item) {
+            self.top_active = prev_top_idx.and_then(|i| {
+                if self.tab_order.is_empty() {
+                    None
+                } else {
+                    Some(self.tab_order[i.saturating_sub(1).min(self.tab_order.len() - 1)])
+                }
+            });
+        }
+        self.bot_tabs.push(item);
+        self.bot_active = Some(item);
+        self.split_term_open = true;
+        self.split_focus_term = true;
+        self.ensure_valid_actives();
+        self.sync_term_sizes(sz);
+        self.screen.invalidate();
+    }
+
+    fn promote_tab_top(&mut self, item: UnifiedTab, sz: TermSize) {
+        let prev_bot_idx = self.bot_tabs.iter().position(|t| *t == item);
+        self.bot_tabs.retain(|t| *t != item);
+        if self.bot_active == Some(item) {
+            self.bot_active = prev_bot_idx.and_then(|i| {
+                if self.bot_tabs.is_empty() {
+                    None
+                } else {
+                    Some(self.bot_tabs[i.saturating_sub(1).min(self.bot_tabs.len() - 1)])
+                }
+            });
+        }
+        if !self.tab_order.contains(&item) {
+            self.tab_order.push(item);
+        }
+        self.top_active = Some(item);
+        self.split_focus_term = false;
+        self.ensure_valid_actives();
+        self.tab_follow_active = true;
+        self.sync_term_sizes(sz);
+        self.screen.invalidate();
+        self.publish_active();
+    }
+
+    fn reorder_tab(&mut self, bar: DragSourceBar, item: UnifiedTab, target_idx: usize) {
+        let list = match bar {
+            DragSourceBar::Top => &mut self.tab_order,
+            DragSourceBar::Bottom => &mut self.bot_tabs,
+        };
+        let Some(cur_idx) = list.iter().position(|t| *t == item) else {
+            return;
+        };
+        let clamped = target_idx.min(list.len().saturating_sub(1));
+        if cur_idx != clamped {
+            let moved = list.remove(cur_idx);
+            list.insert(clamped, moved);
+        }
+    }
+
     fn close_term_tab(&mut self, id: u64) {
-        let prev_u_idx = self.tab_order.iter().position(|t| *t == UnifiedTab::Term(id));
+        let item = UnifiedTab::Term(id);
+        let prev_top_idx = self.tab_order.iter().position(|t| *t == item);
+        let prev_bot_idx = self.bot_tabs.iter().position(|t| *t == item);
         self.terms.retain(|t| t.id != id);
-        self.tab_order.retain(|t| *t != UnifiedTab::Term(id));
-        if self.split_term_id == Some(id) {
-            let next = self
-                .terms
-                .iter()
-                .rev()
-                .find(|t| Some(t.id) != self.active_term)
-                .or_else(|| self.terms.last())
-                .map(|t| t.id);
-            if let Some(nid) = next {
-                self.split_term_id = Some(nid);
-                if self.active_term == Some(nid) {
-                    self.active_term = None;
+        self.tab_order.retain(|t| *t != item);
+        self.bot_tabs.retain(|t| *t != item);
+        self.last_docked.retain(|t| *t != item);
+        if self.top_active == Some(item) {
+            self.top_active = prev_top_idx.and_then(|i| {
+                if self.tab_order.is_empty() {
+                    None
+                } else {
+                    Some(self.tab_order[i.saturating_sub(1).min(self.tab_order.len() - 1)])
                 }
-            } else {
-                self.split_term_id = None;
-                self.split_term_open = false;
-                self.split_focus_term = false;
-            }
+            });
         }
-        if self.active_term == Some(id) {
-            self.active_term = None;
-            if let Some(u_idx) = prev_u_idx {
-                if !self.tab_order.is_empty() {
-                    let target = u_idx.saturating_sub(1).min(self.tab_order.len() - 1);
-                    match self.tab_order[target] {
-                        UnifiedTab::Doc(di) => {
-                            self.active = di.min(self.docs.len().saturating_sub(1));
-                        }
-                        UnifiedTab::Term(tid) => {
-                            if !self.split_term_open || self.split_term_id != Some(tid) {
-                                self.active_term = Some(tid);
-                            }
-                        }
-                    }
+        if self.bot_active == Some(item) {
+            self.bot_active = prev_bot_idx.and_then(|i| {
+                if self.bot_tabs.is_empty() {
+                    None
+                } else {
+                    Some(self.bot_tabs[i.saturating_sub(1).min(self.bot_tabs.len() - 1)])
                 }
-            }
+            });
         }
-        self.tab_scroll = self.tab_scroll.min(self.tab_order.len().saturating_sub(1));
+        self.ensure_valid_actives();
         self.tab_follow_active = true;
         self.sync_term_sizes(self.last_sz);
+        self.screen.invalidate();
+    }
+
+    fn close_unified_tab(&mut self, item: UnifiedTab) {
+        match item {
+            UnifiedTab::Doc(id) => self.close_doc_by_id(id),
+            UnifiedTab::Term(id) => self.close_term_tab(id),
+        }
+    }
+
+    /// Collapse the bottom split by merging all docked tabs back into Row 0 (zero hidden
+    /// files or background terminals!) while remembering their IDs in `last_docked` so
+    /// tapping `⬓` again snaps still-open tabs right back into the bottom split.
+    fn collapse_split(&mut self, sz: TermSize) {
+        if !self.split_term_open {
+            return;
+        }
+        self.last_docked = self.bot_tabs.clone();
+        let moved: Vec<UnifiedTab> = self.bot_tabs.drain(..).collect();
+        for item in moved {
+            if !self.tab_order.contains(&item) {
+                self.tab_order.push(item);
+            }
+        }
+        self.split_term_open = false;
+        self.bot_active = None;
+        self.split_focus_term = false;
+        self.ensure_valid_actives();
+        self.tab_follow_active = true;
+        self.sync_term_sizes(sz);
         self.screen.invalidate();
     }
 
     fn toggle_split_term(&mut self, sz: TermSize) {
         self.last_sz = sz;
         if self.split_term_open {
-            self.split_term_open = false;
-            self.split_focus_term = false;
-            // If no files and no top terminal are shown, show the split terminal full-screen
-            if self.docs.is_empty() && self.active_term.is_none() {
-                self.active_term = self.split_term_id.or_else(|| self.terms.first().map(|t| t.id));
-            }
-        } else {
-            let tid = self
-                .split_term_id
-                .filter(|id| self.terms.iter().any(|t| t.id == *id) && self.active_term != Some(*id))
-                .or_else(|| self.active_term)
-                .or_else(|| self.terms.last().map(|t| t.id));
-            self.split_term_open = true;
-            if let Some(id) = tid {
-                self.split_term_id = Some(id);
-                if self.active_term == Some(id) {
-                    self.active_term = None;
-                }
-                self.split_focus_term = true;
+            self.collapse_split(sz);
+            return;
+        }
+        // Soft memory: if any previously-docked tabs are still open in Row 0, snap them back down!
+        let mut to_dock: Vec<UnifiedTab> = self
+            .last_docked
+            .iter()
+            .copied()
+            .filter(|item| self.tab_order.contains(item))
+            .collect();
+        // Don't strip Row 0 completely empty when restoring soft memory
+        if !to_dock.is_empty() && to_dock.len() >= self.tab_order.len() {
+            if self.tab_order.len() > 1 {
+                to_dock.truncate(self.tab_order.len() - 1);
             } else {
-                self.spawn_term_tab_in(sz, true);
+                to_dock.clear();
             }
         }
-        self.sync_term_sizes(sz);
-        self.screen.invalidate();
+        if !to_dock.is_empty() {
+            for item in to_dock {
+                self.tab_order.retain(|t| *t != item);
+                if self.top_active == Some(item) {
+                    self.top_active = None;
+                }
+                self.bot_tabs.push(item);
+            }
+            self.bot_active = self.bot_tabs.last().copied();
+            self.split_term_open = true;
+            self.split_focus_term = true;
+            self.ensure_valid_actives();
+            self.sync_term_sizes(sz);
+            self.screen.invalidate();
+            return;
+        }
+        // Otherwise dock an existing terminal tab from Row 0 if another tab can remain on top
+        let existing_term = if self.tab_order.len() > 1 {
+            self.top_term_id()
+                .map(UnifiedTab::Term)
+                .or_else(|| {
+                    self.tab_order
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|t| matches!(t, UnifiedTab::Term(_)))
+                })
+        } else {
+            None
+        };
+        if let Some(titem) = existing_term {
+            self.dock_tab_bottom(titem, sz);
+        } else {
+            self.spawn_term_tab_in(sz, true);
+        }
     }
 
     fn cycle_unified_tab(&mut self, delta: isize) {
+        if self.split_term_open && self.split_focus_term && !self.bot_tabs.is_empty() {
+            let len = self.bot_tabs.len();
+            let cur = self
+                .bot_active
+                .and_then(|b| self.bot_tabs.iter().position(|t| *t == b))
+                .unwrap_or(0);
+            let next = ((cur as isize + delta).rem_euclid(len as isize)) as usize;
+            let item = self.bot_tabs[next];
+            self.select_split_tab(item);
+            return;
+        }
         if self.tab_order.is_empty() {
             return;
         }
@@ -1940,19 +2365,8 @@ impl EditorApp {
         let cur = self.active_unified_index().unwrap_or(0);
         let next = ((cur as isize + delta).rem_euclid(len as isize)) as usize;
         match self.tab_order[next] {
-            UnifiedTab::Doc(di) => {
-                if di < self.docs.len() {
-                    self.active = di;
-                    self.active_term = None;
-                    self.split_focus_term = false;
-                    self.hunk_peek = None;
-                    self.info_peek = None;
-                    self.publish_active();
-                }
-            }
-            UnifiedTab::Term(tid) => {
-                self.select_term_tab(tid);
-            }
+            UnifiedTab::Doc(id) => self.select_top_doc(id),
+            UnifiedTab::Term(tid) => self.select_term_tab(tid),
         }
     }
 
@@ -1989,18 +2403,740 @@ impl EditorApp {
         self.set_msg("No recently closed tabs");
     }
 
-    fn pop_out_current(&mut self) {
-        if self.docs.len() <= 1 {
-            self.set_msg("This file already has the pane to itself — click Split for a second pane");
+    /// Extract one tab or all tabs (docs + live PTY FDs) for cross-pane transfer.
+    fn extract_items_for_transfer(
+        &mut self,
+        items: &[UnifiedTab],
+    ) -> (Vec<TransferDocPayload>, Vec<TransferTermPayload>, Vec<OwnedFd>) {
+        let mut docs_out = Vec::new();
+        let mut terms_out = Vec::new();
+        let mut fds_out = Vec::new();
+
+        for &item in items {
+            match item {
+                UnifiedTab::Doc(id) => {
+                    if let Some(idx) = self.doc_idx_by_id(id) {
+                        let doc = self.docs.remove(idx);
+                        docs_out.push(doc.to_transfer_payload());
+                    }
+                    self.tab_order.retain(|t| *t != item);
+                    self.bot_tabs.retain(|t| *t != item);
+                    self.last_docked.retain(|t| *t != item);
+                }
+                UnifiedTab::Term(id) => {
+                    if let Some(pos) = self.terms.iter().position(|t| t.id == id) {
+                        let mut tm = self.terms.remove(pos);
+                        if let Some(TransferredTerm {
+                            label,
+                            child_pid,
+                            snapshot,
+                            master_fd,
+                        }) = tm.take_for_transfer()
+                        {
+                            terms_out.push(TransferTermPayload {
+                                label,
+                                child_pid,
+                                snapshot,
+                            });
+                            fds_out.push(master_fd);
+                        }
+                    }
+                    self.tab_order.retain(|t| *t != item);
+                    self.bot_tabs.retain(|t| *t != item);
+                    self.last_docked.retain(|t| *t != item);
+                }
+            }
+        }
+        self.ensure_valid_actives();
+        self.sync_term_sizes(self.last_sz);
+        self.screen.invalidate();
+        (docs_out, terms_out, fds_out)
+    }
+
+    /// Import transferred docs and live PTY terminals into `TopTabs` or `BottomSplit`.
+    fn import_transferred_items(
+        &mut self,
+        zone: DropZone,
+        docs: Vec<TransferDocPayload>,
+        terms: Vec<TransferTermPayload>,
+        mut fds: Vec<OwnedFd>,
+        prepend_top: bool,
+        sz: TermSize,
+    ) -> Vec<UnifiedTab> {
+        let mut added: Vec<UnifiedTab> = Vec::new();
+        let term_cols = sz.cols.saturating_sub(1).max(2);
+        let ed_sz = self.editor_area_sz(sz);
+        let target_rows = match zone {
+            DropZone::BottomSplit => self
+                .split_layout(sz)
+                .map(|(_, _, bh)| bh.max(1))
+                .unwrap_or_else(|| {
+                    (((sz.rows as f32) * self.split_term_frac).round() as usize).max(3)
+                }),
+            DropZone::TopTabs => ed_sz.rows.saturating_sub(2).max(1),
+        };
+
+        for dp in docs {
+            let canon = fs::canonicalize(&dp.path).unwrap_or_else(|_| PathBuf::from(&dp.path));
+            let item = if let Some(existing_idx) = self.docs.iter().position(|d| d.path == canon) {
+                let existing = &mut self.docs[existing_idx];
+                if dp.dirty {
+                    existing.rope = Rope::from_str(&dp.text);
+                    existing.dirty = true;
+                    existing.syn_cache.clear();
+                    existing.syn_states.clear();
+                    existing.md_cache = None;
+                }
+                existing.row = dp.row.min(existing.line_count().saturating_sub(1));
+                existing.col = dp.col.min(existing.line_len_chars(existing.row));
+                existing.scroll_y = dp.scroll_y;
+                existing.scroll_x = dp.scroll_x;
+                UnifiedTab::Doc(existing.id)
+            } else {
+                let mut doc = Doc::from_transfer_payload(dp, &self.root);
+                let doc_id = self.next_doc_id;
+                self.next_doc_id += 1;
+                doc.id = doc_id;
+                let lang = doc.lang;
+                let p = doc.path.clone();
+                let base = doc.diff_base.clone();
+                let want_diff = doc.mode == DocMode::Diff;
+                self.docs.push(doc);
+                self.queue_git(&p, base, want_diff);
+                self.queue_lint(&p, lang);
+                self.warm_lsp_for(&p);
+                UnifiedTab::Doc(doc_id)
+            };
+            added.push(item);
+        }
+
+        for (i, tp) in terms.into_iter().enumerate() {
+            if i >= fds.len() {
+                break;
+            }
+            let fd = fds.remove(0);
+            let tid = self.next_term_id;
+            self.next_term_id += 1;
+            if let Ok(tm) = EmbeddedTerm::from_transferred(
+                tid,
+                fd,
+                tp.label,
+                tp.child_pid,
+                tp.snapshot,
+                term_cols,
+                target_rows,
+                self.theme.fg,
+                self.theme.bg,
+                self.term_out_tx.clone(),
+                Arc::clone(&self.wake_fd),
+            ) {
+                self.terms.push(tm);
+                added.push(UnifiedTab::Term(tid));
+            }
+        }
+
+        if added.is_empty() {
+            return added;
+        }
+
+        match zone {
+            DropZone::TopTabs => {
+                if prepend_top {
+                    let mut new_order = Vec::with_capacity(added.len() + self.tab_order.len());
+                    for &item in &added {
+                        self.bot_tabs.retain(|t| *t != item);
+                        self.tab_order.retain(|t| *t != item);
+                        new_order.push(item);
+                    }
+                    new_order.extend(self.tab_order.drain(..));
+                    self.tab_order = new_order;
+                } else {
+                    for &item in &added {
+                        self.bot_tabs.retain(|t| *t != item);
+                        if !self.tab_order.contains(&item) {
+                            self.tab_order.push(item);
+                        }
+                    }
+                }
+                self.top_active = added.last().copied();
+                self.split_focus_term = false;
+            }
+            DropZone::BottomSplit => {
+                for &item in &added {
+                    self.tab_order.retain(|t| *t != item);
+                    if self.top_active == Some(item) {
+                        self.top_active = None;
+                    }
+                    if !self.bot_tabs.contains(&item) {
+                        self.bot_tabs.push(item);
+                    }
+                }
+                self.split_term_open = true;
+                self.bot_active = added.last().copied();
+                self.split_focus_term = true;
+            }
+        }
+        self.ensure_valid_actives();
+        self.sync_term_sizes(sz);
+        self.screen.invalidate();
+        self.publish_active();
+        added
+    }
+
+    fn all_items_ordered(&self) -> Vec<UnifiedTab> {
+        let mut all = self.tab_order.clone();
+        for &item in &self.bot_tabs {
+            if !all.contains(&item) {
+                all.push(item);
+            }
+        }
+        all
+    }
+
+    fn pop_out_item(&mut self, item: UnifiedTab, direction: &str, side: &str) {
+        self.pop_out_items(&[item], direction, side);
+    }
+
+    fn pop_out_items(&mut self, items: &[UnifiedTab], direction: &str, side: &str) {
+        if items.is_empty() {
             return;
         }
-        let doc = &mut self.docs[self.active];
-        if doc.dirty {
-            let _ = doc.save(false);
+        if items.len() >= self.total_tab_count() {
+            self.set_msg("Keep at least one tab in this pane before splitting out");
+            return;
         }
-        let spec = format!("{}:{}:{}", doc.path.display(), doc.row + 1, doc.col + 1);
-        self.close_tab_inner(self.active, false);
-        self.spawn_cli(&["split", &spec]);
+        if self.session_id.is_empty() || self.rex_block.is_empty() {
+            if items.len() == 1 {
+                if let UnifiedTab::Doc(id) = items[0] {
+                    if let Some(idx) = self.doc_idx_by_id(id) {
+                        let doc = &mut self.docs[idx];
+                        if doc.dirty {
+                            let _ = doc.save(false);
+                        }
+                        let spec = format!("{}:{}:{}", doc.path.display(), doc.row + 1, doc.col + 1);
+                        self.close_tab_inner(idx, false);
+                        self.spawn_cli(&["split", &spec]);
+                    }
+                }
+            }
+            return;
+        }
+        let bin = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "rexbench".into());
+        let cmd = vec![bin, "_editor".into(), self.root.display().to_string()];
+        let mut env = vec![
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("REXBENCH_ROOT", self.root.display().to_string()),
+        ];
+        if let Ok(rb) = std::env::var("REXBENCH_REX_BIN") {
+            if !rb.is_empty() {
+                env.push(("REXBENCH_REX_BIN", rb));
+            }
+        }
+        if let Ok(st) = std::env::var("REXBENCH_STATE") {
+            if !st.is_empty() {
+                env.push(("REXBENCH_STATE", st));
+            }
+        }
+        let Some(new_blk) = new_split(
+            &self.session_id,
+            &self.rex_block,
+            direction,
+            side,
+            0.50,
+            LABEL_EDITOR,
+            &self.root,
+            &env,
+            Some(&cmd),
+            true,
+        ) else {
+            self.set_msg("Could not create split pane in Rex");
+            return;
+        };
+
+        let (docs, terms, fds) = self.extract_items_for_transfer(items);
+        let src_blk = self.rex_block.clone();
+        let win_id = self.window_id.clone();
+        thread::spawn(move || {
+            let raw_fds: Vec<libc::c_int> = fds.iter().map(|f| f.as_raw_fd()).collect();
+            let msg = IpcMsg::TransferTabs {
+                source_block: src_blk,
+                zone: DropZone::TopTabs,
+                docs,
+                terms,
+                focus: true,
+                close_source: false,
+            };
+            let _ = send_msg_with_fds_wait(
+                &pane_socket(&new_blk),
+                &msg,
+                &raw_fds,
+                Duration::from_secs(4),
+            );
+            drop(fds);
+            if !win_id.is_empty() {
+                save_focused_editor(&win_id, &new_blk);
+            }
+            focus_block(&new_blk);
+        });
+    }
+
+    fn spawn_empty_split(&mut self, direction: &str, side: &str) {
+        if self.session_id.is_empty() || self.rex_block.is_empty() {
+            self.spawn_cli(&["split"]);
+            return;
+        }
+        let bin = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "rexbench".into());
+        let cmd = vec![bin, "_editor".into(), self.root.display().to_string()];
+        let mut env = vec![
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("REXBENCH_ROOT", self.root.display().to_string()),
+        ];
+        if let Ok(rb) = std::env::var("REXBENCH_REX_BIN") {
+            if !rb.is_empty() {
+                env.push(("REXBENCH_REX_BIN", rb));
+            }
+        }
+        if let Ok(st) = std::env::var("REXBENCH_STATE") {
+            if !st.is_empty() {
+                env.push(("REXBENCH_STATE", st));
+            }
+        }
+        if let Some(new_blk) = new_split(
+            &self.session_id,
+            &self.rex_block,
+            direction,
+            side,
+            0.50,
+            LABEL_EDITOR,
+            &self.root,
+            &env,
+            Some(&cmd),
+            true,
+        ) {
+            if !self.window_id.is_empty() {
+                save_focused_editor(&self.window_id, &new_blk);
+            }
+            focus_block(&new_blk);
+        } else {
+            self.set_msg("Could not create split pane in Rex");
+        }
+    }
+
+    fn enter_move_mode(
+        &mut self,
+        origin: MoveBarOrigin,
+        prefer_all: bool,
+        single_override: Option<UnifiedTab>,
+    ) {
+        if origin == MoveBarOrigin::Bottom && self.bot_tabs.is_empty() {
+            return;
+        }
+        let siblings = if !self.session_id.is_empty() && !self.window_id.is_empty() {
+            sibling_editors(&self.session_id, &self.window_id, &self.rex_block)
+        } else {
+            Vec::new()
+        };
+        let is_empty = self.total_tab_count() == 0;
+        let single_item = if is_empty {
+            None
+        } else {
+            single_override.or_else(|| match origin {
+                MoveBarOrigin::Bottom => self.bot_active.or_else(|| self.bot_tabs.first().copied()),
+                MoveBarOrigin::Top => self.top_active.or_else(|| self.focused_item()),
+            })
+        };
+        let all_tabs = if is_empty {
+            !siblings.is_empty()
+        } else {
+            match origin {
+                MoveBarOrigin::Bottom => prefer_all && self.bot_tabs.len() > 1,
+                MoveBarOrigin::Top => prefer_all && !siblings.is_empty(),
+            }
+        };
+        self.outgoing_move = Some(OutgoingMove {
+            origin,
+            all_tabs,
+            single_item,
+            siblings,
+            expires_at: Instant::now() + Duration::from_secs(20),
+        });
+        self.broadcast_move_offer();
+        self.screen.invalidate();
+    }
+
+    fn outgoing_move_items(&self, om: &OutgoingMove) -> Vec<UnifiedTab> {
+        if om.all_tabs {
+            match om.origin {
+                MoveBarOrigin::Bottom => self.bot_tabs.clone(),
+                MoveBarOrigin::Top => self.all_items_ordered(),
+            }
+        } else {
+            om.single_item.into_iter().collect()
+        }
+    }
+
+    fn broadcast_move_offer(&self) {
+        let Some(ref om) = self.outgoing_move else {
+            return;
+        };
+        if om.siblings.is_empty() {
+            return;
+        }
+        let items = self.outgoing_move_items(om);
+        let single_label = om
+            .single_item
+            .map(|it| self.tab_label(it))
+            .unwrap_or_else(|| "tab".to_string());
+        let term_count = items
+            .iter()
+            .filter(|t| matches!(t, UnifiedTab::Term(_)))
+            .count();
+        let whole_pane = om.origin == MoveBarOrigin::Top && om.all_tabs;
+        let msg = IpcMsg::MoveOffer {
+            source_block: self.rex_block.clone(),
+            tab_count: items.len(),
+            single_label,
+            all_tabs: om.all_tabs,
+            whole_pane,
+            term_count,
+        };
+        let sibs = om.siblings.clone();
+        thread::spawn(move || {
+            for s in sibs {
+                let _ = send_msg(&pane_socket(&s), &msg);
+            }
+        });
+    }
+
+    fn cancel_move_mode(&mut self, broadcast: bool) {
+        if let Some(om) = self.outgoing_move.take() {
+            if broadcast && !om.siblings.is_empty() {
+                let msg = IpcMsg::MoveCancel {
+                    source_block: self.rex_block.clone(),
+                };
+                thread::spawn(move || {
+                    for s in om.siblings {
+                        let _ = send_msg(&pane_socket(&s), &msg);
+                    }
+                });
+            }
+            self.screen.invalidate();
+        }
+        if let Some(inc) = self.incoming_offer.take() {
+            if broadcast {
+                let msg = IpcMsg::MoveCancel {
+                    source_block: inc.source_block.clone(),
+                };
+                let src = inc.source_block;
+                thread::spawn(move || {
+                    let _ = send_msg(&pane_socket(&src), &msg);
+                });
+            }
+            self.screen.invalidate();
+        }
+    }
+
+    fn handle_move_accept(&mut self, target_block: String, zone: DropZone) {
+        let Some(om) = self.outgoing_move.take() else {
+            return;
+        };
+        let items = self.outgoing_move_items(&om);
+        // Clear drop overlays on any other siblings
+        let other_sibs: Vec<String> = om
+            .siblings
+            .into_iter()
+            .filter(|s| s != &target_block)
+            .collect();
+        if !other_sibs.is_empty() {
+            let cancel = IpcMsg::MoveCancel {
+                source_block: self.rex_block.clone(),
+            };
+            thread::spawn(move || {
+                for s in other_sibs {
+                    let _ = send_msg(&pane_socket(&s), &cancel);
+                }
+            });
+        }
+
+        if items.is_empty() {
+            return;
+        }
+        let close_source = (om.origin == MoveBarOrigin::Top && om.all_tabs)
+            || items.len() >= self.total_tab_count();
+        let (docs, terms, fds) = self.extract_items_for_transfer(&items);
+        let raw_fds: Vec<libc::c_int> = fds.iter().map(|f| f.as_raw_fd()).collect();
+        let msg = IpcMsg::TransferTabs {
+            source_block: self.rex_block.clone(),
+            zone,
+            docs,
+            terms,
+            focus: true,
+            close_source,
+        };
+        let ok = send_msg_with_fds(&pane_socket(&target_block), &msg, &raw_fds);
+        drop(fds);
+        if ok && close_source {
+            self.should_quit = true;
+        } else if !ok {
+            self.set_msg("Could not reach target pane");
+        }
+    }
+
+    fn accept_incoming_drop(&mut self, zone: DropZone) {
+        let Some(offer) = self.incoming_offer.take() else {
+            return;
+        };
+        self.screen.invalidate();
+
+        // Clear overlays on any other sibling panes
+        if !self.session_id.is_empty() && !self.window_id.is_empty() {
+            let other_sibs: Vec<String> =
+                sibling_editors(&self.session_id, &self.window_id, &self.rex_block)
+                    .into_iter()
+                    .filter(|s| s != &offer.source_block)
+                    .collect();
+            if !other_sibs.is_empty() {
+                let cancel = IpcMsg::MoveCancel {
+                    source_block: offer.source_block.clone(),
+                };
+                thread::spawn(move || {
+                    for s in other_sibs {
+                        let _ = send_msg(&pane_socket(&s), &cancel);
+                    }
+                });
+            }
+        }
+
+        // Smart Survivor: when merging ALL tabs from a pane that owns MORE live terminals
+        // than this pane (e.g. files on left + bash terminals on right), flip the transfer
+        // under the hood so the terminal-owning pane survives and `$REX_BLOCK` stays live!
+        let smart_survivor = offer.whole_pane
+            && offer.term_count > self.terms.len()
+            && self.live_server.is_none();
+        if smart_survivor {
+            let active_top_doc = self.top_doc_idx();
+            let active_top_term = self
+                .top_term_id()
+                .and_then(|tid| self.terms.iter().position(|t| t.id == tid));
+            let all = self.all_items_ordered();
+            let (docs, terms, fds) = self.extract_items_for_transfer(&all);
+            let raw_fds: Vec<libc::c_int> = fds.iter().map(|f| f.as_raw_fd()).collect();
+            let msg = IpcMsg::SmartMergeFromTarget {
+                target_block: self.rex_block.clone(),
+                zone,
+                docs,
+                terms,
+                active_doc_idx: active_top_doc,
+                active_term_idx: active_top_term,
+            };
+            let ok = send_msg_with_fds(&pane_socket(&offer.source_block), &msg, &raw_fds);
+            drop(fds);
+            if ok {
+                // Keep this block alive briefly until the surviving source finishes any
+                // 3-pane `rex swap` and replies with `IpcMsg::ClosePane` (or closes this block).
+                self.set_msg("Merging pane…");
+            } else {
+                self.set_msg("Could not complete smart merge");
+            }
+            return;
+        }
+
+        let accept = IpcMsg::MoveAccept {
+            target_block: self.rex_block.clone(),
+            zone,
+        };
+        let src = offer.source_block;
+        thread::spawn(move || {
+            let _ = send_msg(&pane_socket(&src), &accept);
+        });
+    }
+
+    fn handle_smart_merge_from_target(
+        &mut self,
+        target_block: String,
+        zone: DropZone,
+        docs: Vec<TransferDocPayload>,
+        terms: Vec<TransferTermPayload>,
+        fds: Vec<OwnedFd>,
+        active_doc_idx: Option<usize>,
+        active_term_idx: Option<usize>,
+        sz: TermSize,
+    ) {
+        // Cancel our outgoing move state
+        if let Some(om) = self.outgoing_move.take() {
+            let cancel = IpcMsg::MoveCancel {
+                source_block: self.rex_block.clone(),
+            };
+            for s in om.siblings {
+                if s != target_block {
+                    let _ = send_msg(&pane_socket(&s), &cancel);
+                }
+            }
+        }
+
+        // Preserve our own live terminals/tabs in the requested zone before importing target's tabs!
+        let own_items = self.all_items_ordered();
+        let own_active = self.focused_item().or_else(|| own_items.last().copied());
+        let imported = match zone {
+            DropZone::BottomSplit => {
+                // Our own tabs (the live terminals!) become the bottom split; target's files go on top!
+                self.tab_order.clear();
+                self.bot_tabs = own_items;
+                self.bot_active = own_active;
+                self.split_term_open = !self.bot_tabs.is_empty();
+                let added = self.import_transferred_items(
+                    DropZone::TopTabs,
+                    docs,
+                    terms,
+                    fds,
+                    true,
+                    sz,
+                );
+                // Restore target's active top tab cleanly
+                let preferred_top = active_doc_idx
+                    .and_then(|i| added.iter().filter(|t| matches!(t, UnifiedTab::Doc(_))).nth(i))
+                    .or_else(|| {
+                        active_term_idx.and_then(|i| {
+                            added
+                                .iter()
+                                .filter(|t| matches!(t, UnifiedTab::Term(_)))
+                                .nth(i)
+                        })
+                    })
+                    .copied()
+                    .or_else(|| added.last().copied());
+                if let Some(top) = preferred_top {
+                    self.top_active = Some(top);
+                }
+                self.split_focus_term = true;
+                added
+            }
+            DropZone::TopTabs => {
+                // Target's tabs go ahead of our own tabs in Row 0
+                let added = self.import_transferred_items(
+                    DropZone::TopTabs,
+                    docs,
+                    terms,
+                    fds,
+                    true,
+                    sz,
+                );
+                if let Some(own) = own_active {
+                    self.top_active = Some(own);
+                }
+                added
+            }
+        };
+        let _ = imported;
+        self.ensure_valid_actives();
+        self.sync_term_sizes(sz);
+        self.screen.invalidate();
+
+        // If we aren't direct siblings of `target_block` (e.g. 3+ editor panes), swap into
+        // `target_block`'s exact slot before closing it so the merged pane lands right where
+        // the user tapped!
+        let sid = self.session_id.clone();
+        let wid = self.window_id.clone();
+        let me = self.rex_block.clone();
+        if !sid.is_empty() && !wid.is_empty() && !me.is_empty() && !target_block.is_empty() {
+            thread::spawn(move || {
+                if let Some(view) = session_view(&sid) {
+                    if !are_direct_siblings(&view, &wid, &me, &target_block) {
+                        let _ = swap_blocks(&sid, &me, &target_block);
+                    }
+                }
+                let _ = send_msg(&pane_socket(&target_block), &IpcMsg::ClosePane);
+                thread::sleep(Duration::from_millis(80));
+                close_block(&target_block);
+                save_focused_editor(&wid, &me);
+                focus_block(&me);
+            });
+        }
+    }
+
+    fn handle_drop_pane_move(&mut self, dir: &str) {
+        let Some(offer) = self.incoming_offer.take() else {
+            return;
+        };
+        let sid = self.session_id.clone();
+        let me = self.rex_block.clone();
+        let src = offer.source_block.clone();
+        let dir = dir.to_string();
+        // Cancel overlay on source & all siblings
+        if !sid.is_empty() && !self.window_id.is_empty() {
+            let sibs = sibling_editors(&sid, &self.window_id, &me);
+            let cancel = IpcMsg::MoveCancel {
+                source_block: src.clone(),
+            };
+            thread::spawn(move || {
+                for s in sibs {
+                    let _ = send_msg(&pane_socket(&s), &cancel);
+                }
+                if dir == "swap" {
+                    let _ = swap_blocks(&sid, &src, &me);
+                } else {
+                    let ratio = if dir == "below" { Some(35) } else { Some(50) };
+                    let _ = move_block(&sid, &src, &dir, &me, ratio);
+                }
+                focus_block(&src);
+            });
+        }
+        self.screen.invalidate();
+    }
+
+    fn intra_drop_hint(&self, sz: TermSize) -> Option<IntraDropHint> {
+        let drag = self.tab_drag.as_ref()?;
+        if !drag.active {
+            return None;
+        }
+        let split_info = self.split_layout(sz);
+        let div_row = split_info.map(|(d, _, _)| d);
+        match drag.source_bar {
+            DragSourceBar::Top => {
+                if drag.cur_row == 0 {
+                    return None;
+                }
+                if self.total_tab_count() > 1 && drag.cur_col < 6 {
+                    return Some(IntraDropHint::SplitLeft);
+                }
+                if self.total_tab_count() > 1 && drag.cur_col + 6 >= sz.cols {
+                    return Some(IntraDropHint::SplitRight);
+                }
+                let dock_threshold = div_row.unwrap_or_else(|| (sz.rows * 55 / 100).max(3));
+                if drag.cur_row >= dock_threshold {
+                    return Some(IntraDropHint::DockBottom);
+                }
+                None
+            }
+            DragSourceBar::Bottom => {
+                let drow = div_row.unwrap_or(sz.rows / 2);
+                if drag.cur_row == drow {
+                    return None;
+                }
+                if self.total_tab_count() > 1 && drag.cur_col < 6 {
+                    return Some(IntraDropHint::SplitLeft);
+                }
+                if self.total_tab_count() > 1 && drag.cur_col + 6 >= sz.cols {
+                    return Some(IntraDropHint::SplitRight);
+                }
+                if drag.cur_row <= (drow / 2).max(2) {
+                    return Some(IntraDropHint::PromoteTop);
+                }
+                None
+            }
+        }
+    }
+
+    fn pop_out_current(&mut self) {
+        let Some(item) = self.focused_item() else {
+            self.set_msg("No open tab to pop out");
+            return;
+        };
+        self.pop_out_item(item, "horizontal", "after");
     }
 
     fn goto_definition(&mut self) {
@@ -2769,7 +3905,7 @@ impl EditorApp {
         if sz.rows < 4 || sz.cols < 12 || self.peek_rows(sz) > 0 {
             return None;
         }
-        let doc = self.cur()?;
+        let doc = self.top_doc_idx().and_then(|i| self.docs.get(i))?;
         if (doc.mode == DocMode::Edit && self.settings.soft_wrap)
             || (doc.mode != DocMode::Edit && doc.mode != DocMode::Diff)
         {
@@ -2826,8 +3962,665 @@ impl EditorApp {
         doc.content_max_width().saturating_sub(text_w.saturating_sub(4).max(1))
     }
 
+    fn draw_outgoing_move_bar(&mut self, row_idx: usize, cols: usize, t: &Theme) -> String {
+        let mut rb = RowBuf::new(row_idx + 1, cols, t.fg, t.bar_bg);
+        let Some(om) = self.outgoing_move.clone() else {
+            return rb.finish(t.bar_bg);
+        };
+        rb.push(" ⇄ ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
+        let item_lbl = om
+            .single_item
+            .map(|it| truncate(&self.tab_label(it), 14))
+            .unwrap_or_else(|| "tab".into());
+        let is_bot = om.origin == MoveBarOrigin::Bottom;
+        let is_empty = self.total_tab_count() == 0;
+
+        if is_empty {
+            if !om.siblings.is_empty() {
+                rb.push(
+                    if cols >= 54 { "Empty pane " } else { "Empty " },
+                    Style::new().fg(t.heading_fg).bg(t.bar_bg).bold(),
+                );
+                let close_lbl = if cols >= 58 { " × Close pane " } else { " Close " };
+                let cancel_lbl = " × ";
+                let rw = str_width(close_lbl) + 1 + str_width(cancel_lbl) + 1;
+                let hint = "· Tap target to tile ";
+                if rb.used + str_width(hint) + rw < cols {
+                    rb.push(hint, Style::new().fg(t.muted_fg).bg(t.bar_bg));
+                }
+                if cols > rb.used + rw {
+                    rb.push_spaces(cols - rb.used - rw, t.bar_bg);
+                }
+                let clx0 = rb.used;
+                rb.push(close_lbl, Style::new().fg(t.err_fg).bg(t.pill_bg).bold());
+                self.hits.push(HitBox {
+                    row: row_idx,
+                    x0: clx0,
+                    x1: rb.used,
+                    action: TabHit::MoveCloseEmptyPane,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+                let cx0 = rb.used;
+                rb.push(cancel_lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+                self.hits.push(HitBox {
+                    row: row_idx,
+                    x0: cx0,
+                    x1: rb.used,
+                    action: TabHit::MoveCancel,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+            } else {
+                if cols >= 48 {
+                    rb.push("Empty pane ", Style::new().fg(t.heading_fg).bg(t.bar_bg).bold());
+                }
+                let split_r = if cols >= 54 { " ◫ Split Right " } else { " → " };
+                let split_b = if cols >= 64 { " ⬓ Split Below " } else { " ↓ " };
+                let cancel_lbl = " × ";
+                for (lbl, act) in [
+                    (split_r, TabHit::MoveSingleSplitRight),
+                    (split_b, TabHit::MoveSingleSplitBelow),
+                ] {
+                    if rb.used + str_width(lbl) + 5 > cols {
+                        break;
+                    }
+                    let x0 = rb.used;
+                    rb.push(lbl, Style::new().fg(t.fg).bg(t.pill_bg));
+                    self.hits.push(HitBox {
+                        row: row_idx,
+                        x0,
+                        x1: rb.used,
+                        action: act,
+                    });
+                    rb.push(" ", Style::new().bg(t.bar_bg));
+                }
+                let cw = str_width(cancel_lbl) + 1;
+                if cols > rb.used + cw {
+                    rb.push_spaces(cols - rb.used - cw, t.bar_bg);
+                }
+                let cx0 = rb.used;
+                rb.push(cancel_lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+                self.hits.push(HitBox {
+                    row: row_idx,
+                    x0: cx0,
+                    x1: rb.used,
+                    action: TabHit::MoveCancel,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+            }
+            return rb.finish(t.bar_bg);
+        }
+
+        if !om.siblings.is_empty() {
+            let show_scope = !is_bot || self.bot_tabs.len() > 1;
+            if show_scope {
+                let all_lbl = if is_bot {
+                    format!(" All Bottom ({}) ", self.bot_tabs.len())
+                } else {
+                    format!(" All ({}) ", self.total_tab_count())
+                };
+                let x0 = rb.used;
+                let st_all = if om.all_tabs {
+                    Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                } else {
+                    Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                };
+                rb.push(&all_lbl, st_all);
+                self.hits.push(HitBox {
+                    row: row_idx,
+                    x0,
+                    x1: rb.used,
+                    action: TabHit::MoveScopeAll,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+            }
+
+            if om.single_item.is_some() {
+                let one_lbl = format!(" {item_lbl} ");
+                let ox0 = rb.used;
+                let st_one = if !om.all_tabs || !show_scope {
+                    Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                } else {
+                    Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                };
+                rb.push(&one_lbl, st_one);
+                self.hits.push(HitBox {
+                    row: row_idx,
+                    x0: ox0,
+                    x1: rb.used,
+                    action: TabHit::MoveScopeSingle,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+            }
+
+            let cancel_lbl = if cols >= 54 { " × Cancel " } else { " × " };
+            let cw = str_width(cancel_lbl) + 1;
+            let hint = if cols >= 68 {
+                "· Tap a highlighted pane "
+            } else {
+                "· Tap target "
+            };
+            if rb.used + str_width(hint) + cw < cols {
+                rb.push(hint, Style::new().fg(t.muted_fg).bg(t.bar_bg));
+            }
+            if cols > rb.used + cw {
+                rb.push_spaces(cols - rb.used - cw, t.bar_bg);
+            }
+            let cx0 = rb.used;
+            rb.push(cancel_lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+            self.hits.push(HitBox {
+                row: row_idx,
+                x0: cx0,
+                x1: rb.used,
+                action: TabHit::MoveCancel,
+            });
+            rb.push(" ", Style::new().bg(t.bar_bg));
+        } else {
+            // Single-pane mode: instant 1-tap Dock/Promote/Split Right/Split Left/Split Below!
+            if is_bot && self.bot_tabs.len() > 1 {
+                let all_lbl = if cols >= 66 {
+                    format!(" All Bottom ({}) ", self.bot_tabs.len())
+                } else {
+                    format!(" All ({}) ", self.bot_tabs.len())
+                };
+                let ax0 = rb.used;
+                let st_all = if om.all_tabs {
+                    Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                } else {
+                    Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                };
+                rb.push(&all_lbl, st_all);
+                self.hits.push(HitBox {
+                    row: row_idx,
+                    x0: ax0,
+                    x1: rb.used,
+                    action: TabHit::MoveScopeAll,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+
+                let ox0 = rb.used;
+                let st_one = if !om.all_tabs {
+                    Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                } else {
+                    Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                };
+                rb.push(&format!(" {item_lbl} "), st_one);
+                self.hits.push(HitBox {
+                    row: row_idx,
+                    x0: ox0,
+                    x1: rb.used,
+                    action: TabHit::MoveScopeSingle,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+            } else if cols >= 52 {
+                rb.push(
+                    &format!("{item_lbl} "),
+                    Style::new().fg(t.heading_fg).bg(t.bar_bg).bold(),
+                );
+            }
+
+            let in_bot = is_bot || om.single_item.is_some_and(|it| self.bot_tabs.contains(&it));
+            let dock_lbl = if in_bot {
+                if cols >= 56 { " ▲ Top " } else { " ▲ " }
+            } else if cols >= 56 {
+                " ⬓ Bottom "
+            } else {
+                " ⬓ "
+            };
+            let split_r = if cols >= 60 { " ◫ Right " } else { " → " };
+            let split_l = if cols >= 68 { " ◫ Left " } else { " ← " };
+            let split_b = if cols >= 74 { " ⬓ Split Below " } else { " ↓ " };
+            let cancel_lbl = " × ";
+
+            let actions: Vec<(&str, TabHit, bool)> = if is_bot {
+                vec![
+                    (dock_lbl, TabHit::MoveSingleDock, true),
+                    (split_r, TabHit::MoveSingleSplitRight, false),
+                    (split_l, TabHit::MoveSingleSplitLeft, false),
+                ]
+            } else {
+                vec![
+                    (dock_lbl, TabHit::MoveSingleDock, true),
+                    (split_r, TabHit::MoveSingleSplitRight, false),
+                    (split_b, TabHit::MoveSingleSplitBelow, false),
+                ]
+            };
+            for (lbl, act, accent) in actions {
+                if rb.used + str_width(lbl) + 5 > cols {
+                    break;
+                }
+                let x0 = rb.used;
+                let st = if accent {
+                    Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                } else {
+                    Style::new().fg(t.fg).bg(t.pill_bg)
+                };
+                rb.push(lbl, st);
+                self.hits.push(HitBox {
+                    row: row_idx,
+                    x0,
+                    x1: rb.used,
+                    action: act,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+            }
+            let cw = str_width(cancel_lbl) + 1;
+            if cols > rb.used + cw {
+                rb.push_spaces(cols - rb.used - cw, t.bar_bg);
+            }
+            let cx0 = rb.used;
+            rb.push(cancel_lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+            self.hits.push(HitBox {
+                row: row_idx,
+                x0: cx0,
+                x1: rb.used,
+                action: TabHit::MoveCancel,
+            });
+            rb.push(" ", Style::new().bg(t.bar_bg));
+        }
+        rb.finish(t.bar_bg)
+    }
+
+    fn draw_incoming_drop_overlay(
+        &mut self,
+        screen_rows: &mut Vec<String>,
+        cols: usize,
+        rows: usize,
+        t: &Theme,
+    ) {
+        let Some(offer) = self.incoming_offer.clone() else {
+            return;
+        };
+        let body_rows = rows.saturating_sub(2);
+        if offer.tab_count == 0 {
+            // Pure 5-zone spatial tiling overlay for moving/swapping an empty sibling pane!
+            let top_h = (body_rows / 3).max(1);
+            let bot_h = (body_rows / 3).max(1);
+            let mid_h = body_rows.saturating_sub(top_h + bot_h);
+
+            let top_mid = top_h / 2;
+            for i in 0..top_h {
+                let screen_r = 1 + i;
+                let bg = t.sel_bg;
+                let mut rb = RowBuf::new(screen_r + 1, cols, t.fg, bg);
+                if i == 0 {
+                    let inner = cols.saturating_sub(4);
+                    rb.push(" ┌", Style::new().fg(t.accent).bg(bg));
+                    rb.push_repeat('─', inner, Style::new().fg(t.accent).bg(bg));
+                    rb.push("┐ ", Style::new().fg(t.accent).bg(bg));
+                } else if i == top_mid {
+                    let lbl = truncate("  ↑ Move Empty Pane Above  ", cols.saturating_sub(6));
+                    let pad = cols.saturating_sub(str_width(&lbl) + 4) / 2;
+                    rb.push(" │", Style::new().fg(t.accent).bg(bg));
+                    rb.push_spaces(pad, bg);
+                    rb.push(&lbl, Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold());
+                    rb.push_spaces(cols.saturating_sub(rb.used + 2), bg);
+                    rb.push("│ ", Style::new().fg(t.accent).bg(bg));
+                } else {
+                    rb.push(" │", Style::new().fg(t.accent).bg(bg));
+                    rb.push_spaces(cols.saturating_sub(4), bg);
+                    rb.push("│ ", Style::new().fg(t.accent).bg(bg));
+                }
+                self.hits.push(HitBox {
+                    row: screen_r,
+                    x0: 0,
+                    x1: cols,
+                    action: TabHit::DropPaneMove("above"),
+                });
+                screen_rows.push(rb.finish(bg));
+            }
+
+            let col1 = cols / 3;
+            let col2 = (cols * 2) / 3;
+            let mid_center = mid_h / 2;
+            for i in 0..mid_h {
+                let screen_r = 1 + top_h + i;
+                let bg = t.tab_active_bg;
+                let mut rb = RowBuf::new(screen_r + 1, cols, t.fg, bg);
+                if i == 0 {
+                    rb.push(" ├", Style::new().fg(t.accent).bg(bg));
+                    rb.push_repeat('─', col1.saturating_sub(2), Style::new().fg(t.accent).bg(bg));
+                    rb.push("┬", Style::new().fg(t.accent).bg(bg));
+                    rb.push_repeat(
+                        '─',
+                        col2.saturating_sub(col1 + 1),
+                        Style::new().fg(t.accent).bg(bg),
+                    );
+                    rb.push("┬", Style::new().fg(t.accent).bg(bg));
+                    rb.push_repeat(
+                        '─',
+                        cols.saturating_sub(col2 + 3),
+                        Style::new().fg(t.accent).bg(bg),
+                    );
+                    rb.push("┤ ", Style::new().fg(t.accent).bg(bg));
+                } else if i == mid_center {
+                    let segments = [
+                        (0, col1, if cols >= 54 { " ← Left " } else { " ← " }),
+                        (col1, col2, if cols >= 54 { " ⇄ Swap " } else { " ⇄ " }),
+                        (col2, cols, if cols >= 54 { " → Right " } else { " → " }),
+                    ];
+                    for (idx, (sx0, sx1, lbl)) in segments.iter().enumerate() {
+                        let seg_w = sx1.saturating_sub(*sx0);
+                        let shown = truncate(lbl, seg_w.saturating_sub(3));
+                        let lead = if idx == 0 { " │" } else { "│" };
+                        let trail = if idx == 2 { "│ " } else { "" };
+                        let inner_w = seg_w.saturating_sub(str_width(lead) + str_width(trail));
+                        let lpad = inner_w.saturating_sub(str_width(&shown)) / 2;
+                        let rpad = inner_w.saturating_sub(lpad + str_width(&shown));
+                        rb.push(lead, Style::new().fg(t.accent).bg(bg));
+                        rb.push_spaces(lpad, bg);
+                        rb.push(
+                            &shown,
+                            Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold(),
+                        );
+                        rb.push_spaces(rpad, bg);
+                        if !trail.is_empty() {
+                            rb.push(trail, Style::new().fg(t.accent).bg(bg));
+                        }
+                    }
+                } else {
+                    rb.push(" │", Style::new().fg(t.accent).bg(bg));
+                    rb.push_spaces(col1.saturating_sub(2), bg);
+                    rb.push("│", Style::new().fg(t.accent).bg(bg));
+                    rb.push_spaces(col2.saturating_sub(col1 + 1), bg);
+                    rb.push("│", Style::new().fg(t.accent).bg(bg));
+                    rb.push_spaces(cols.saturating_sub(col2 + 3), bg);
+                    rb.push("│ ", Style::new().fg(t.accent).bg(bg));
+                }
+                self.hits.push(HitBox {
+                    row: screen_r,
+                    x0: 0,
+                    x1: col1,
+                    action: TabHit::DropPaneMove("left"),
+                });
+                self.hits.push(HitBox {
+                    row: screen_r,
+                    x0: col1,
+                    x1: col2,
+                    action: TabHit::DropPaneMove("swap"),
+                });
+                self.hits.push(HitBox {
+                    row: screen_r,
+                    x0: col2,
+                    x1: cols,
+                    action: TabHit::DropPaneMove("right"),
+                });
+                screen_rows.push(rb.finish(bg));
+            }
+
+            let bot_mid = bot_h / 2;
+            for i in 0..bot_h {
+                let screen_r = 1 + top_h + mid_h + i;
+                let bg = t.sel_bg;
+                let mut rb = RowBuf::new(screen_r + 1, cols, t.fg, bg);
+                if i == 0 {
+                    rb.push(" ├", Style::new().fg(t.accent).bg(bg));
+                    rb.push_repeat('─', col1.saturating_sub(2), Style::new().fg(t.accent).bg(bg));
+                    rb.push("┴", Style::new().fg(t.accent).bg(bg));
+                    rb.push_repeat(
+                        '─',
+                        col2.saturating_sub(col1 + 1),
+                        Style::new().fg(t.accent).bg(bg),
+                    );
+                    rb.push("┴", Style::new().fg(t.accent).bg(bg));
+                    rb.push_repeat(
+                        '─',
+                        cols.saturating_sub(col2 + 3),
+                        Style::new().fg(t.accent).bg(bg),
+                    );
+                    rb.push("┤ ", Style::new().fg(t.accent).bg(bg));
+                } else if i + 1 == bot_h && bot_h >= 3 {
+                    let inner = cols.saturating_sub(4);
+                    rb.push(" └", Style::new().fg(t.accent).bg(bg));
+                    rb.push_repeat('─', inner, Style::new().fg(t.accent).bg(bg));
+                    rb.push("┘ ", Style::new().fg(t.accent).bg(bg));
+                } else if i == bot_mid {
+                    let lbl = truncate("  ↓ Move Empty Pane Below  ", cols.saturating_sub(6));
+                    let pad = cols.saturating_sub(str_width(&lbl) + 4) / 2;
+                    rb.push(" │", Style::new().fg(t.accent).bg(bg));
+                    rb.push_spaces(pad, bg);
+                    rb.push(&lbl, Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold());
+                    rb.push_spaces(cols.saturating_sub(rb.used + 2), bg);
+                    rb.push("│ ", Style::new().fg(t.accent).bg(bg));
+                } else {
+                    rb.push(" │", Style::new().fg(t.accent).bg(bg));
+                    rb.push_spaces(cols.saturating_sub(4), bg);
+                    rb.push("│ ", Style::new().fg(t.accent).bg(bg));
+                }
+                self.hits.push(HitBox {
+                    row: screen_r,
+                    x0: 0,
+                    x1: cols,
+                    action: TabHit::DropPaneMove("below"),
+                });
+                screen_rows.push(rb.finish(bg));
+            }
+
+            if rows >= 2 {
+                let frow = rows - 1;
+                let mut rb = RowBuf::new(frow + 1, cols, t.fg, t.bar_bg);
+                rb.push(
+                    " Tap a tiling zone to place empty pane ",
+                    Style::new().fg(t.muted_fg).bg(t.bar_bg),
+                );
+                let cancel_lbl = if cols >= 54 { " Esc Cancel " } else { " × " };
+                let cw = str_width(cancel_lbl) + 1;
+                if cols > rb.used + cw {
+                    rb.push_spaces(cols - rb.used - cw, t.bar_bg);
+                }
+                let cx0 = rb.used;
+                rb.push(cancel_lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+                self.hits.push(HitBox {
+                    row: frow,
+                    x0: cx0,
+                    x1: rb.used,
+                    action: TabHit::DropCancel,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+                screen_rows.push(rb.finish(t.bar_bg));
+            }
+            return;
+        }
+        let top_h = (body_rows / 2).max(1);
+        let bot_h = body_rows.saturating_sub(top_h);
+        let subject = if offer.all_tabs {
+            if offer.tab_count == 1 {
+                format!("\"{}\"", truncate(&offer.single_label, 18))
+            } else {
+                format!("all {} tabs", offer.tab_count)
+            }
+        } else {
+            format!("\"{}\"", truncate(&offer.single_label, 20))
+        };
+        let top_title = format!("  + Merge {subject} into Top Tabs  ");
+        let bot_title = format!("  ⬓ Merge {subject} into Bottom Split  ");
+
+        // Top drop zone (rows 1 .. 1 + top_h)
+        let top_mid = top_h / 2;
+        for i in 0..top_h {
+            let screen_r = 1 + i;
+            let bg = t.sel_bg;
+            let mut rb = RowBuf::new(screen_r + 1, cols, t.fg, bg);
+            if i == 0 {
+                let inner = cols.saturating_sub(4);
+                rb.push(" ┌", Style::new().fg(t.accent).bg(bg));
+                rb.push_repeat('─', inner, Style::new().fg(t.accent).bg(bg));
+                rb.push("┐ ", Style::new().fg(t.accent).bg(bg));
+            } else if i + 1 == top_h && top_h >= 3 {
+                let inner = cols.saturating_sub(4);
+                rb.push(" └", Style::new().fg(t.accent).bg(bg));
+                rb.push_repeat('─', inner, Style::new().fg(t.accent).bg(bg));
+                rb.push("┘ ", Style::new().fg(t.accent).bg(bg));
+            } else if i == top_mid {
+                let shown = truncate(&top_title, cols.saturating_sub(6));
+                let pad = cols.saturating_sub(str_width(&shown) + 4) / 2;
+                rb.push(" │", Style::new().fg(t.accent).bg(bg));
+                rb.push_spaces(pad, bg);
+                rb.push(&shown, Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold());
+                let rem = cols.saturating_sub(rb.used + 2);
+                rb.push_spaces(rem, bg);
+                rb.push("│ ", Style::new().fg(t.accent).bg(bg));
+            } else {
+                rb.push(" │", Style::new().fg(t.accent).bg(bg));
+                let rem = cols.saturating_sub(4);
+                rb.push_spaces(rem, bg);
+                rb.push("│ ", Style::new().fg(t.accent).bg(bg));
+            }
+            self.hits.push(HitBox {
+                row: screen_r,
+                x0: 0,
+                x1: cols,
+                action: TabHit::DropAccept(DropZone::TopTabs),
+            });
+            screen_rows.push(rb.finish(bg));
+        }
+
+        // Bottom drop zone (rows 1 + top_h .. 1 + top_h + bot_h)
+        let bot_mid = bot_h / 2;
+        for i in 0..bot_h {
+            let screen_r = 1 + top_h + i;
+            let bg = t.tab_active_bg;
+            let mut rb = RowBuf::new(screen_r + 1, cols, t.fg, bg);
+            if i == 0 {
+                let inner = cols.saturating_sub(4);
+                rb.push(" ┌", Style::new().fg(t.accent).bg(bg));
+                rb.push_repeat('─', inner, Style::new().fg(t.accent).bg(bg));
+                rb.push("┐ ", Style::new().fg(t.accent).bg(bg));
+            } else if i + 1 == bot_h && bot_h >= 3 {
+                let inner = cols.saturating_sub(4);
+                rb.push(" └", Style::new().fg(t.accent).bg(bg));
+                rb.push_repeat('─', inner, Style::new().fg(t.accent).bg(bg));
+                rb.push("┘ ", Style::new().fg(t.accent).bg(bg));
+            } else if i == bot_mid {
+                let shown = truncate(&bot_title, cols.saturating_sub(6));
+                let pad = cols.saturating_sub(str_width(&shown) + 4) / 2;
+                rb.push(" │", Style::new().fg(t.accent).bg(bg));
+                rb.push_spaces(pad, bg);
+                rb.push(&shown, Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold());
+                let rem = cols.saturating_sub(rb.used + 2);
+                rb.push_spaces(rem, bg);
+                rb.push("│ ", Style::new().fg(t.accent).bg(bg));
+            } else {
+                rb.push(" │", Style::new().fg(t.accent).bg(bg));
+                let rem = cols.saturating_sub(4);
+                rb.push_spaces(rem, bg);
+                rb.push("│ ", Style::new().fg(t.accent).bg(bg));
+            }
+            self.hits.push(HitBox {
+                row: screen_r,
+                x0: 0,
+                x1: cols,
+                action: TabHit::DropAccept(DropZone::BottomSplit),
+            });
+            screen_rows.push(rb.finish(bg));
+        }
+
+        // Footer bar: optional native Rex pane move/swap (only for whole-pane moves) + Cancel
+        if rows >= 2 {
+            let frow = rows - 1;
+            let mut rb = RowBuf::new(frow + 1, cols, t.fg, t.bar_bg);
+            if offer.whole_pane {
+                let lead = if cols >= 64 { " Move pane: " } else { " Pane: " };
+                rb.push(lead, Style::new().fg(t.muted_fg).bg(t.bar_bg));
+                let pills = if cols >= 58 {
+                    [
+                        (" ↓ Below ", "below"),
+                        (" ← Left ", "left"),
+                        (" → Right ", "right"),
+                        (" ⇄ Swap ", "swap"),
+                    ]
+                } else {
+                    [
+                        (" ↓ ", "below"),
+                        (" ← ", "left"),
+                        (" → ", "right"),
+                        (" ⇄ ", "swap"),
+                    ]
+                };
+                for (lbl, dir) in pills {
+                    if rb.used + str_width(lbl) + 10 > cols {
+                        break;
+                    }
+                    let x0 = rb.used;
+                    rb.push(lbl, Style::new().fg(t.fg).bg(t.pill_bg));
+                    self.hits.push(HitBox {
+                        row: frow,
+                        x0,
+                        x1: rb.used,
+                        action: TabHit::DropPaneMove(dir),
+                    });
+                    rb.push(" ", Style::new().bg(t.bar_bg));
+                }
+            } else {
+                rb.push(
+                    " Tap a zone above to drop tab ",
+                    Style::new().fg(t.muted_fg).bg(t.bar_bg),
+                );
+            }
+            let cancel_lbl = if cols >= 54 { " Esc Cancel " } else { " × " };
+            let cw = str_width(cancel_lbl) + 1;
+            if cols > rb.used + cw {
+                rb.push_spaces(cols - rb.used - cw, t.bar_bg);
+            }
+            let cx0 = rb.used;
+            rb.push(cancel_lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+            self.hits.push(HitBox {
+                row: frow,
+                x0: cx0,
+                x1: rb.used,
+                action: TabHit::DropCancel,
+            });
+            rb.push(" ", Style::new().bg(t.bar_bg));
+            screen_rows.push(rb.finish(t.bar_bg));
+        }
+    }
+
+    fn draw_doc_status_compact(
+        &self,
+        doc_idx: usize,
+        row_idx: usize,
+        cols: usize,
+        focused: bool,
+        rows_out: &mut Vec<String>,
+        t: &Theme,
+    ) {
+        let mut rb = RowBuf::new(row_idx + 1, cols, t.fg, t.bar_bg);
+        let Some(d) = self.docs.get(doc_idx) else {
+            rows_out.push(rb.finish(t.bar_bg));
+            return;
+        };
+        let fname = d
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled");
+        rb.push(
+            if focused { " ▎ " } else { "   " },
+            Style::new().fg(t.accent).bg(t.bar_bg),
+        );
+        rb.push(
+            &truncate(fname, cols.saturating_sub(24)),
+            Style::new()
+                .fg(if focused { t.heading_fg } else { t.muted_fg })
+                .bg(t.bar_bg),
+        );
+        if d.dirty {
+            rb.push(" ● unsaved", Style::new().fg(t.unsaved_fg).bg(t.bar_bg));
+        } else if d.read_only {
+            rb.push(" (read-only)", Style::new().fg(t.warn_fg).bg(t.bar_bg));
+        }
+        let pos = format!(" Ln {},Col {} ", d.row + 1, d.col + 1);
+        let pw = str_width(&pos);
+        if cols > rb.used + pw {
+            rb.push_spaces(cols - rb.used - pw, t.bar_bg);
+            rb.push(&pos, Style::new().fg(t.dim_fg).bg(t.bar_bg));
+        }
+        rows_out.push(rb.finish(t.bar_bg));
+    }
+
     fn draw(&mut self, term: &RawTerminal, sz: TermSize) {
         self.hits.clear();
+        self.top_tab_slots.clear();
+        self.bot_tab_slots.clear();
         let cols = sz.cols;
         let rows = sz.rows;
         let t = self.theme.clone();
@@ -2837,8 +4630,11 @@ impl EditorApp {
 
         // Only send Kitty graphics clear ONCE when transitioning away from an image tab!
         let top_term = self.has_top_term();
-        let showing_image = !top_term
-            && self.cur().is_some_and(|d| d.mode == DocMode::Image && d.image.is_some());
+        let top_doc = self.top_doc_idx();
+        let bot_doc = self.bot_doc_idx();
+        let showing_image = self.incoming_offer.is_none()
+            && (top_doc.is_some_and(|i| self.docs[i].mode == DocMode::Image && self.docs[i].image.is_some())
+                || bot_doc.is_some_and(|i| self.docs[i].mode == DocMode::Image && self.docs[i].image.is_some()));
         if !showing_image && self.had_image {
             prefix.push_str("\x1b_Ga=d,d=a,q=2\x1b\\");
             self.had_image = false;
@@ -2854,346 +4650,395 @@ impl EditorApp {
         let ed_sz = self.editor_area_sz(sz);
         let is_split = split_info.is_some();
 
-        // Row 0: Clean, horizontally scrollable VS Code-style unified tab bar (files + embedded terminals!)
+        // Row 0: Clean, horizontally scrollable VS Code-style unified tab bar (or Top Move Mode bar!)
         if rows >= 1 {
-            let mut rb = RowBuf::new(1, cols, t.fg, t.bar_bg);
+            if self
+                .outgoing_move
+                .as_ref()
+                .is_some_and(|o| o.origin == MoveBarOrigin::Top)
+            {
+                screen_rows.push(self.draw_outgoing_move_bar(0, cols, &t));
+            } else {
+                let mut rb = RowBuf::new(1, cols, t.fg, t.bar_bg);
 
-            // Keep Row 0 right pills ultra-lean so tabs ALWAYS get 80-94% of the width (even on 68-col iPad!)
-            let mut right_pills: Vec<(String, TabHit, bool)> = Vec::new();
-            if let Some(ref srv) = self.live_server {
-                right_pills.push((
-                    format!(" ● :{} ↗ ", srv.port()),
-                    TabHit::LiveStartOrOpen,
-                    true,
-                ));
-                let stop_lbl = if cols >= 96 { " ■ Stop " } else { " ■ " };
-                right_pills.push((stop_lbl.into(), TabHit::LiveStop, false));
-            }
-            if !top_term {
-                if let Some(spot) = self.back_stack.last() {
-                    let lbl = if cols >= 96 {
-                        let fname = spot
-                            .path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("back");
-                        format!(" ◀ {fname}:{} ", spot.line)
-                    } else {
-                        " ◀ ".to_string()
-                    };
-                    right_pills.push((lbl, TabHit::GoBack, true));
+                // Keep Row 0 right pills ultra-lean so tabs ALWAYS get 80-94% of the width (even on 68-col iPad!)
+                let mut right_pills: Vec<(String, TabHit, bool)> = Vec::new();
+                if let Some(ref srv) = self.live_server {
+                    right_pills.push((
+                        format!(" ● :{} ↗ ", srv.port()),
+                        TabHit::LiveStartOrOpen,
+                        true,
+                    ));
+                    let stop_lbl = if cols >= 96 { " ■ Stop " } else { " ■ " };
+                    right_pills.push((stop_lbl.into(), TabHit::LiveStop, false));
                 }
-                if let Some(d) = self.cur() {
-                    if d.read_only {
-                        let lbl = if cols >= 84 { " Unlock " } else { " \u{f09c} " };
-                        right_pills.push((lbl.into(), TabHit::UnlockEdit, true));
-                    } else if !self.is_trusted() {
-                        let lbl = if cols >= 84 { " \u{f023} Trust " } else { " \u{f023} " };
-                        right_pills.push((lbl.into(), TabHit::TrustWorkspace, true));
-                    }
-                    if self.live_server.is_none() {
-                        if d.mode == DocMode::Diff && !d.external {
-                            let lbl = if cols >= 86 { " ↗ Browser " } else { " ↗ Web " };
-                            right_pills.push((lbl.into(), TabHit::OpenDiffBrowser, false));
-                        } else if !d.external && LiveServer::is_previewable(&d.path) {
-                            let lbl = if LiveServer::is_media(&d.path) {
-                                if cols >= 86 { " ↗ Browser " } else { " ↗ Web " }
-                            } else {
-                                " Live ↗ "
-                            };
-                            right_pills.push((lbl.into(), TabHit::LiveStartOrOpen, false));
-                        }
-                    }
-                    if d.lang == Lang::Markdown || is_mermaid_path(&d.path) {
-                        let lbl = if d.mode == DocMode::MarkdownPreview {
-                            " Edit "
+                if !top_term {
+                    if let Some(spot) = self.back_stack.last() {
+                        let lbl = if cols >= 96 {
+                            let fname = spot
+                                .path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("back");
+                            format!(" ◀ {fname}:{} ", spot.line)
                         } else {
-                            " Preview "
+                            " ◀ ".to_string()
                         };
-                        right_pills.push((lbl.into(), TabHit::TogglePreview, false));
+                        right_pills.push((lbl, TabHit::GoBack, true));
                     }
-                }
-            }
-            right_pills.push((" ⬓ ".into(), TabHit::TermToggleSplit, is_split));
-
-            let right_w: usize = right_pills.iter().map(|(s, _, _)| str_width(s) + 1).sum();
-            let plus_lbl = if self.terms.is_empty() && cols >= 54 { " + ❯ " } else { " + " };
-            let plus_w = str_width(plus_lbl) + 1;
-
-            // Left-edge 1-click collapsible sidebar toggle (` ◧ `): accented when collapsed so it's
-            // unmistakable on small/iPad screens, subtle when open so it stays out of the way.
-            let show_sb_btn = cols >= 24;
-            let left_w = if show_sb_btn { 4 } else { 0 };
-            if show_sb_btn {
-                let sx0 = rb.used;
-                let sb_st = if self.sidebar_collapsed {
-                    Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
-                } else {
-                    Style::new().fg(t.muted_fg).bg(t.pill_bg)
-                };
-                rb.push(" ◧ ", sb_st);
-                self.hits.push(HitBox {
-                    row: 0,
-                    x0: sx0,
-                    x1: rb.used,
-                    action: TabHit::ToggleSidebar,
-                });
-                rb.push(" ", Style::new().bg(t.bar_bg));
-            }
-
-            let tabs_area_w = cols.saturating_sub(left_w + right_w + plus_w + 1);
-            let tabs_end = left_w + tabs_area_w;
-
-            let max_lbl_w = if self.tab_order.len() <= 2 {
-                22
-            } else if self.tab_order.len() <= 4 {
-                16
-            } else {
-                13
-            };
-
-            // Precompute display metrics for every unified tab (files + embedded terminals in open order)
-            struct TabSpec {
-                item: UnifiedTab,
-                active: bool,
-                glyph: &'static str,
-                glyph_rgb: Rgb,
-                label: String,
-                dirty: bool,
-                width: usize,
-            }
-            let mut specs: Vec<TabSpec> = Vec::with_capacity(self.tab_order.len());
-            for &item in &self.tab_order {
-                match item {
-                    UnifiedTab::Doc(i) => {
-                        let Some(d) = self.docs.get(i) else {
-                            continue;
-                        };
-                        let active = !top_term && i == self.active;
-                        let fname = d
-                            .path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("untitled");
-                        let (glyph, icon_rgb) = icon_for(fname, false, false, t.light);
-                        let label = truncate(fname, max_lbl_w);
-                        let w = 1
-                            + str_width(glyph)
-                            + 1
-                            + str_width(&label)
-                            + if d.dirty { 2 } else { 0 }
-                            + 2 // " ×"
-                            + 1; // trailing gap
-                        specs.push(TabSpec {
-                            item,
-                            active,
-                            glyph,
-                            glyph_rgb: icon_rgb,
-                            label,
-                            dirty: d.dirty,
-                            width: w,
-                        });
-                    }
-                    UnifiedTab::Term(tid) => {
-                        let Some(tm) = self.term_by_id(tid) else {
-                            continue;
-                        };
-                        let active = self.active_term == Some(tid);
-                        let raw_title = tm.display_title();
-                        let label = truncate(&raw_title, max_lbl_w.min(14));
-                        let w = 1 + 2 + str_width(&label) + 2 + 1;
-                        specs.push(TabSpec {
-                            item,
-                            active,
-                            glyph: "❯",
-                            glyph_rgb: t.accent,
-                            label,
-                            dirty: false,
-                            width: w,
-                        });
-                    }
-                }
-            }
-
-            if specs.is_empty() {
-                // Always show a clear Welcome tab on Row 0 so the top bar is unmistakable (e.g. Cmd+Shift+B!)
-                if tabs_area_w >= 10 {
-                    rb.push("▎", Style::new().fg(t.accent).bg(t.tab_active_bg));
-                    rb.push(" Welcome ", Style::new().fg(t.heading_fg).bg(t.tab_active_bg).bold());
-                    rb.push(" ", Style::new().bg(t.bar_bg));
-                }
-            } else {
-                // Keep active tab visible when switching/opening tabs, while letting `◀`/`▶` scroll freely!
-                self.tab_scroll = self.tab_scroll.min(specs.len() - 1);
-                if self.tab_follow_active {
-                    if let Some(act_idx) = specs.iter().position(|s| s.active) {
-                        if act_idx < self.tab_scroll {
-                            self.tab_scroll = act_idx;
+                    if let Some(d) = self.cur() {
+                        if d.read_only {
+                            let lbl = if cols >= 84 { " Unlock " } else { " \u{f09c} " };
+                            right_pills.push((lbl.into(), TabHit::UnlockEdit, true));
+                        } else if !self.is_trusted() {
+                            let lbl = if cols >= 84 { " \u{f023} Trust " } else { " \u{f023} " };
+                            right_pills.push((lbl.into(), TabHit::TrustWorkspace, true));
                         }
-                        while self.tab_scroll < act_idx {
-                            let left_arrow = if self.tab_scroll > 0 { 2 } else { 0 };
-                            let right_arrow = if act_idx + 1 < specs.len() { 2 } else { 0 };
-                            let avail = tabs_area_w.saturating_sub(left_arrow + right_arrow);
-                            let span_w: usize = specs[self.tab_scroll..=act_idx]
-                                .iter()
-                                .map(|s| s.width)
-                                .sum();
-                            if span_w <= avail {
-                                break;
+                        if self.live_server.is_none() {
+                            if d.mode == DocMode::Diff && !d.external {
+                                let lbl = if cols >= 86 { " ↗ Browser " } else { " ↗ Web " };
+                                right_pills.push((lbl.into(), TabHit::OpenDiffBrowser, false));
+                            } else if !d.external && LiveServer::is_previewable(&d.path) {
+                                let lbl = if LiveServer::is_media(&d.path) {
+                                    if cols >= 86 { " ↗ Browser " } else { " ↗ Web " }
+                                } else {
+                                    " Live ↗ "
+                                };
+                                right_pills.push((lbl.into(), TabHit::LiveStartOrOpen, false));
                             }
-                            self.tab_scroll += 1;
                         }
-                    }
-                    // Pull scroll left if extra room opened up (e.g. after closing tabs)
-                    while self.tab_scroll > 0 {
-                        let candidate = self.tab_scroll - 1;
-                        let left_arrow = if candidate > 0 { 2 } else { 0 };
-                        let avail = tabs_area_w.saturating_sub(left_arrow);
-                        let total_from_cand: usize = specs[candidate..].iter().map(|s| s.width).sum();
-                        if total_from_cand <= avail {
-                            self.tab_scroll = candidate;
-                        } else {
-                            break;
+                        if d.lang == Lang::Markdown || is_mermaid_path(&d.path) {
+                            let lbl = if d.mode == DocMode::MarkdownPreview {
+                                " Edit "
+                            } else {
+                                " Preview "
+                            };
+                            right_pills.push((lbl.into(), TabHit::TogglePreview, false));
                         }
                     }
                 }
+                if cols >= 30 {
+                    right_pills.push((" ⇄ ".into(), TabHit::ToggleMoveMode, false));
+                }
+                right_pills.push((" ⬓ ".into(), TabHit::TermToggleSplit, is_split));
 
-                let show_left = self.tab_scroll > 0;
-                if show_left && tabs_area_w >= 4 {
-                    let lx0 = rb.used;
-                    rb.push("◀ ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
-                    let lx1 = rb.used;
+                let right_w: usize = right_pills.iter().map(|(s, _, _)| str_width(s) + 1).sum();
+                let plus_lbl = if self.terms.is_empty() && cols >= 58 { " + ❯ " } else { " + " };
+                let plus_w = str_width(plus_lbl) + 1;
+
+                // Left-edge 1-click collapsible sidebar toggle (` ◧ `): accented when collapsed so it's
+                // unmistakable on small/iPad screens, subtle when open so it stays out of the way.
+                let show_sb_btn = cols >= 24;
+                let left_w = if show_sb_btn { 4 } else { 0 };
+                if show_sb_btn {
+                    let sx0 = rb.used;
+                    let sb_st = if self.sidebar_collapsed {
+                        Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                    } else {
+                        Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                    };
+                    rb.push(" ◧ ", sb_st);
                     self.hits.push(HitBox {
                         row: 0,
-                        x0: lx0,
-                        x1: lx1,
-                        action: TabHit::TabScrollLeft,
+                        x0: sx0,
+                        x1: rb.used,
+                        action: TabHit::ToggleSidebar,
                     });
+                    rb.push(" ", Style::new().bg(t.bar_bg));
                 }
 
-                let mut drawn_end = self.tab_scroll;
-                for idx in self.tab_scroll..specs.len() {
-                    let s = &specs[idx];
-                    let has_more_after = idx + 1 < specs.len();
-                    let right_arrow_need = if has_more_after { 2 } else { 0 };
-                    let rem = tabs_end.saturating_sub(rb.used + right_arrow_need);
-                    if idx > self.tab_scroll && s.width > rem {
-                        break;
+                let tabs_area_w = cols.saturating_sub(left_w + right_w + plus_w + 1);
+                let tabs_end = left_w + tabs_area_w;
+
+                let max_lbl_w = if self.tab_order.len() <= 2 {
+                    22
+                } else if self.tab_order.len() <= 4 {
+                    16
+                } else {
+                    13
+                };
+
+                // Precompute display metrics for every top tab (files + embedded terminals)
+                struct TabSpec {
+                    item: UnifiedTab,
+                    active: bool,
+                    glyph: &'static str,
+                    glyph_rgb: Rgb,
+                    label: String,
+                    dirty: bool,
+                    width: usize,
+                }
+                let mut specs: Vec<TabSpec> = Vec::with_capacity(self.tab_order.len());
+                for &item in &self.tab_order {
+                    match item {
+                        UnifiedTab::Doc(doc_id) => {
+                            let Some(d) = self.doc_by_id(doc_id) else {
+                                continue;
+                            };
+                            let active = self.top_active == Some(item);
+                            let fname = d
+                                .path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("untitled");
+                            let (glyph, icon_rgb) = icon_for(fname, false, false, t.light);
+                            let label = truncate(fname, max_lbl_w);
+                            let w = 1
+                                + str_width(glyph)
+                                + 1
+                                + str_width(&label)
+                                + if d.dirty { 2 } else { 0 }
+                                + 2 // " ×"
+                                + 1; // trailing gap
+                            specs.push(TabSpec {
+                                item,
+                                active,
+                                glyph,
+                                glyph_rgb: icon_rgb,
+                                label,
+                                dirty: d.dirty,
+                                width: w,
+                            });
+                        }
+                        UnifiedTab::Term(tid) => {
+                            let Some(tm) = self.term_by_id(tid) else {
+                                continue;
+                            };
+                            let active = self.top_active == Some(item);
+                            let raw_title = tm.display_title();
+                            let label = truncate(&raw_title, max_lbl_w.min(14));
+                            let w = 1 + 2 + str_width(&label) + 2 + 1;
+                            specs.push(TabSpec {
+                                item,
+                                active,
+                                glyph: "❯",
+                                glyph_rgb: t.accent,
+                                label,
+                                dirty: false,
+                                width: w,
+                            });
+                        }
                     }
-                    let tab_bg = if s.active { t.tab_active_bg } else { t.bar_bg };
-                    let x0 = rb.used;
-                    if s.active {
-                        rb.push("▎", Style::new().fg(t.accent).bg(tab_bg));
-                    } else {
+                }
+
+                if specs.is_empty() {
+                    if tabs_area_w >= 10 {
+                        rb.push("▎", Style::new().fg(t.accent).bg(t.tab_active_bg));
+                        rb.push(" Welcome ", Style::new().fg(t.heading_fg).bg(t.tab_active_bg).bold());
+                        rb.push(" ", Style::new().bg(t.bar_bg));
+                    }
+                } else {
+                    self.tab_scroll = self.tab_scroll.min(specs.len() - 1);
+                    if self.tab_follow_active {
+                        if let Some(act_idx) = specs.iter().position(|s| s.active) {
+                            if act_idx < self.tab_scroll {
+                                self.tab_scroll = act_idx;
+                            }
+                            while self.tab_scroll < act_idx {
+                                let left_arrow = if self.tab_scroll > 0 { 2 } else { 0 };
+                                let right_arrow = if act_idx + 1 < specs.len() { 2 } else { 0 };
+                                let avail = tabs_area_w.saturating_sub(left_arrow + right_arrow);
+                                let span_w: usize = specs[self.tab_scroll..=act_idx]
+                                    .iter()
+                                    .map(|s| s.width)
+                                    .sum();
+                                if span_w <= avail {
+                                    break;
+                                }
+                                self.tab_scroll += 1;
+                            }
+                        }
+                        while self.tab_scroll > 0 {
+                            let candidate = self.tab_scroll - 1;
+                            let left_arrow = if candidate > 0 { 2 } else { 0 };
+                            let avail = tabs_area_w.saturating_sub(left_arrow);
+                            let total_from_cand: usize =
+                                specs[candidate..].iter().map(|s| s.width).sum();
+                            if total_from_cand <= avail {
+                                self.tab_scroll = candidate;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+
+                    let show_left = self.tab_scroll > 0;
+                    if show_left && tabs_area_w >= 4 {
+                        let lx0 = rb.used;
+                        rb.push("◀ ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
+                        let lx1 = rb.used;
+                        self.hits.push(HitBox {
+                            row: 0,
+                            x0: lx0,
+                            x1: lx1,
+                            action: TabHit::TabScrollLeft,
+                        });
+                    }
+
+                    let dragging_item = self
+                        .tab_drag
+                        .as_ref()
+                        .filter(|d| d.active)
+                        .map(|d| d.item);
+                    let mut drawn_end = self.tab_scroll;
+                    for idx in self.tab_scroll..specs.len() {
+                        let s = &specs[idx];
+                        let has_more_after = idx + 1 < specs.len();
+                        let right_arrow_need = if has_more_after { 2 } else { 0 };
+                        let rem = tabs_end.saturating_sub(rb.used + right_arrow_need);
+                        if idx > self.tab_scroll && s.width > rem {
+                            break;
+                        }
+                        let is_dragged = dragging_item == Some(s.item);
+                        let tab_bg = if is_dragged {
+                            t.pill_active_bg
+                        } else if s.active {
+                            t.tab_active_bg
+                        } else {
+                            t.bar_bg
+                        };
+                        let x0 = rb.used;
+                        if s.active || is_dragged {
+                            rb.push("▎", Style::new().fg(t.accent).bg(tab_bg));
+                        } else {
+                            rb.push(" ", Style::new().bg(tab_bg));
+                        }
+                        rb.push(
+                            s.glyph,
+                            Style::new()
+                                .fg(if is_dragged {
+                                    t.accent_fg
+                                } else if s.active {
+                                    s.glyph_rgb
+                                } else {
+                                    t.dim_fg
+                                })
+                                .bg(tab_bg),
+                        );
                         rb.push(" ", Style::new().bg(tab_bg));
+                        let name_cap = tabs_end
+                            .saturating_sub(rb.used + right_arrow_need + 4)
+                            .max(3);
+                        let shown_lbl = truncate(&s.label, name_cap);
+                        let name_st = if is_dragged {
+                            Style::new().fg(t.accent_fg).bg(tab_bg).bold()
+                        } else if s.active {
+                            Style::new().fg(t.heading_fg).bg(tab_bg).bold()
+                        } else {
+                            Style::new().fg(t.dim_fg).bg(tab_bg)
+                        };
+                        rb.push(&shown_lbl, name_st);
+                        if s.dirty {
+                            rb.push(" ●", Style::new().fg(t.unsaved_fg).bg(tab_bg));
+                        }
+                        let close_x0 = rb.used;
+                        rb.push(
+                            " ×",
+                            Style::new()
+                                .fg(if is_dragged {
+                                    t.accent_fg
+                                } else if s.active {
+                                    t.muted_fg
+                                } else {
+                                    t.gutter_fg
+                                })
+                                .bg(tab_bg),
+                        );
+                        let x1 = rb.used;
+                        self.top_tab_slots.push((x0, x1, s.item));
+                        let (sel_act, close_act) = match s.item {
+                            UnifiedTab::Doc(id) => (TabHit::SelectDoc(id), TabHit::CloseDoc(id)),
+                            UnifiedTab::Term(tid) => (TabHit::TermSelect(tid), TabHit::TermClose(tid)),
+                        };
+                        self.hits.push(HitBox {
+                            row: 0,
+                            x0,
+                            x1: close_x0,
+                            action: sel_act,
+                        });
+                        self.hits.push(HitBox {
+                            row: 0,
+                            x0: close_x0,
+                            x1,
+                            action: close_act,
+                        });
+                        rb.push(" ", Style::new().bg(t.bar_bg));
+                        drawn_end = idx + 1;
                     }
-                    rb.push(
-                        s.glyph,
-                        Style::new()
-                            .fg(if s.active { s.glyph_rgb } else { t.dim_fg })
-                            .bg(tab_bg),
-                    );
-                    rb.push(" ", Style::new().bg(tab_bg));
-                    let name_cap = tabs_end
-                        .saturating_sub(rb.used + right_arrow_need + 4)
-                        .max(3);
-                    let shown_lbl = truncate(&s.label, name_cap);
-                    let name_st = if s.active {
-                        Style::new().fg(t.heading_fg).bg(tab_bg).bold()
+
+                    if drawn_end < specs.len() && rb.used + 2 <= tabs_end {
+                        let rx0 = rb.used;
+                        rb.push("▶ ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
+                        let rx1 = rb.used;
+                        self.hits.push(HitBox {
+                            row: 0,
+                            x0: rx0,
+                            x1: rx1,
+                            action: TabHit::TabScrollRight,
+                        });
+                    }
+                }
+
+                // Instant `+` button to open a new integrated terminal tab right in Row 0!
+                if rb.used + str_width(plus_lbl) <= cols.saturating_sub(right_w) {
+                    let px0 = rb.used;
+                    rb.push(plus_lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+                    let px1 = rb.used;
+                    self.hits.push(HitBox {
+                        row: 0,
+                        x0: px0,
+                        x1: px1,
+                        action: TabHit::TermNew,
+                    });
+                    rb.push(" ", Style::new().bg(t.bar_bg));
+                }
+
+                if cols > rb.used + right_w {
+                    rb.push_spaces(cols - rb.used - right_w, t.bar_bg);
+                }
+                for (lbl, act, active) in right_pills {
+                    let x0 = rb.used;
+                    let st = if active {
+                        Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
                     } else {
-                        Style::new().fg(t.dim_fg).bg(tab_bg)
+                        Style::new().fg(t.muted_fg).bg(t.pill_bg)
                     };
-                    rb.push(&shown_lbl, name_st);
-                    if s.dirty {
-                        rb.push(" ●", Style::new().fg(t.unsaved_fg).bg(tab_bg));
-                    }
-                    let close_x0 = rb.used;
-                    rb.push(
-                        " ×",
-                        Style::new()
-                            .fg(if s.active { t.muted_fg } else { t.gutter_fg })
-                            .bg(tab_bg),
-                    );
+                    rb.push(&lbl, st);
                     let x1 = rb.used;
-                    let (sel_act, close_act) = match s.item {
-                        UnifiedTab::Doc(i) => (TabHit::SelectTab(i), TabHit::CloseTab(i)),
-                        UnifiedTab::Term(tid) => (TabHit::TermSelect(tid), TabHit::TermClose(tid)),
-                    };
                     self.hits.push(HitBox {
                         row: 0,
                         x0,
-                        x1: close_x0,
-                        action: sel_act,
-                    });
-                    self.hits.push(HitBox {
-                        row: 0,
-                        x0: close_x0,
                         x1,
-                        action: close_act,
+                        action: act,
                     });
                     rb.push(" ", Style::new().bg(t.bar_bg));
-                    drawn_end = idx + 1;
                 }
-
-                if drawn_end < specs.len() && rb.used + 2 <= tabs_end {
-                    let rx0 = rb.used;
-                    rb.push("▶ ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
-                    let rx1 = rb.used;
-                    self.hits.push(HitBox {
-                        row: 0,
-                        x0: rx0,
-                        x1: rx1,
-                        action: TabHit::TabScrollRight,
-                    });
-                }
+                screen_rows.push(rb.finish(t.bar_bg));
             }
-
-            // Instant `+` button to open a new integrated terminal tab right in Row 0!
-            if rb.used + str_width(plus_lbl) <= cols.saturating_sub(right_w) {
-                let px0 = rb.used;
-                rb.push(plus_lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
-                let px1 = rb.used;
-                self.hits.push(HitBox {
-                    row: 0,
-                    x0: px0,
-                    x1: px1,
-                    action: TabHit::TermNew,
-                });
-                rb.push(" ", Style::new().bg(t.bar_bg));
-            }
-
-            if cols > rb.used + right_w {
-                rb.push_spaces(cols - rb.used - right_w, t.bar_bg);
-            }
-            for (lbl, act, active) in right_pills {
-                let x0 = rb.used;
-                let st = if active {
-                    Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
-                } else {
-                    Style::new().fg(t.muted_fg).bg(t.pill_bg)
-                };
-                rb.push(&lbl, st);
-                let x1 = rb.used;
-                self.hits.push(HitBox {
-                    row: 0,
-                    x0,
-                    x1,
-                    action: act,
-                });
-                rb.push(" ", Style::new().bg(t.bar_bg));
-            }
-            screen_rows.push(rb.finish(t.bar_bg));
         }
 
-        // Top area: rows 1 .. ed_sz.rows (can show EITHER a top embedded terminal tab OR a file/Welcome!)
+        // If a sibling pane is offering tabs to merge/move, show big interactive drop zones!
+        if self.incoming_offer.is_some() {
+            self.draw_incoming_drop_overlay(&mut screen_rows, cols, rows, &t);
+            let frame = self
+                .screen
+                .compose_frame(cols, &prefix, screen_rows, &suffix, CursorState::Hidden);
+            if !frame.is_empty() {
+                let _ = term.write_all(&frame);
+            }
+            return;
+        }
+
+        // Top area: rows 1 .. ed_sz.rows (shows EITHER a top embedded terminal OR a top file/Welcome!)
         let mut cursor_screen: Option<(usize, usize)> = None;
         let mut top_is_term_cursor = false;
         self.wrap_rows.clear();
+        self.wrap_rows_bot.clear();
 
         if top_term {
             let top_h = ed_sz.rows.saturating_sub(2);
             let top_focused = !is_split || !self.split_focus_term;
-            if let Some(tid) = self.active_term {
+            if let Some(tid) = self.top_term_id() {
                 let mut scroll_delta: isize = 0;
                 let prev_v = self.last_top_term_view;
                 let mut next_v = None;
@@ -3205,7 +5050,6 @@ impl EditorApp {
                             if sb0 == 0 && tm.vt.scroll_offset == 0 && pushed > 0 {
                                 scroll_delta = pushed as isize;
                             } else if sb0 != tm.vt.scroll_offset {
-                                // scroll_offset increases when scrolling UP into scrollback -> content moves DOWN (delta < 0)
                                 scroll_delta = (sb0 as isize) - (tm.vt.scroll_offset as isize);
                             }
                         }
@@ -3239,32 +5083,54 @@ impl EditorApp {
                 .rows
                 .saturating_sub(1 + bbar_rows + peek_h + if has_hscroll { 1 } else { 0 });
 
-            if self.docs.is_empty() {
-                self.draw_welcome(&mut screen_rows, cols, body_h, &t);
-            } else {
-                let mode = self.docs[self.active].mode;
+            if let Some(d_idx) = top_doc {
+                let mode = self.docs[d_idx].mode;
                 match mode {
                     DocMode::Edit => {
                         if self.settings.soft_wrap {
-                            cursor_screen = self.draw_edit_body_wrapped(&mut screen_rows, cols, body_h, &t);
+                            cursor_screen = self.draw_edit_body_wrapped_at(
+                                d_idx,
+                                1,
+                                false,
+                                &mut screen_rows,
+                                cols,
+                                body_h,
+                                &t,
+                            );
                         } else {
-                            cursor_screen = self.draw_edit_body(&mut screen_rows, cols, body_h, &t);
+                            cursor_screen = self.draw_edit_body_at(
+                                d_idx,
+                                1,
+                                &mut screen_rows,
+                                cols,
+                                body_h,
+                                &t,
+                            );
                         }
                     }
                     DocMode::MarkdownPreview => {
-                        self.draw_markdown_body(&mut screen_rows, cols, body_h, &t);
+                        self.draw_markdown_body_at(d_idx, 1, &mut screen_rows, cols, body_h, &t);
                     }
                     DocMode::Diff => {
-                        self.draw_diff_body(&mut screen_rows, cols, body_h, &t);
+                        self.draw_diff_body_at(d_idx, 1, &mut screen_rows, cols, body_h, &t);
                     }
                     DocMode::Image => {
-                        self.draw_image_body(&mut screen_rows, &mut suffix, cols, body_h, sz.cell_px(), &t);
+                        self.draw_image_body_at(
+                            d_idx,
+                            1,
+                            &mut screen_rows,
+                            &mut suffix,
+                            cols,
+                            body_h,
+                            sz.cell_px(),
+                            &t,
+                        );
                     }
                     DocMode::Binary => {
                         for r in 0..body_h {
                             let mut rb = RowBuf::new(r + 2, cols, t.dim_fg, t.bg);
                             if r == body_h / 2 {
-                                let msg = self.docs[self.active].line_str(0);
+                                let msg = self.docs[d_idx].line_str(0);
                                 let pad = cols.saturating_sub(str_width(&msg)) / 2;
                                 rb.push(&" ".repeat(pad), Style::new().bg(t.bg));
                                 rb.push(&msg, Style::new().fg(t.muted_fg).bg(t.bg));
@@ -3273,9 +5139,10 @@ impl EditorApp {
                         }
                     }
                 }
+            } else {
+                self.draw_welcome(&mut screen_rows, cols, body_h, &t);
             }
 
-            // Inline Git Gutter Hunk Peek or Diagnostic/Hover Info Peek (above bottom bar)
             if peek_h > 0 {
                 let peek_start_row = 1 + body_h;
                 if self.hunk_peek.is_some() {
@@ -3285,29 +5152,20 @@ impl EditorApp {
                 }
             }
 
-            // Bottom horizontal scrollbar (directly above bottom bar when document overflows horizontally)
             if let Some(hl) = hscroll {
                 self.draw_hscrollbar(&mut screen_rows, hl, cols, &t);
             }
 
-            // Bottom status bar (or 1-row Find / 2-row Find & Replace bar) for the top editor half
             if ed_sz.rows >= 2 {
                 let bar_start = ed_sz.rows.saturating_sub(bbar_rows);
                 self.draw_status_bar(&mut screen_rows, bar_start, cols, &t);
             }
 
-            // Hardware GPU scroll-region acceleration (DECSTBM) when vertically scrolling the same doc!
             let cur_view = if is_split {
                 None
             } else {
-                self.cur().map(|d| {
-                    (
-                        d.path.clone(),
-                        d.mode,
-                        d.scroll_y,
-                        d.scroll_x,
-                        body_h,
-                    )
+                top_doc.and_then(|i| self.docs.get(i)).map(|d| {
+                    (d.path.clone(), d.mode, d.scroll_y, d.scroll_x, body_h)
                 })
             };
             if let (Some((p0, m0, y0, x0, h0)), Some((p1, m1, y1, x1, h1))) =
@@ -3330,19 +5188,20 @@ impl EditorApp {
             self.last_drawn_view = cur_view;
         }
 
-        // Optional VS Code-style Bottom Split Terminal Panel (works below a file OR below a top terminal!)
-        let mut term_cursor_screen: Option<(usize, usize)> = None;
-        if let Some((div_row, term_top, term_h)) = split_info {
+        // General Bottom Split Panel (hosts BOTH files AND live embedded terminals!)
+        let mut bot_cursor_screen: Option<(usize, usize)> = None;
+        let mut bot_is_term_cursor = false;
+        if let Some((div_row, bot_top, bot_h)) = split_info {
             self.draw_split_divider(&mut screen_rows, div_row, cols, &t);
-            if let Some(tid) = self.split_term_id {
+            if let Some(tid) = self.bot_term_id() {
                 let mut scroll_delta: isize = 0;
                 let prev_v = self.last_split_term_view;
                 let mut next_v = None;
                 if let Some(tm) = self.term_by_id_mut(tid) {
-                    let cur_v = (tid, term_h, tm.vt.scroll_offset, tm.vt.in_alt);
+                    let cur_v = (tid, bot_h, tm.vt.scroll_offset, tm.vt.in_alt);
                     let pushed = tm.vt.take_pending_scroll_up();
                     if let Some((t0, h0, sb0, alt0)) = prev_v {
-                        if t0 == tid && h0 == term_h && !alt0 && !tm.vt.in_alt && term_h >= 4 {
+                        if t0 == tid && h0 == bot_h && !alt0 && !tm.vt.in_alt && bot_h >= 4 {
                             if sb0 == 0 && tm.vt.scroll_offset == 0 && pushed > 0 {
                                 scroll_delta = pushed as isize;
                             } else if sb0 != tm.vt.scroll_offset {
@@ -3357,28 +5216,145 @@ impl EditorApp {
                     prefix.push_str(&self.screen.scroll_region(
                         cols,
                         rows,
-                        term_top,
-                        term_top + term_h,
+                        bot_top,
+                        bot_top + bot_h,
                         scroll_delta,
                     ));
                 }
-                term_cursor_screen = self.draw_term_rows(
+                bot_cursor_screen = self.draw_term_rows(
                     &mut screen_rows,
                     tid,
-                    term_top,
+                    bot_top,
                     cols,
-                    term_h,
+                    bot_h,
                     &t,
                     self.split_focus_term,
                 );
+                bot_is_term_cursor = true;
+            } else if let Some(d_idx) = self.bot_doc_idx() {
+                self.last_split_term_view = None;
+                let has_status = bot_h >= 2;
+                let doc_body_h = if has_status { bot_h - 1 } else { bot_h };
+                let mode = self.docs[d_idx].mode;
+                match mode {
+                    DocMode::Edit => {
+                        if self.settings.soft_wrap {
+                            bot_cursor_screen = self.draw_edit_body_wrapped_at(
+                                d_idx,
+                                bot_top,
+                                true,
+                                &mut screen_rows,
+                                cols,
+                                doc_body_h,
+                                &t,
+                            );
+                        } else {
+                            bot_cursor_screen = self.draw_edit_body_at(
+                                d_idx,
+                                bot_top,
+                                &mut screen_rows,
+                                cols,
+                                doc_body_h,
+                                &t,
+                            );
+                        }
+                    }
+                    DocMode::MarkdownPreview => {
+                        self.draw_markdown_body_at(
+                            d_idx,
+                            bot_top,
+                            &mut screen_rows,
+                            cols,
+                            doc_body_h,
+                            &t,
+                        );
+                    }
+                    DocMode::Diff => {
+                        self.draw_diff_body_at(
+                            d_idx,
+                            bot_top,
+                            &mut screen_rows,
+                            cols,
+                            doc_body_h,
+                            &t,
+                        );
+                    }
+                    DocMode::Image => {
+                        self.draw_image_body_at(
+                            d_idx,
+                            bot_top,
+                            &mut screen_rows,
+                            &mut suffix,
+                            cols,
+                            doc_body_h,
+                            sz.cell_px(),
+                            &t,
+                        );
+                    }
+                    DocMode::Binary => {
+                        for r in 0..doc_body_h {
+                            let mut rb = RowBuf::new(bot_top + r + 1, cols, t.dim_fg, t.bg);
+                            if r == doc_body_h / 2 {
+                                let msg = self.docs[d_idx].line_str(0);
+                                let pad = cols.saturating_sub(str_width(&msg)) / 2;
+                                rb.push(&" ".repeat(pad), Style::new().bg(t.bg));
+                                rb.push(&msg, Style::new().fg(t.muted_fg).bg(t.bg));
+                            }
+                            screen_rows.push(rb.finish(t.bg));
+                        }
+                    }
+                }
+                if has_status {
+                    self.draw_doc_status_compact(
+                        d_idx,
+                        bot_top + doc_body_h,
+                        cols,
+                        self.split_focus_term,
+                        &mut screen_rows,
+                        &t,
+                    );
+                }
             } else {
                 self.last_split_term_view = None;
+                for r in 0..bot_h {
+                    screen_rows.push(RowBuf::new(bot_top + r + 1, cols, t.fg, t.bg).finish(t.bg));
+                }
             }
         } else {
             self.last_split_term_view = None;
         }
 
-        // Show or hide terminal caret (Find bar > bottom split terminal > top pane!)
+        // Subtle live intra-pane drag drop cue banner (dock bottom / move top / split edge)
+        if let Some(hint) = self.intra_drop_hint(sz) {
+            let (target_row, msg) = match hint {
+                IntraDropHint::DockBottom => (
+                    rows.saturating_sub(1),
+                    " ⬓ Drop here to dock in Bottom Split ",
+                ),
+                IntraDropHint::PromoteTop => (
+                    1.min(rows.saturating_sub(1)),
+                    " ▲ Drop here to move to Top Tabs ",
+                ),
+                IntraDropHint::SplitLeft => (
+                    (rows / 2).max(1).min(rows.saturating_sub(1)),
+                    " ◫ Drop here to split Left into a new Rex pane ",
+                ),
+                IntraDropHint::SplitRight => (
+                    (rows / 2).max(1).min(rows.saturating_sub(1)),
+                    " ◫ Drop here to split Right into a new Rex pane ",
+                ),
+            };
+            if target_row < screen_rows.len() {
+                let mut rb = RowBuf::new(target_row + 1, cols, t.accent_fg, t.pill_active_bg);
+                let shown = truncate(msg, cols.saturating_sub(2));
+                let pad = cols.saturating_sub(str_width(&shown)) / 2;
+                rb.push_spaces(pad, t.pill_active_bg);
+                rb.push(&shown, Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold());
+                screen_rows[target_row] = rb.finish(t.pill_active_bg);
+            }
+        }
+
+        // Show or hide terminal caret (Find bar > bottom split > top pane!)
         let find_cursor = if !top_term && ed_sz.rows >= 2 {
             self.find_bar.as_ref().map(|fb| {
                 let bbar_rows = self.bottom_bar_rows();
@@ -3405,8 +5381,12 @@ impl EditorApp {
         let cursor = if let Some((cy, cx)) = find_cursor {
             CursorState::Visible { row: cy, col: cx, shape: 5 }
         } else if self.split_focus_term && is_split {
-            match term_cursor_screen {
-                Some((cy, cx)) => CursorState::Visible { row: cy, col: cx, shape: 2 },
+            match bot_cursor_screen {
+                Some((cy, cx)) => CursorState::Visible {
+                    row: cy,
+                    col: cx,
+                    shape: if bot_is_term_cursor { 2 } else { 5 },
+                },
                 None => CursorState::Hidden,
             }
         } else if let Some((cy, cx)) = cursor_screen {
@@ -3474,49 +5454,119 @@ impl EditorApp {
         cols: usize,
         t: &Theme,
     ) {
+        if self
+            .outgoing_move
+            .as_ref()
+            .is_some_and(|o| o.origin == MoveBarOrigin::Bottom)
+        {
+            rows_out.push(self.draw_outgoing_move_bar(row_idx, cols, t));
+            return;
+        }
         let mut rb = RowBuf::new(row_idx + 1, cols, t.fg, t.bar_bg);
         let focus_fg = if self.split_focus_term { t.accent } else { t.muted_fg };
-        let hdr = if cols >= 64 { " ⬓ TERMINAL " } else { " ⬓ " };
+        let only_terms = self.bot_tabs.iter().all(|it| matches!(it, UnifiedTab::Term(_)));
+        let hdr = if cols >= 68 {
+            if only_terms { " ⬓ TERMINAL " } else { " ⬓ SPLIT " }
+        } else {
+            " ⬓ "
+        };
         rb.push(hdr, Style::new().fg(focus_fg).bg(t.bar_bg).bold());
-        // Right controls: ` ▲ ` ` ▼ ` ` × ` (13 cols) so iPad touch users can resize in 1 tap!
-        let right_w = 13usize;
+        // Right controls: `[ ⇄ ] ▲  ▼  × ` (17 cols with ⇄, 13 cols on ultra-narrow panes)
+        let show_move = cols >= 36 && !self.bot_tabs.is_empty();
+        let right_w = if show_move { 17usize } else { 13usize };
         let budget = cols.saturating_sub(right_w + 4);
-        for tm in &self.terms {
+        let dragging_item = self
+            .tab_drag
+            .as_ref()
+            .filter(|d| d.active)
+            .map(|d| d.item);
+        let items = self.bot_tabs.clone();
+        for item in items {
             if rb.used + 8 >= budget {
                 break;
             }
-            let active = self.split_term_id == Some(tm.id);
-            let bg = if active { t.tab_active_bg } else { t.bar_bg };
+            let active = self.bot_active == Some(item);
+            let is_dragged = dragging_item == Some(item);
+            let bg = if is_dragged {
+                t.pill_active_bg
+            } else if active {
+                t.tab_active_bg
+            } else {
+                t.bar_bg
+            };
+            let (glyph, glyph_rgb, title, dirty) = match item {
+                UnifiedTab::Term(tid) => {
+                    let Some(tm) = self.term_by_id(tid) else {
+                        continue;
+                    };
+                    ("❯", t.accent, tm.display_title(), false)
+                }
+                UnifiedTab::Doc(did) => {
+                    let Some(d) = self.doc_by_id(did) else {
+                        continue;
+                    };
+                    let fname = d
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("untitled");
+                    let (g, c) = icon_for(fname, false, false, t.light);
+                    (g, c, fname.to_string(), d.dirty)
+                }
+            };
             let x0 = rb.used;
-            if active {
+            if active || is_dragged {
                 rb.push("▎", Style::new().fg(t.accent).bg(bg));
             } else {
                 rb.push(" ", Style::new().bg(bg));
             }
-            rb.push("❯ ", Style::new().fg(if active { t.accent } else { t.dim_fg }).bg(bg));
-            let title = truncate(&tm.display_title(), budget.saturating_sub(rb.used + 4).min(12));
             rb.push(
-                &title,
-                if active {
+                glyph,
+                Style::new()
+                    .fg(if is_dragged {
+                        t.accent_fg
+                    } else if active {
+                        glyph_rgb
+                    } else {
+                        t.dim_fg
+                    })
+                    .bg(bg),
+            );
+            rb.push(" ", Style::new().bg(bg));
+            let title_shown = truncate(&title, budget.saturating_sub(rb.used + 4).min(14));
+            rb.push(
+                &title_shown,
+                if is_dragged {
+                    Style::new().fg(t.accent_fg).bg(bg).bold()
+                } else if active {
                     Style::new().fg(t.heading_fg).bg(bg).bold()
                 } else {
                     Style::new().fg(t.muted_fg).bg(bg)
                 },
             );
+            if dirty {
+                rb.push(" ●", Style::new().fg(t.unsaved_fg).bg(bg));
+            }
             let cx0 = rb.used;
-            rb.push(" ×", Style::new().fg(t.muted_fg).bg(bg));
+            rb.push(
+                " ×",
+                Style::new()
+                    .fg(if is_dragged { t.accent_fg } else { t.muted_fg })
+                    .bg(bg),
+            );
             let x1 = rb.used;
+            self.bot_tab_slots.push((x0, x1, item));
             self.hits.push(HitBox {
                 row: row_idx,
                 x0,
                 x1: cx0,
-                action: TabHit::SplitTermSelect(tm.id),
+                action: TabHit::SplitSelect(item),
             });
             self.hits.push(HitBox {
                 row: row_idx,
                 x0: cx0,
                 x1,
-                action: TabHit::TermClose(tm.id),
+                action: TabHit::SplitCloseTab(item),
             });
             rb.push(" ", Style::new().bg(t.bar_bg));
         }
@@ -3540,6 +5590,17 @@ impl EditorApp {
                     .fg(if self.dragging_split_divider { t.accent } else { t.border })
                     .bg(t.bar_bg),
             );
+            rb.push(" ", Style::new().bg(t.bar_bg));
+        }
+        if show_move {
+            let x0 = rb.used;
+            rb.push(" ⇄ ", Style::new().fg(t.muted_fg).bg(t.pill_bg));
+            self.hits.push(HitBox {
+                row: row_idx,
+                x0,
+                x1: rb.used,
+                action: TabHit::ToggleBottomMoveMode,
+            });
             rb.push(" ", Style::new().bg(t.bar_bg));
         }
         for (lbl, act) in [
@@ -3580,7 +5641,7 @@ impl EditorApp {
             }
         }
         rb.push(" ", Style::new().bg(t.bar_bg));
-        if let Some(tm) = self.active_term.and_then(|id| self.term_by_id(id)) {
+        if let Some(tm) = self.top_term_id().and_then(|id| self.term_by_id(id)) {
             rb.push("❯ ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
             rb.push(&truncate(&tm.display_title(), 20), Style::new().fg(t.heading_fg).bg(t.bar_bg));
             if tm.vt.scroll_offset > 0 {
@@ -3677,14 +5738,16 @@ impl EditorApp {
         }
     }
 
-    fn draw_edit_body(
+    fn draw_edit_body_at(
         &mut self,
+        doc_idx: usize,
+        start_row: usize,
         rows_out: &mut Vec<String>,
         cols: usize,
         body_h: usize,
         t: &Theme,
     ) -> Option<(usize, usize)> {
-        let doc = &mut self.docs[self.active];
+        let doc = &mut self.docs[doc_idx];
         let gw = Self::gutter_width(doc);
         let text_w = cols.saturating_sub(gw + 1).max(1);
         let total = doc.line_count();
@@ -3745,7 +5808,7 @@ impl EditorApp {
 
         for i in 0..body_h {
             let line_idx = doc.scroll_y + i;
-            let screen_row = i + 1;
+            let screen_row = start_row + i;
             let is_caret_row = line_idx == doc.row;
             let row_bg = if is_caret_row { t.caret_row_bg } else { t.bg };
             let mut rb = RowBuf::new(screen_row + 1, cols, t.fg, row_bg);
@@ -3900,14 +5963,17 @@ impl EditorApp {
         cursor_pos
     }
 
-    fn draw_edit_body_wrapped(
+    fn draw_edit_body_wrapped_at(
         &mut self,
+        doc_idx: usize,
+        start_row: usize,
+        is_bottom: bool,
         rows_out: &mut Vec<String>,
         cols: usize,
         body_h: usize,
         t: &Theme,
     ) -> Option<(usize, usize)> {
-        let doc = &mut self.docs[self.active];
+        let doc = &mut self.docs[doc_idx];
         let gw = Self::gutter_width(doc);
         let text_w = cols.saturating_sub(gw + 1).max(1);
         let total = doc.line_count();
@@ -3965,10 +6031,14 @@ impl EditorApp {
 
         while screen_i < body_h {
             if line_idx >= total {
-                let rb = RowBuf::new(screen_i + 2, cols, t.fg, t.bg);
+                let rb = RowBuf::new(start_row + screen_i + 1, cols, t.fg, t.bg);
                 let on_thumb = thumb_h > 0 && screen_i >= thumb_y && screen_i < thumb_y + thumb_h;
                 rows_out.push(rb.finish_with_scrollbar(t.bg, t.bg, on_thumb, t.thumb_fg));
-                self.wrap_rows.push((total.saturating_sub(1), 0));
+                if is_bottom {
+                    self.wrap_rows_bot.push((total.saturating_sub(1), 0));
+                } else {
+                    self.wrap_rows.push((total.saturating_sub(1), 0));
+                }
                 screen_i += 1;
                 continue;
             }
@@ -4054,7 +6124,7 @@ impl EditorApp {
                 if screen_i >= body_h {
                     break;
                 }
-                let screen_row = screen_i + 1;
+                let screen_row = start_row + screen_i;
                 let mut rb = RowBuf::new(screen_row + 1, cols, t.fg, row_bg);
                 if sub_i == 0 {
                     if let Some(is_error) = diag_err {
@@ -4102,7 +6172,11 @@ impl EditorApp {
 
                 let on_thumb = thumb_h > 0 && screen_i >= thumb_y && screen_i < thumb_y + thumb_h;
                 rows_out.push(rb.finish_with_scrollbar(row_bg, t.bg, on_thumb, t.thumb_fg));
-                self.wrap_rows.push((line_idx, c_start));
+                if is_bottom {
+                    self.wrap_rows_bot.push((line_idx, c_start));
+                } else {
+                    self.wrap_rows.push((line_idx, c_start));
+                }
                 screen_i += 1;
             }
             line_idx += 1;
@@ -4261,8 +6335,16 @@ impl EditorApp {
         }
     }
 
-    fn draw_markdown_body(&mut self, rows_out: &mut Vec<String>, cols: usize, body_h: usize, t: &Theme) {
-        let doc = &mut self.docs[self.active];
+    fn draw_markdown_body_at(
+        &mut self,
+        doc_idx: usize,
+        start_row: usize,
+        rows_out: &mut Vec<String>,
+        cols: usize,
+        body_h: usize,
+        t: &Theme,
+    ) {
+        let doc = &mut self.docs[doc_idx];
         let content_w = cols.saturating_sub(6).clamp(28, 96);
         let pad_left = (cols.saturating_sub(content_w) / 2).min(4);
         let total = doc.ensure_md(content_w, t).len();
@@ -4274,7 +6356,7 @@ impl EditorApp {
         let lines = doc.ensure_md(content_w, t);
 
         for i in 0..body_h {
-            let mut rb = RowBuf::new(i + 2, cols, t.fg, t.bg);
+            let mut rb = RowBuf::new(start_row + i + 1, cols, t.fg, t.bg);
             if let Some(rl) = lines.get(scroll + i) {
                 let row_bg = rl.bg.unwrap_or(t.bg);
                 if pad_left > 0 {
@@ -4290,7 +6372,15 @@ impl EditorApp {
         }
     }
 
-    fn draw_diff_body(&mut self, rows_out: &mut Vec<String>, cols: usize, body_h: usize, t: &Theme) {
+    fn draw_diff_body_at(
+        &mut self,
+        doc_idx: usize,
+        start_row: usize,
+        rows_out: &mut Vec<String>,
+        cols: usize,
+        body_h: usize,
+        t: &Theme,
+    ) {
         enum DiffRow<'a> {
             Banner { rel: String, adds: usize, dels: usize, base: String },
             Hunk { new_ln: usize, ctx: String },
@@ -4298,7 +6388,7 @@ impl EditorApp {
             Info(&'a str),
         }
 
-        let doc = &mut self.docs[self.active];
+        let doc = &mut self.docs[doc_idx];
         let lang = doc.lang;
         let rel = doc
             .path
@@ -4412,7 +6502,7 @@ impl EditorApp {
         };
 
         for i in 0..body_h {
-            let mut rb = RowBuf::new(i + 2, cols, t.fg, t.bg);
+            let mut rb = RowBuf::new(start_row + i + 1, cols, t.fg, t.bg);
             let mut row_bg = t.bg;
             if let Some(row_item) = parsed.get(doc.scroll_y + i) {
                 match row_item {
@@ -4557,7 +6647,9 @@ impl EditorApp {
         t: &Theme,
     ) {
         let (hrow, left_x, track_x0, track_x1, text_w, max_x) = hl;
-        let doc = &self.docs[self.active];
+        let Some(doc) = self.top_doc_idx().and_then(|i| self.docs.get(i)) else {
+            return;
+        };
         let scroll_x = doc.scroll_x.min(max_x);
         let content_w = doc.content_max_width().max(text_w + scroll_x).max(1);
         let has_arrows = track_x0 > left_x;
@@ -4599,8 +6691,11 @@ impl EditorApp {
         rows_out.push(rb.finish(t.bg));
     }
 
-    fn draw_image_body(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_image_body_at(
         &mut self,
+        doc_idx: usize,
+        start_row: usize,
         rows_out: &mut Vec<String>,
         suffix: &mut String,
         cols: usize,
@@ -4609,14 +6704,14 @@ impl EditorApp {
         t: &Theme,
     ) {
         for i in 0..body_h {
-            let rb = RowBuf::new(i + 2, cols, t.fg, t.bg);
+            let rb = RowBuf::new(start_row + i + 1, cols, t.fg, t.bg);
             rows_out.push(rb.finish(t.bg));
         }
-        if let Some(ref img) = self.docs[self.active].image {
-            let img_id = (self.active as u32) + 10;
+        if let Some(ref img) = self.docs[doc_idx].image {
+            let img_id = (self.docs[doc_idx].id as u32).saturating_add(10);
             let key = (
                 img.png_path.clone(),
-                self.docs[self.active].disk_mtime,
+                self.docs[doc_idx].disk_mtime,
                 img_id,
                 cols,
                 body_h,
@@ -4625,22 +6720,24 @@ impl EditorApp {
             );
             // Cache Kitty graphics upload: never re-read/re-base64/re-transmit MBs on every redraw!
             if self.last_image_key.as_ref() != Some(&key) {
-                if let Some(seq) = render_kitty_image(img, img_id, 0, 1, cols, body_h, cell_px) {
+                if let Some(seq) =
+                    render_kitty_image(img, img_id, 0, start_row, cols, body_h, cell_px)
+                {
                     suffix.push_str(&seq);
                     self.last_image_key = Some(key);
                 }
             }
         } else {
             let mid = body_h / 2;
-            let name = self.docs[self.active]
+            let name = self.docs[doc_idx]
                 .path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("image")
                 .to_string();
-            let can_web = !self.docs[self.active].external
-                && LiveServer::is_previewable(&self.docs[self.active].path);
-            let mut rb = RowBuf::new(mid + 2, cols, t.dim_fg, t.bg);
+            let can_web = !self.docs[doc_idx].external
+                && LiveServer::is_previewable(&self.docs[doc_idx].path);
+            let mut rb = RowBuf::new(start_row + mid + 1, cols, t.dim_fg, t.bg);
             let msg = format!("  {name} · Inline preview needs ImageMagick/sips");
             rb.push(&truncate(&msg, cols.saturating_sub(2)), Style::new().fg(t.dim_fg).bg(t.bg));
             if let Some(slot) = rows_out.get_mut(mid) {
@@ -4648,7 +6745,7 @@ impl EditorApp {
             }
             if can_web && mid + 2 < body_h {
                 let btn_row = mid + 2;
-                let mut rb2 = RowBuf::new(btn_row + 2, cols, t.fg, t.bg);
+                let mut rb2 = RowBuf::new(start_row + btn_row + 1, cols, t.fg, t.bg);
                 rb2.push("  ", Style::new().bg(t.bg));
                 let bx0 = rb2.used;
                 rb2.push(
@@ -4657,7 +6754,7 @@ impl EditorApp {
                 );
                 let bx1 = rb2.used;
                 self.hits.push(HitBox {
-                    row: btn_row + 1,
+                    row: start_row + btn_row,
                     x0: bx0,
                     x1: bx1,
                     action: TabHit::LiveStartOrOpen,
@@ -4829,7 +6926,7 @@ impl EditorApp {
             }
         }
 
-        let Some(doc) = self.cur() else {
+        let Some(doc) = self.top_doc_idx().and_then(|i| self.docs.get(i)) else {
             rb.push(
                 " Ready · Click a file on the left or press Cmd+Shift+O",
                 Style::new().fg(t.dim_fg).bg(t.bar_bg),
@@ -4949,7 +7046,7 @@ impl EditorApp {
             }
             bar_pills.push((" Diff ", TabHit::ToggleDiff, is_diff));
         }
-        if self.docs.len() > 1 && cols >= 64 {
+        if self.total_tab_count() > 1 && cols >= 64 {
             bar_pills.push((" ◫ ", TabHit::PopOut, false));
         }
 
@@ -5126,17 +7223,20 @@ impl EditorApp {
                 let top_term = self.has_top_term();
                 let split_info = self.split_layout(sz);
                 let ed_sz = self.editor_area_sz(sz);
+                let bot_tid = self.bot_term_id();
+                let top_tid = self.top_term_id();
+                let bot_doc = self.bot_doc_idx();
                 // Helper: is `row` inside an active embedded terminal body (TOP OR BOTTOM split)?
                 // Returns `Some((tid, term_row, term_h, is_bottom_split))`
                 let term_region = |r: usize| -> Option<(u64, usize, usize, bool)> {
                     if let Some((_, ttop, th)) = split_info {
                         if r >= ttop && r < ttop + th {
-                            let tid = self.split_term_id?;
+                            let tid = bot_tid?;
                             return Some((tid, r - ttop, th, true));
                         }
                     }
                     if top_term {
-                        let tid = self.active_term?;
+                        let tid = top_tid?;
                         let th = ed_sz.rows.saturating_sub(2);
                         if r >= 1 && r < 1 + th {
                             return Some((tid, r - 1, th, false));
@@ -5144,16 +7244,31 @@ impl EditorApp {
                     }
                     None
                 };
+                // Helper: is `row` inside a file body in the bottom split?
+                // Returns `Some((doc_idx, bot_top, doc_body_h))`
+                let bot_doc_region = |r: usize| -> Option<(usize, usize, usize)> {
+                    let (_, btop, bh) = split_info?;
+                    let doc_idx = bot_doc?;
+                    let doc_h = if bh >= 2 { bh - 1 } else { bh };
+                    if r >= btop && r < btop + doc_h {
+                        Some((doc_idx, btop, doc_h))
+                    } else {
+                        None
+                    }
+                };
 
                 match kind {
                     MouseKind::Move => return (true, false),
                     MouseKind::ScrollUp => {
+                        if self.incoming_offer.is_some() {
+                            return (true, false);
+                        }
                         if row == 0 {
                             self.tab_follow_active = false;
                             self.tab_scroll = self.tab_scroll.saturating_sub(1);
                             return (true, true);
                         }
-                        // Swipe/scroll UP on the split divider grows the bottom terminal (iPad-friendly!)
+                        // Swipe/scroll UP on the split divider grows the bottom panel (iPad-friendly!)
                         if let Some((div_row, _, _)) = split_info {
                             if row == div_row {
                                 self.split_term_frac = (self.split_term_frac + 0.06).min(0.78);
@@ -5173,18 +7288,34 @@ impl EditorApp {
                             }
                             return (true, true);
                         }
+                        if let Some((d_idx, _, doc_h)) = bot_doc_region(row) {
+                            let max_x = self.doc_max_scroll_x(d_idx, sz.cols);
+                            if let Some(doc) = self.docs.get_mut(d_idx) {
+                                if mods.shift {
+                                    doc.scroll_by(0, -4, doc_h, max_x);
+                                } else {
+                                    doc.scroll_by(-1, 0, doc_h, max_x);
+                                }
+                            }
+                            return (true, true);
+                        }
                         let body_h = self.body_height(ed_sz);
                         let max_x = self.max_scroll_x(ed_sz);
                         let on_hbar = self.hscroll_layout(ed_sz).is_some_and(|(hr, ..)| row == hr);
-                        if let Some(doc) = self.cur_mut() {
-                            if mods.shift || on_hbar {
-                                doc.scroll_by(0, -4, body_h, max_x);
-                            } else {
-                                doc.scroll_by(-1, 0, body_h, max_x);
+                        if let Some(d_idx) = self.top_doc_idx() {
+                            if let Some(doc) = self.docs.get_mut(d_idx) {
+                                if mods.shift || on_hbar {
+                                    doc.scroll_by(0, -4, body_h, max_x);
+                                } else {
+                                    doc.scroll_by(-1, 0, body_h, max_x);
+                                }
                             }
                         }
                     }
                     MouseKind::ScrollDown => {
+                        if self.incoming_offer.is_some() {
+                            return (true, false);
+                        }
                         if row == 0 {
                             self.tab_follow_active = false;
                             if self.tab_scroll + 1 < self.tab_order.len() {
@@ -5192,7 +7323,7 @@ impl EditorApp {
                             }
                             return (true, true);
                         }
-                        // Swipe/scroll DOWN on the split divider shrinks the bottom terminal (iPad-friendly!)
+                        // Swipe/scroll DOWN on the split divider shrinks the bottom panel (iPad-friendly!)
                         if let Some((div_row, _, _)) = split_info {
                             if row == div_row {
                                 self.split_term_frac = (self.split_term_frac - 0.06).max(0.15);
@@ -5212,14 +7343,27 @@ impl EditorApp {
                             }
                             return (true, true);
                         }
+                        if let Some((d_idx, _, doc_h)) = bot_doc_region(row) {
+                            let max_x = self.doc_max_scroll_x(d_idx, sz.cols);
+                            if let Some(doc) = self.docs.get_mut(d_idx) {
+                                if mods.shift {
+                                    doc.scroll_by(0, 4, doc_h, max_x);
+                                } else {
+                                    doc.scroll_by(1, 0, doc_h, max_x);
+                                }
+                            }
+                            return (true, true);
+                        }
                         let body_h = self.body_height(ed_sz);
                         let max_x = self.max_scroll_x(ed_sz);
                         let on_hbar = self.hscroll_layout(ed_sz).is_some_and(|(hr, ..)| row == hr);
-                        if let Some(doc) = self.cur_mut() {
-                            if mods.shift || on_hbar {
-                                doc.scroll_by(0, 4, body_h, max_x);
-                            } else {
-                                doc.scroll_by(1, 0, body_h, max_x);
+                        if let Some(d_idx) = self.top_doc_idx() {
+                            if let Some(doc) = self.docs.get_mut(d_idx) {
+                                if mods.shift || on_hbar {
+                                    doc.scroll_by(0, 4, body_h, max_x);
+                                } else {
+                                    doc.scroll_by(1, 0, body_h, max_x);
+                                }
                             }
                         }
                     }
@@ -5229,10 +7373,19 @@ impl EditorApp {
                             self.tab_scroll = self.tab_scroll.saturating_sub(1);
                             return (true, true);
                         }
+                        if let Some((d_idx, _, doc_h)) = bot_doc_region(row) {
+                            let max_x = self.doc_max_scroll_x(d_idx, sz.cols);
+                            if let Some(doc) = self.docs.get_mut(d_idx) {
+                                doc.scroll_by(0, -4, doc_h, max_x);
+                            }
+                            return (true, true);
+                        }
                         let body_h = self.body_height(ed_sz);
                         let max_x = self.max_scroll_x(ed_sz);
-                        if let Some(doc) = self.cur_mut() {
-                            doc.scroll_by(0, -4, body_h, max_x);
+                        if let Some(d_idx) = self.top_doc_idx() {
+                            if let Some(doc) = self.docs.get_mut(d_idx) {
+                                doc.scroll_by(0, -4, body_h, max_x);
+                            }
                         }
                     }
                     MouseKind::ScrollRight => {
@@ -5243,29 +7396,45 @@ impl EditorApp {
                             }
                             return (true, true);
                         }
+                        if let Some((d_idx, _, doc_h)) = bot_doc_region(row) {
+                            let max_x = self.doc_max_scroll_x(d_idx, sz.cols);
+                            if let Some(doc) = self.docs.get_mut(d_idx) {
+                                doc.scroll_by(0, 4, doc_h, max_x);
+                            }
+                            return (true, true);
+                        }
                         let body_h = self.body_height(ed_sz);
                         let max_x = self.max_scroll_x(ed_sz);
-                        if let Some(doc) = self.cur_mut() {
-                            doc.scroll_by(0, 4, body_h, max_x);
+                        if let Some(d_idx) = self.top_doc_idx() {
+                            if let Some(doc) = self.docs.get_mut(d_idx) {
+                                doc.scroll_by(0, 4, body_h, max_x);
+                            }
                         }
                     }
                     MouseKind::Down(MouseBtn::Middle) => {
-                        if row == 0 {
-                            if let Some(hit) = self
-                                .hits
-                                .iter()
-                                .find(|h| h.row == 0 && col >= h.x0 && col < h.x1)
-                                .cloned()
-                            {
-                                match hit.action {
-                                    TabHit::SelectTab(i) | TabHit::CloseTab(i) => self.close_tab(i),
-                                    TabHit::TermSelect(id) | TabHit::TermClose(id) => {
-                                        self.close_term_tab(id);
-                                    }
-                                    _ => {}
+                        if let Some(hit) = self
+                            .hits
+                            .iter()
+                            .find(|h| h.row == row && col >= h.x0 && col < h.x1)
+                            .cloned()
+                        {
+                            match hit.action {
+                                TabHit::SelectDoc(id) | TabHit::CloseDoc(id) => {
+                                    self.close_doc_by_id(id);
+                                    return (true, true);
                                 }
+                                TabHit::TermSelect(id) | TabHit::TermClose(id) => {
+                                    self.close_term_tab(id);
+                                    return (true, true);
+                                }
+                                TabHit::SplitSelect(item) | TabHit::SplitCloseTab(item) => {
+                                    self.close_unified_tab(item);
+                                    return (true, true);
+                                }
+                                _ => {}
                             }
-                        } else if let Some((tid, tr, _, _)) = term_region(row) {
+                        }
+                        if let Some((tid, tr, _, _)) = term_region(row) {
                             if let Some(tm) = self.term_by_id_mut(tid) {
                                 if tm.vt.mouse_mode != 0 && !mods.shift {
                                     if let Some(seq) = encode_mouse_sgr(kind, col, tr, mods) {
@@ -5276,6 +7445,28 @@ impl EditorApp {
                         }
                     }
                     MouseKind::Down(MouseBtn::Right) => {
+                        // Right-clicking any tab on Row 0 or the bottom divider starts single-tab Move Mode!
+                        if row == 0 {
+                            if let Some(&(_, _, item)) = self
+                                .top_tab_slots
+                                .iter()
+                                .find(|&&(x0, x1, _)| col >= x0 && col < x1)
+                            {
+                                self.enter_move_mode(MoveBarOrigin::Top, false, Some(item));
+                                return (true, true);
+                            }
+                        } else if let Some((div_row, _, _)) = split_info {
+                            if row == div_row {
+                                if let Some(&(_, _, item)) = self
+                                    .bot_tab_slots
+                                    .iter()
+                                    .find(|&&(x0, x1, _)| col >= x0 && col < x1)
+                                {
+                                    self.enter_move_mode(MoveBarOrigin::Bottom, false, Some(item));
+                                    return (true, true);
+                                }
+                            }
+                        }
                         if let Some((tid, tr, _, _)) = term_region(row) {
                             if let Some(tm) = self.term_by_id_mut(tid) {
                                 if tm.vt.mouse_mode != 0 && !mods.shift {
@@ -5286,9 +7477,17 @@ impl EditorApp {
                             }
                             return (true, true);
                         }
+                        if let Some((d_idx, btop, _)) = bot_doc_region(row) {
+                            self.split_focus_term = true;
+                            self.sync_active_doc();
+                            self.click_body_pos_in(d_idx, btop, true, row, col);
+                            self.goto_definition();
+                            return (true, true);
+                        }
                         let body_end = 1 + self.body_height(ed_sz);
                         if !top_term && row >= 1 && row < body_end {
                             self.split_focus_term = false;
+                            self.sync_active_doc();
                             self.click_body_pos(row, col);
                             self.goto_definition();
                         }
@@ -5337,20 +7536,43 @@ impl EditorApp {
                                 }
                                 return (true, true);
                             }
+                            // Arm intra-pane tab drag when pressing on a tab label (not its `×` close button!)
+                            let drag_arm = match &hit.action {
+                                TabHit::SelectDoc(id) => Some((UnifiedTab::Doc(*id), DragSourceBar::Top)),
+                                TabHit::TermSelect(id) => Some((UnifiedTab::Term(*id), DragSourceBar::Top)),
+                                TabHit::SplitSelect(item) => Some((*item, DragSourceBar::Bottom)),
+                                _ => None,
+                            };
                             self.run_hit(hit.action, sz);
+                            if let Some((item, source_bar)) = drag_arm {
+                                self.tab_drag = Some(TabDrag {
+                                    item,
+                                    source_bar,
+                                    start_row: row,
+                                    start_col: col,
+                                    cur_row: row,
+                                    cur_col: col,
+                                    active: false,
+                                });
+                            }
                             return (true, true);
                         }
-                        // Dragging the bottom split terminal divider bar smoothly resizes the panel!
+                        if self.incoming_offer.is_some() {
+                            return (true, false);
+                        }
+                        // Dragging the bottom split divider bar smoothly resizes the panel!
                         if let Some((div_row, _, _)) = split_info {
                             if row == div_row {
                                 self.dragging_split_divider = true;
                                 self.split_focus_term = true;
+                                self.sync_active_doc();
                                 return (true, true);
                             }
                         }
                         // Click inside embedded terminal body (TOP pane OR BOTTOM split)
                         if let Some((tid, tr, th, is_bot)) = term_region(row) {
                             self.split_focus_term = is_bot;
+                            self.sync_active_doc();
                             if col + 1 >= sz.cols {
                                 if let Some(tm) = self.term_by_id_mut(tid) {
                                     let sb = tm.vt.max_scroll();
@@ -5398,13 +7620,65 @@ impl EditorApp {
                             }
                             return (true, true);
                         }
+                        // Click inside a FILE docked in the bottom split!
+                        if let Some((d_idx, btop, doc_h)) = bot_doc_region(row) {
+                            self.split_focus_term = true;
+                            self.sync_active_doc();
+                            if col + 1 >= sz.cols {
+                                self.jump_doc_scrollbar(d_idx, row, btop, doc_h);
+                                self.dragging_bot_scrollbar = true;
+                                return (true, true);
+                            }
+                            if self.docs[d_idx].mode == DocMode::MarkdownPreview {
+                                self.docs[d_idx].mode = DocMode::Edit;
+                            }
+                            if self.docs[d_idx].mode == DocMode::Edit {
+                                let now = Instant::now();
+                                let clicks = if self.last_click.0 == row
+                                    && self.last_click.1 == col
+                                    && now.duration_since(self.last_click.2) < Duration::from_millis(400)
+                                {
+                                    (self.last_click.3 + 1).min(3)
+                                } else {
+                                    1
+                                };
+                                self.last_click = (row, col, now, clicks);
+                                self.click_body_pos_in(d_idx, btop, true, row, col);
+                                if mods.ctrl || mods.cmd || mods.alt {
+                                    self.goto_definition();
+                                } else if clicks == 2 {
+                                    let r = self.docs[d_idx].row;
+                                    let c = self.docs[d_idx].col;
+                                    self.docs[d_idx].select_word_at(r, c);
+                                } else if clicks == 3 {
+                                    let r = self.docs[d_idx].row;
+                                    let len = self.docs[d_idx].line_len_chars(r);
+                                    self.docs[d_idx].anchor = Some((r, 0));
+                                    self.docs[d_idx].col = len;
+                                } else {
+                                    self.dragging = true;
+                                    self.dragging_in_bottom = true;
+                                }
+                            }
+                            return (true, true);
+                        }
+                        if let Some((_, btop, bh)) = split_info {
+                            if row >= btop && row < btop + bh {
+                                self.split_focus_term = true;
+                                self.sync_active_doc();
+                                return (true, true);
+                            }
+                        }
                         if top_term {
-                            return (true, false);
+                            self.split_focus_term = false;
+                            self.sync_active_doc();
+                            return (true, true);
                         }
                         self.split_focus_term = false;
+                        self.sync_active_doc();
                         // Click on bottom horizontal scrollbar (arrows or track)
                         if let Some((hrow, left_x, track_x0, track_x1, _, max_x)) = self.hscroll_layout(ed_sz) {
-                            if row == hrow && !self.docs.is_empty() {
+                            if row == hrow && self.top_doc_idx().is_some() {
                                 let has_arrows = track_x0 > left_x;
                                 if has_arrows && col <= left_x {
                                     if let Some(doc) = self.cur_mut() {
@@ -5426,78 +7700,115 @@ impl EditorApp {
                             }
                         }
                         let body_end = 1 + self.body_height(ed_sz);
-                        if row >= 1 && row < body_end && !self.docs.is_empty() {
-                            // Click on right-edge scrollbar jumps directly to that spot in the file
-                            if col + 1 >= sz.cols {
-                                self.jump_scrollbar(row, ed_sz);
-                                self.dragging_scrollbar = true;
-                                return (true, true);
-                            }
-                            if self.docs[self.active].mode == DocMode::MarkdownPreview {
-                                self.docs[self.active].mode = DocMode::Edit;
-                            }
-                            if self.docs[self.active].mode == DocMode::Edit {
-                                // Clicking a git gutter mark (`▎` / `▁`) opens inline Hunk Peek + Revert!
-                                let gw = Self::gutter_width(&self.docs[self.active]);
-                                if col < gw {
-                                    let clicked_line = if self.settings.soft_wrap {
-                                        self.wrap_rows
-                                            .get(row.saturating_sub(1))
-                                            .map(|(l, _)| *l)
-                                    } else {
-                                        Some(self.docs[self.active].scroll_y + row - 1)
-                                    };
-                                    if let Some(line_idx) = clicked_line {
-                                        let has_diag = self.docs[self.active]
-                                            .diagnostics
-                                            .iter()
-                                            .any(|d| d.line == line_idx);
-                                        if has_diag && col <= 1 {
-                                            if self.open_diag_peek_for_line(line_idx) {
-                                                return (true, true);
+                        if row >= 1 && row < body_end {
+                            if let Some(d_idx) = self.top_doc_idx() {
+                                // Click on right-edge scrollbar jumps directly to that spot in the file
+                                if col + 1 >= sz.cols {
+                                    self.jump_scrollbar(row, ed_sz);
+                                    self.dragging_scrollbar = true;
+                                    return (true, true);
+                                }
+                                if self.docs[d_idx].mode == DocMode::MarkdownPreview {
+                                    self.docs[d_idx].mode = DocMode::Edit;
+                                }
+                                if self.docs[d_idx].mode == DocMode::Edit {
+                                    // Clicking a git gutter mark (`▎` / `▁`) opens inline Hunk Peek + Revert!
+                                    let gw = Self::gutter_width(&self.docs[d_idx]);
+                                    if col < gw {
+                                        let clicked_line = if self.settings.soft_wrap {
+                                            self.wrap_rows
+                                                .get(row.saturating_sub(1))
+                                                .map(|(l, _)| *l)
+                                        } else {
+                                            Some(self.docs[d_idx].scroll_y + row - 1)
+                                        };
+                                        if let Some(line_idx) = clicked_line {
+                                            let has_diag = self.docs[d_idx]
+                                                .diagnostics
+                                                .iter()
+                                                .any(|d| d.line == line_idx);
+                                            if has_diag && col <= 1 {
+                                                if self.open_diag_peek_for_line(line_idx) {
+                                                    return (true, true);
+                                                }
                                             }
-                                        }
-                                        if self.docs[self.active].gutter_marks.contains_key(&line_idx) {
-                                            if self.open_hunk_peek(line_idx) {
-                                                return (true, true);
+                                            if self.docs[d_idx].gutter_marks.contains_key(&line_idx) {
+                                                if self.open_hunk_peek(line_idx) {
+                                                    return (true, true);
+                                                }
                                             }
-                                        }
-                                        if has_diag {
-                                            if self.open_diag_peek_for_line(line_idx) {
-                                                return (true, true);
+                                            if has_diag {
+                                                if self.open_diag_peek_for_line(line_idx) {
+                                                    return (true, true);
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                let now = Instant::now();
-                                let clicks = if self.last_click.0 == row
-                                    && self.last_click.1 == col
-                                    && now.duration_since(self.last_click.2) < Duration::from_millis(400)
-                                {
-                                    (self.last_click.3 + 1).min(3)
-                                } else {
-                                    1
-                                };
-                                self.last_click = (row, col, now, clicks);
-                                self.click_body_pos(row, col);
-                                if mods.ctrl || mods.cmd || mods.alt {
-                                    self.goto_definition();
-                                } else if clicks == 2 {
-                                    let r = self.docs[self.active].row;
-                                    let c = self.docs[self.active].col;
-                                    self.docs[self.active].select_word_at(r, c);
-                                } else if clicks == 3 {
-                                    let r = self.docs[self.active].row;
-                                    let len = self.docs[self.active].line_len_chars(r);
-                                    self.docs[self.active].anchor = Some((r, 0));
-                                    self.docs[self.active].col = len;
-                                } else {
-                                    self.dragging = true;
+                                    let now = Instant::now();
+                                    let clicks = if self.last_click.0 == row
+                                        && self.last_click.1 == col
+                                        && now.duration_since(self.last_click.2) < Duration::from_millis(400)
+                                    {
+                                        (self.last_click.3 + 1).min(3)
+                                    } else {
+                                        1
+                                    };
+                                    self.last_click = (row, col, now, clicks);
+                                    self.click_body_pos(row, col);
+                                    if mods.ctrl || mods.cmd || mods.alt {
+                                        self.goto_definition();
+                                    } else if clicks == 2 {
+                                        let r = self.docs[d_idx].row;
+                                        let c = self.docs[d_idx].col;
+                                        self.docs[d_idx].select_word_at(r, c);
+                                    } else if clicks == 3 {
+                                        let r = self.docs[d_idx].row;
+                                        let len = self.docs[d_idx].line_len_chars(r);
+                                        self.docs[d_idx].anchor = Some((r, 0));
+                                        self.docs[d_idx].col = len;
+                                    } else {
+                                        self.dragging = true;
+                                        self.dragging_in_bottom = false;
+                                    }
                                 }
                             }
                         }
                     }
                     MouseKind::Drag(MouseBtn::Left) => {
+                        // Intra-pane tab drag: live-reorder along the same bar OR show dock/promote/split cue!
+                        if let Some(mut drag) = self.tab_drag.clone() {
+                            drag.cur_row = row;
+                            drag.cur_col = col;
+                            if !drag.active
+                                && (col.abs_diff(drag.start_col) >= 2
+                                    || row.abs_diff(drag.start_row) >= 1)
+                            {
+                                drag.active = true;
+                            }
+                            if drag.active && row == drag.start_row {
+                                let slots = match drag.source_bar {
+                                    DragSourceBar::Top => &self.top_tab_slots,
+                                    DragSourceBar::Bottom => &self.bot_tab_slots,
+                                };
+                                if let Some(&(_, _, target_item)) =
+                                    slots.iter().find(|&&(x0, x1, _)| col >= x0 && col < x1)
+                                {
+                                    if target_item != drag.item {
+                                        let list = match drag.source_bar {
+                                            DragSourceBar::Top => &self.tab_order,
+                                            DragSourceBar::Bottom => &self.bot_tabs,
+                                        };
+                                        if let Some(target_idx) =
+                                            list.iter().position(|t| *t == target_item)
+                                        {
+                                            self.reorder_tab(drag.source_bar, drag.item, target_idx);
+                                        }
+                                    }
+                                }
+                            }
+                            self.tab_drag = Some(drag);
+                            return (true, true);
+                        }
                         if self.dragging_split_divider && sz.rows >= 8 {
                             let new_term_rows = sz.rows.saturating_sub(row + 1).max(3);
                             let frac = (new_term_rows as f32 / sz.rows as f32).clamp(0.15, 0.78);
@@ -5506,7 +7817,7 @@ impl EditorApp {
                             return (true, true);
                         }
                         if self.dragging_term_scrollbar {
-                            if let Some(tid) = self.focused_term_id().or(self.split_term_id) {
+                            if let Some(tid) = self.focused_term_id().or_else(|| self.bot_term_id()) {
                                 let (ttop, th) = if self.split_focus_term {
                                     split_info
                                         .map(|(_, tt, h)| (tt, h))
@@ -5525,7 +7836,7 @@ impl EditorApp {
                             }
                             return (true, true);
                         }
-                        if let Some(tid) = self.focused_term_id().or(self.split_term_id) {
+                        if let Some(tid) = self.focused_term_id().or_else(|| self.bot_term_id()) {
                             let (ttop, th) = if self.split_focus_term {
                                 split_info
                                     .map(|(_, tt, h)| (tt, h))
@@ -5559,34 +7870,96 @@ impl EditorApp {
                                 return (true, true);
                             }
                         }
-                        if self.dragging_hscrollbar && !self.docs.is_empty() {
+                        if self.dragging_bot_scrollbar {
+                            if let Some((_, btop, bh)) = split_info {
+                                if let Some(d_idx) = self.bot_doc_idx() {
+                                    let doc_h = if bh >= 2 { bh - 1 } else { bh };
+                                    self.jump_doc_scrollbar(d_idx, row, btop, doc_h);
+                                }
+                            }
+                            return (true, true);
+                        }
+                        if self.dragging_hscrollbar && self.top_doc_idx().is_some() {
                             self.jump_hscrollbar(col, ed_sz);
                             return (true, true);
                         }
-                        if self.dragging_scrollbar && !self.docs.is_empty() {
+                        if self.dragging_scrollbar && self.top_doc_idx().is_some() {
                             self.jump_scrollbar(row, ed_sz);
                             return (true, true);
                         }
+                        if self.dragging && self.dragging_in_bottom {
+                            if let Some((d_idx, btop, _)) = bot_doc_region(row) {
+                                if let Some((tr, tc)) =
+                                    self.screen_to_doc_pos_in(d_idx, btop, true, row, col)
+                                {
+                                    let doc = &mut self.docs[d_idx];
+                                    if doc.mode == DocMode::Edit {
+                                        doc.move_to(tr, tc, true);
+                                    }
+                                }
+                            }
+                            return (true, true);
+                        }
                         let body_end = 1 + self.body_height(ed_sz);
-                        if self.dragging && !top_term && row >= 1 && row < body_end && !self.docs.is_empty() {
-                            let target = self.screen_to_doc_pos(row, col);
-                            if let Some((target_r, target_c)) = target {
-                                let doc = &mut self.docs[self.active];
-                                if doc.mode == DocMode::Edit {
-                                    doc.move_to(target_r, target_c, true);
+                        if self.dragging && !self.dragging_in_bottom && !top_term && row >= 1 && row < body_end {
+                            if let Some(d_idx) = self.top_doc_idx() {
+                                if let Some((target_r, target_c)) =
+                                    self.screen_to_doc_pos_in(d_idx, 1, false, row, col)
+                                {
+                                    let doc = &mut self.docs[d_idx];
+                                    if doc.mode == DocMode::Edit {
+                                        doc.move_to(target_r, target_c, true);
+                                    }
                                 }
                             }
                         }
                     }
                     MouseKind::Up(MouseBtn::Left) => {
-                        let was_hdrag = self.dragging_hscrollbar || self.dragging_split_divider;
+                        if let Some(drag) = self.tab_drag.take() {
+                            let hint = if drag.active {
+                                let mut tmp = drag.clone();
+                                tmp.cur_row = row;
+                                tmp.cur_col = col;
+                                self.tab_drag = Some(tmp);
+                                let h = self.intra_drop_hint(sz);
+                                self.tab_drag = None;
+                                h
+                            } else {
+                                None
+                            };
+                            match hint {
+                                Some(IntraDropHint::DockBottom) => {
+                                    self.dock_tab_bottom(drag.item, sz);
+                                }
+                                Some(IntraDropHint::PromoteTop) => {
+                                    self.promote_tab_top(drag.item, sz);
+                                }
+                                Some(IntraDropHint::SplitLeft) => {
+                                    self.pop_out_item(drag.item, "horizontal", "before");
+                                }
+                                Some(IntraDropHint::SplitRight) => {
+                                    self.pop_out_item(drag.item, "horizontal", "after");
+                                }
+                                None => {
+                                    if drag.active {
+                                        self.screen.invalidate();
+                                    }
+                                }
+                            }
+                            return (true, drag.active);
+                        }
+                        let was_hdrag = self.dragging_hscrollbar
+                            || self.dragging_split_divider
+                            || self.dragging_bot_scrollbar;
                         self.dragging = false;
+                        self.dragging_in_bottom = false;
                         self.dragging_scrollbar = false;
+                        self.dragging_bot_scrollbar = false;
                         self.dragging_hscrollbar = false;
                         self.dragging_split_divider = false;
                         self.dragging_term_scrollbar = false;
                         let mut copied_msg = false;
-                        if let Some(tid) = self.focused_term_id().or(self.split_term_id) {
+                        if let Some(tid) = self.focused_term_id().or_else(|| self.bot_term_id()) {
                             let (ttop, th) = if let Some((_, tt, h)) = split_info {
                                 (tt, h)
                             } else {
@@ -5631,14 +8004,37 @@ impl EditorApp {
         (true, true)
     }
 
-    fn jump_scrollbar(&mut self, row: usize, sz: TermSize) {
-        let body_h = self.body_height(sz).max(1);
-        let frac = row.saturating_sub(1).min(body_h.saturating_sub(1)) as f64
+    fn doc_max_scroll_x(&self, doc_idx: usize, cols: usize) -> usize {
+        let Some(doc) = self.docs.get(doc_idx) else {
+            return 0;
+        };
+        if (doc.mode == DocMode::Edit && self.settings.soft_wrap)
+            || (doc.mode != DocMode::Edit && doc.mode != DocMode::Diff)
+        {
+            return 0;
+        }
+        let gw = if doc.mode == DocMode::Edit {
+            Self::gutter_width(doc)
+        } else {
+            1
+        };
+        let text_w = cols.saturating_sub(gw + 1).max(1);
+        doc.content_max_width()
+            .saturating_sub(text_w.saturating_sub(4).max(1))
+    }
+
+    fn jump_doc_scrollbar(&mut self, doc_idx: usize, row: usize, start_row: usize, body_h: usize) {
+        let body_h = body_h.max(1);
+        let frac = row
+            .saturating_sub(start_row)
+            .min(body_h.saturating_sub(1)) as f64
             / body_h.saturating_sub(1).max(1) as f64;
-        if let Some(doc) = self.cur_mut() {
+        if let Some(doc) = self.docs.get_mut(doc_idx) {
             doc.follow_cursor = false;
             let max_y = match doc.mode {
-                DocMode::Edit => doc.line_count().saturating_sub(body_h.min(doc.line_count()).saturating_sub(3).max(1)),
+                DocMode::Edit => doc
+                    .line_count()
+                    .saturating_sub(body_h.min(doc.line_count()).saturating_sub(3).max(1)),
                 DocMode::Diff => doc.diff_lines.len().saturating_sub(body_h),
                 DocMode::MarkdownPreview => doc
                     .md_cache
@@ -5651,6 +8047,13 @@ impl EditorApp {
         }
     }
 
+    fn jump_scrollbar(&mut self, row: usize, sz: TermSize) {
+        if let Some(d_idx) = self.top_doc_idx() {
+            let body_h = self.body_height(sz);
+            self.jump_doc_scrollbar(d_idx, row, 1, body_h);
+        }
+    }
+
     fn jump_hscrollbar(&mut self, col: usize, sz: TermSize) {
         let Some((_, _, track_x0, track_x1, _, max_x)) = self.hscroll_layout(sz) else {
             return;
@@ -5658,51 +8061,71 @@ impl EditorApp {
         let track_len = track_x1.saturating_sub(track_x0).max(1);
         let pos = col.saturating_sub(track_x0).min(track_len.saturating_sub(1));
         let frac = pos as f64 / track_len.saturating_sub(1).max(1) as f64;
-        if let Some(doc) = self.cur_mut() {
-            doc.follow_cursor = false;
-            doc.scroll_x = (frac * max_x as f64).round() as usize;
+        if let Some(d_idx) = self.top_doc_idx() {
+            if let Some(doc) = self.docs.get_mut(d_idx) {
+                doc.follow_cursor = false;
+                doc.scroll_x = (frac * max_x as f64).round() as usize;
+            }
         }
     }
 
-    fn screen_to_doc_pos(&self, row: usize, col: usize) -> Option<(usize, usize)> {
-        let doc = self.cur()?;
+    fn screen_to_doc_pos_in(
+        &self,
+        doc_idx: usize,
+        start_row: usize,
+        is_bottom: bool,
+        row: usize,
+        col: usize,
+    ) -> Option<(usize, usize)> {
+        let doc = self.docs.get(doc_idx)?;
         if doc.mode != DocMode::Edit {
             return None;
         }
         let gw = Self::gutter_width(doc);
+        let rel_row = row.saturating_sub(start_row);
         if self.settings.soft_wrap {
-            let &(line_idx, c_start) = self.wrap_rows.get(row.saturating_sub(1))?;
+            let wrows = if is_bottom {
+                &self.wrap_rows_bot
+            } else {
+                &self.wrap_rows
+            };
+            let &(line_idx, c_start) = wrows.get(rel_row)?;
             let target_r = line_idx.min(doc.line_count().saturating_sub(1));
             let target_c = c_start + col.saturating_sub(gw);
             Some((target_r, target_c))
         } else {
-            let target_r = (doc.scroll_y + row - 1).min(doc.line_count().saturating_sub(1));
+            let target_r = (doc.scroll_y + rel_row).min(doc.line_count().saturating_sub(1));
             let target_c = doc.scroll_x + col.saturating_sub(gw);
             Some((target_r, target_c))
         }
     }
 
-    fn click_body_pos(&mut self, row: usize, col: usize) {
-        if let Some((target_r, target_c)) = self.screen_to_doc_pos(row, col) {
-            if let Some(doc) = self.cur_mut() {
+    fn click_body_pos_in(
+        &mut self,
+        doc_idx: usize,
+        start_row: usize,
+        is_bottom: bool,
+        row: usize,
+        col: usize,
+    ) {
+        if let Some((target_r, target_c)) =
+            self.screen_to_doc_pos_in(doc_idx, start_row, is_bottom, row, col)
+        {
+            if let Some(doc) = self.docs.get_mut(doc_idx) {
                 doc.move_to(target_r, target_c, false);
             }
         }
     }
 
+    fn click_body_pos(&mut self, row: usize, col: usize) {
+        if let Some(d_idx) = self.top_doc_idx() {
+            self.click_body_pos_in(d_idx, 1, false, row, col);
+        }
+    }
+
     fn run_hit(&mut self, action: TabHit, sz: TermSize) {
         match action {
-            TabHit::SelectTab(i) => {
-                if i < self.docs.len() {
-                    self.active = i;
-                    self.active_term = None;
-                    self.split_focus_term = false;
-                    self.tab_follow_active = true;
-                    self.hunk_peek = None;
-                    self.info_peek = None;
-                    self.publish_active();
-                }
-            }
+            TabHit::SelectDoc(id) => self.select_top_doc(id),
             TabHit::TabScrollLeft => {
                 self.tab_follow_active = false;
                 self.tab_scroll = self.tab_scroll.saturating_sub(1);
@@ -5713,7 +8136,7 @@ impl EditorApp {
                     self.tab_scroll += 1;
                 }
             }
-            TabHit::CloseTab(i) => self.close_tab(i),
+            TabHit::CloseDoc(id) => self.close_doc_by_id(id),
             TabHit::ReopenTab => self.reopen_closed_tab(),
             TabHit::GoBack => self.go_back(),
             TabHit::ToggleWrap => {
@@ -5822,7 +8245,8 @@ impl EditorApp {
             TabHit::ToggleSidebar => self.spawn_cli(&["sidebar"]),
             TabHit::TermNew => self.spawn_term_tab_in(sz, false),
             TabHit::TermToggleSplit => self.toggle_split_term(sz),
-            TabHit::SplitTermSelect(id) => self.select_split_term_tab(id),
+            TabHit::SplitSelect(item) => self.select_split_tab(item),
+            TabHit::SplitCloseTab(item) => self.close_unified_tab(item),
             TabHit::SplitTermNew => self.spawn_term_tab_in(sz, true),
             TabHit::SplitGrow => {
                 self.split_term_frac = (self.split_term_frac + 0.10).min(0.78);
@@ -5834,16 +8258,112 @@ impl EditorApp {
                 self.sync_term_sizes(sz);
                 self.screen.invalidate();
             }
-            TabHit::SplitClose => {
-                self.split_term_open = false;
-                self.split_focus_term = false;
-                self.sync_term_sizes(sz);
+            TabHit::SplitClose => self.collapse_split(sz),
+            TabHit::ToggleMoveMode => {
+                if self
+                    .outgoing_move
+                    .as_ref()
+                    .is_some_and(|o| o.origin == MoveBarOrigin::Top)
+                {
+                    self.cancel_move_mode(true);
+                } else {
+                    self.cancel_move_mode(true);
+                    self.enter_move_mode(MoveBarOrigin::Top, true, None);
+                }
+            }
+            TabHit::ToggleBottomMoveMode => {
+                if self
+                    .outgoing_move
+                    .as_ref()
+                    .is_some_and(|o| o.origin == MoveBarOrigin::Bottom)
+                {
+                    self.cancel_move_mode(true);
+                } else {
+                    self.cancel_move_mode(true);
+                    self.enter_move_mode(MoveBarOrigin::Bottom, true, None);
+                }
+            }
+            TabHit::MoveScopeAll => {
+                if let Some(ref mut om) = self.outgoing_move {
+                    om.all_tabs = true;
+                    om.expires_at = Instant::now() + Duration::from_secs(20);
+                }
+                self.broadcast_move_offer();
                 self.screen.invalidate();
             }
+            TabHit::MoveScopeSingle => {
+                if let Some(ref mut om) = self.outgoing_move {
+                    om.all_tabs = false;
+                    om.expires_at = Instant::now() + Duration::from_secs(20);
+                }
+                self.broadcast_move_offer();
+                self.screen.invalidate();
+            }
+            TabHit::MoveCancel => self.cancel_move_mode(true),
+            TabHit::MoveSingleDock => {
+                if let Some(om) = self.outgoing_move.take() {
+                    if om.origin == MoveBarOrigin::Bottom && om.all_tabs {
+                        self.collapse_split(sz);
+                    } else if let Some(item) = om.single_item {
+                        if self.bot_tabs.contains(&item) {
+                            self.promote_tab_top(item, sz);
+                        } else {
+                            self.dock_tab_bottom(item, sz);
+                        }
+                    }
+                }
+            }
+            TabHit::MoveSingleSplitRight => {
+                if let Some(om) = self.outgoing_move.take() {
+                    if self.total_tab_count() == 0 {
+                        self.spawn_empty_split("horizontal", "after");
+                    } else {
+                        let items = self.outgoing_move_items(&om);
+                        self.pop_out_items(&items, "horizontal", "after");
+                    }
+                }
+            }
+            TabHit::MoveSingleSplitLeft => {
+                if let Some(om) = self.outgoing_move.take() {
+                    if self.total_tab_count() == 0 {
+                        self.spawn_empty_split("horizontal", "before");
+                    } else {
+                        let items = self.outgoing_move_items(&om);
+                        self.pop_out_items(&items, "horizontal", "before");
+                    }
+                }
+            }
+            TabHit::MoveSingleSplitBelow => {
+                if let Some(om) = self.outgoing_move.take() {
+                    if self.total_tab_count() == 0 {
+                        self.spawn_empty_split("vertical", "after");
+                    } else {
+                        let items = self.outgoing_move_items(&om);
+                        self.pop_out_items(&items, "vertical", "after");
+                    }
+                }
+            }
+            TabHit::MoveCloseEmptyPane => {
+                let has_siblings = self
+                    .outgoing_move
+                    .as_ref()
+                    .is_some_and(|o| !o.siblings.is_empty());
+                self.cancel_move_mode(true);
+                if self.total_tab_count() == 0 && has_siblings {
+                    self.should_quit = true;
+                }
+            }
+            TabHit::DropAccept(zone) => self.accept_incoming_drop(zone),
+            TabHit::DropPaneMove(dir) => self.handle_drop_pane_move(dir),
+            TabHit::DropCancel => self.cancel_move_mode(true),
         }
     }
 
     fn handle_key(&mut self, key: Key, mods: Modifiers, sz: TermSize) -> bool {
+        if key == Key::Esc && (self.outgoing_move.is_some() || self.incoming_offer.is_some()) {
+            self.cancel_move_mode(true);
+            return true;
+        }
         let primary = mods.cmd || mods.ctrl;
 
         // When keyboard focus is in an embedded integrated terminal tab (top OR bottom split),
@@ -6077,7 +8597,8 @@ impl EditorApp {
                     return true;
                 }
                 Key::Char('t') if !mods.shift => {
-                    self.spawn_term_tab(sz);
+                    let in_bottom = self.split_term_open && self.split_focus_term;
+                    self.spawn_term_tab_in(sz, in_bottom);
                     return true;
                 }
                 Key::Char('p') => {
@@ -6348,7 +8869,7 @@ pub fn run_editor(
         .unwrap_or_default();
     let sock_path = if !rex_block.is_empty() {
         let p = pane_socket(&rex_block);
-        let _ = spawn_socket_server(p.clone(), ipc_tx, Some(wake_wr.as_raw_fd()));
+        let _ = spawn_socket_server_with_fds(p.clone(), ipc_tx, Some(wake_wr.as_raw_fd()));
         Some(p)
     } else {
         None
@@ -6408,8 +8929,8 @@ pub fn run_editor(
             if chunk.is_empty() {
                 exited_terms.push(tid);
             } else {
-                let is_visible = app.active_term == Some(tid)
-                    || (app.split_term_open && app.split_term_id == Some(tid));
+                let is_visible = app.top_term_id() == Some(tid)
+                    || app.bot_term_id() == Some(tid);
                 if let Some(tm) = app.term_by_id_mut(tid) {
                     let prev_title = if !is_visible {
                         Some(tm.vt.title.clone())
@@ -6493,7 +9014,7 @@ pub fn run_editor(
                 }
             }
         }
-        while let Ok(msg) = app.ipc_rx.try_recv() {
+        while let Ok((msg, fds)) = app.ipc_rx.try_recv() {
             match msg {
                 IpcMsg::Open {
                     path,
@@ -6562,9 +9083,129 @@ pub fn run_editor(
                         dirty = true;
                     }
                 }
+                IpcMsg::MoveOffer {
+                    source_block,
+                    tab_count,
+                    single_label,
+                    all_tabs,
+                    whole_pane,
+                    term_count,
+                } => {
+                    if source_block != app.rex_block {
+                        app.outgoing_move = None;
+                        app.incoming_offer = Some(IncomingOffer {
+                            source_block,
+                            tab_count,
+                            single_label,
+                            all_tabs,
+                            whole_pane,
+                            term_count,
+                            expires_at: Instant::now() + Duration::from_secs(20),
+                        });
+                        app.screen.invalidate();
+                        dirty = true;
+                    }
+                }
+                IpcMsg::MoveCancel { source_block } => {
+                    if app
+                        .incoming_offer
+                        .as_ref()
+                        .is_some_and(|o| o.source_block == source_block)
+                    {
+                        app.incoming_offer = None;
+                        app.screen.invalidate();
+                        dirty = true;
+                    }
+                    if app.outgoing_move.is_some() && source_block == app.rex_block {
+                        app.outgoing_move = None;
+                        app.screen.invalidate();
+                        dirty = true;
+                    }
+                }
+                IpcMsg::MoveAccept { target_block, zone } => {
+                    app.handle_move_accept(target_block, zone);
+                    dirty = true;
+                }
+                IpcMsg::TransferTabs {
+                    source_block,
+                    zone,
+                    docs,
+                    terms,
+                    focus,
+                    close_source,
+                } => {
+                    app.incoming_offer = None;
+                    app.import_transferred_items(zone, docs, terms, fds, false, sz);
+                    if close_source && !source_block.is_empty() && source_block != app.rex_block {
+                        let sb = source_block.clone();
+                        thread::spawn(move || {
+                            let _ = send_msg(&pane_socket(&sb), &IpcMsg::ClosePane);
+                            thread::sleep(Duration::from_millis(80));
+                            close_block(&sb);
+                        });
+                    }
+                    if focus && !app.rex_block.is_empty() {
+                        let me = app.rex_block.clone();
+                        let wid = app.window_id.clone();
+                        thread::spawn(move || {
+                            if !wid.is_empty() {
+                                save_focused_editor(&wid, &me);
+                            }
+                            focus_block(&me);
+                        });
+                    }
+                    dirty = true;
+                }
+                IpcMsg::SmartMergeFromTarget {
+                    target_block,
+                    zone,
+                    docs,
+                    terms,
+                    active_doc_idx,
+                    active_term_idx,
+                } => {
+                    app.handle_smart_merge_from_target(
+                        target_block,
+                        zone,
+                        docs,
+                        terms,
+                        fds,
+                        active_doc_idx,
+                        active_term_idx,
+                        sz,
+                    );
+                    dirty = true;
+                }
+                IpcMsg::ClosePane => {
+                    app.should_quit = true;
+                }
                 IpcMsg::RefreshTerms => {}
                 _ => {}
             }
+        }
+
+        if app.should_quit {
+            break;
+        }
+
+        // Auto-expire stale cross-pane Move Mode / Drop Overlays so no pane can ever get stuck
+        let now_exp = Instant::now();
+        if app
+            .outgoing_move
+            .as_ref()
+            .is_some_and(|o| now_exp >= o.expires_at)
+        {
+            app.cancel_move_mode(true);
+            dirty = true;
+        }
+        if app
+            .incoming_offer
+            .as_ref()
+            .is_some_and(|o| now_exp >= o.expires_at)
+        {
+            app.incoming_offer = None;
+            app.screen.invalidate();
+            dirty = true;
         }
 
         // Autosave + debounced gutter diff + disk reload check
@@ -6770,7 +9411,7 @@ pub fn run_editor(
                         term.query_theme();
                     }
                     let (keep, changed) = app.handle_event(ev, sz);
-                    if !keep {
+                    if !keep || app.should_quit {
                         if let Some(p) = sock_path {
                             let _ = fs::remove_file(p);
                         }
@@ -6793,11 +9434,13 @@ pub fn run_editor(
                     };
                     let dy = if scroll_v < 0 { -mag } else { mag };
                     let dx = scroll_h * 4;
-                    if let Some(doc) = app.cur_mut() {
-                        let prev = (doc.scroll_y, doc.scroll_x);
-                        doc.scroll_by(dy, dx, body_h, max_x);
-                        if (doc.scroll_y, doc.scroll_x) != prev {
-                            dirty = true;
+                    if let Some(d_idx) = app.top_doc_idx() {
+                        if let Some(doc) = app.docs.get_mut(d_idx) {
+                            let prev = (doc.scroll_y, doc.scroll_x);
+                            doc.scroll_by(dy, dx, body_h, max_x);
+                            if (doc.scroll_y, doc.scroll_x) != prev {
+                                dirty = true;
+                            }
                         }
                     }
                 }
@@ -6944,7 +9587,7 @@ mod tests {
         assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
         let _wrd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
         let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(pfd[1]) });
-        let (_tx, rx) = mpsc::channel::<IpcMsg>();
+        let (_tx, rx) = mpsc::channel::<(IpcMsg, Vec<OwnedFd>)>();
         let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
         app.open_file(&f1, Some(30), Some(5), Some("edit"), None);
         app.cur_mut().unwrap().scroll_y = 22;
@@ -6995,7 +9638,7 @@ mod tests {
         assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
         let _wrd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
         let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(pfd[1]) });
-        let (_tx, rx) = mpsc::channel::<IpcMsg>();
+        let (_tx, rx) = mpsc::channel::<(IpcMsg, Vec<OwnedFd>)>();
         let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
         app.open_file(&f, Some(1), Some(1), Some("edit"), None);
 
@@ -7070,7 +9713,7 @@ mod tests {
         assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
         let wake_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
         let wake_wr = Arc::new(unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) });
-        let (_tx, rx) = mpsc::channel::<IpcMsg>();
+        let (_tx, rx) = mpsc::channel::<(IpcMsg, Vec<OwnedFd>)>();
         let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, Arc::clone(&wake_wr));
         let sz = TermSize {
             cols: 68,
@@ -7090,19 +9733,25 @@ mod tests {
         app.open_file(&files[3], None, None, Some("edit"), None);
         app.open_file(&files[4], None, None, Some("edit"), None);
 
+        let d0 = app.docs[0].id;
+        let d2 = app.docs[2].id;
+        let d3 = app.docs[3].id;
+        let d4 = app.docs[4].id;
         assert_eq!(app.docs.len(), 5);
         assert_eq!(app.tab_order.len(), 6);
         assert!(!app.has_top_term());
         assert_eq!(app.tab_order[3], UnifiedTab::Term(tid));
         assert_eq!(app.active_unified_index(), Some(5));
 
-        // Closing doc 1 cleanly shifts doc indices in `tab_order` while preserving terminal tab
+        // Closing doc 1 removes it cleanly using stable Doc IDs without shifting other IDs
         app.close_tab(1);
         assert_eq!(app.docs.len(), 4);
         assert_eq!(app.tab_order.len(), 5);
+        assert_eq!(app.tab_order[0], UnifiedTab::Doc(d0));
+        assert_eq!(app.tab_order[1], UnifiedTab::Doc(d2));
         assert_eq!(app.tab_order[2], UnifiedTab::Term(tid));
-        assert_eq!(app.tab_order[3], UnifiedTab::Doc(2));
-        assert_eq!(app.tab_order[4], UnifiedTab::Doc(3));
+        assert_eq!(app.tab_order[3], UnifiedTab::Doc(d3));
+        assert_eq!(app.tab_order[4], UnifiedTab::Doc(d4));
 
         // Switching to terminal tab & toggling split is instant in-memory
         app.select_term_tab(tid);
@@ -7113,6 +9762,8 @@ mod tests {
         assert!(app.split_term_open);
         assert!(app.split_layout(sz).is_some());
         assert!(!app.has_top_term());
+        assert_eq!(app.bot_tabs, vec![UnifiedTab::Term(tid)]);
+        assert!(!app.tab_order.contains(&UnifiedTab::Term(tid)));
 
         // Adding a new terminal from Row 0 (`in_bottom_split = false`) while split is open
         // opens it in the TOP pane while keeping the original terminal in the BOTTOM split!
@@ -7120,23 +9771,400 @@ mod tests {
         assert_eq!(app.terms.len(), 2);
         let tid2 = app.terms[1].id;
         assert!(app.split_term_open);
-        assert_eq!(app.split_term_id, Some(tid));
-        assert_eq!(app.active_term, Some(tid2));
+        assert_eq!(app.bot_term_id(), Some(tid));
+        assert_eq!(app.top_term_id(), Some(tid2));
         assert_eq!(app.focused_term_id(), Some(tid2));
 
         app.close_term_tab(tid2);
+        // Collapsing split merges docked terminal cleanly back into Row 0 (zero hidden state!)
         app.toggle_split_term(sz);
         assert!(!app.split_term_open);
-        assert!(!app.has_top_term());
+        assert!(app.bot_tabs.is_empty());
+        assert!(app.tab_order.contains(&UnifiedTab::Term(tid)));
 
-        // Closing terminal tab cleans up cleanly
+        // Tapping `⬓` again uses soft memory to snap the still-open terminal right back to bottom!
+        app.toggle_split_term(sz);
+        assert!(app.split_term_open);
+        assert_eq!(app.bot_tabs, vec![UnifiedTab::Term(tid)]);
+
+        // Closing terminal tab cleans up and auto-closes empty bottom split
         app.close_term_tab(tid);
         assert!(app.terms.is_empty());
+        assert!(!app.split_term_open);
         assert_eq!(app.tab_order.len(), 4);
 
         drop(app);
         drop(wake_wr);
         drop(wake_rd);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_general_bottom_split_files_and_terminals_with_soft_memory() {
+        let dir = std::env::temp_dir().join(format!("rexbench-gensplit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("top.py");
+        let f2 = dir.join("bottom.py");
+        fs::write(&f1, "x = 1\n").unwrap();
+        fs::write(&f2, "y = 2\n").unwrap();
+
+        let mut pfd = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        let _wrd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
+        let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(pfd[1]) });
+        let (_tx, rx) = mpsc::channel::<(IpcMsg, Vec<OwnedFd>)>();
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
+        let sz = TermSize { cols: 80, rows: 24, px_w: 640, px_h: 384 };
+
+        app.open_file(&f1, None, None, Some("edit"), None);
+        app.open_file(&f2, None, None, Some("edit"), None);
+        let id1 = app.docs[0].id;
+        let id2 = app.docs[1].id;
+
+        // Dock file 2 into bottom split alongside a live terminal
+        app.dock_tab_bottom(UnifiedTab::Doc(id2), sz);
+        assert!(app.split_term_open);
+        assert_eq!(app.top_doc_idx(), Some(0));
+        assert_eq!(app.bot_doc_idx(), Some(1));
+        assert_eq!(app.active, 1); // bottom focused -> active synced to bottom doc!
+        // Editing while bottom doc is focused edits bottom.py!
+        app.handle_key(Key::Char('#'), Modifiers::default(), sz);
+        assert!(app.docs[1].line_str(0).starts_with('#'));
+        assert_eq!(app.docs[0].line_str(0), "x = 1");
+
+        // Add a terminal in bottom split too -> both file and terminal coexist in bot_tabs!
+        app.spawn_term_tab_in(sz, true);
+        let tid = app.terms[0].id;
+        assert_eq!(app.bot_tabs, vec![UnifiedTab::Doc(id2), UnifiedTab::Term(tid)]);
+
+        // Collapse split -> BOTH bottom.py and terminal merge cleanly into Row 0 (zero hidden tabs!)
+        app.collapse_split(sz);
+        assert!(!app.split_term_open);
+        assert!(app.bot_tabs.is_empty());
+        assert_eq!(
+            app.tab_order,
+            vec![UnifiedTab::Doc(id1), UnifiedTab::Doc(id2), UnifiedTab::Term(tid)]
+        );
+
+        // Close the terminal from Row 0, then toggle `⬓` again -> soft memory restores ONLY bottom.py!
+        app.close_term_tab(tid);
+        app.toggle_split_term(sz);
+        assert!(app.split_term_open);
+        assert_eq!(app.bot_tabs, vec![UnifiedTab::Doc(id2)]);
+        assert_eq!(app.tab_order, vec![UnifiedTab::Doc(id1)]);
+
+        // Closing the last top tab auto-promotes bottom.py up and closes bottom split!
+        app.close_doc_by_id(id1);
+        assert!(!app.split_term_open);
+        assert!(app.bot_tabs.is_empty());
+        assert_eq!(app.tab_order, vec![UnifiedTab::Doc(id2)]);
+        assert_eq!(app.top_doc_idx(), Some(0));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tab_drag_reorder_and_dock_promote() {
+        let dir = std::env::temp_dir().join(format!("rexbench-drag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("a.rs");
+        let f2 = dir.join("b.rs");
+        fs::write(&f1, "fn a() {}\n").unwrap();
+        fs::write(&f2, "fn b() {}\n").unwrap();
+
+        let mut pfd = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        let _wrd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
+        let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(pfd[1]) });
+        let (_tx, rx) = mpsc::channel::<(IpcMsg, Vec<OwnedFd>)>();
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
+        let sz = TermSize { cols: 80, rows: 24, px_w: 640, px_h: 384 };
+
+        app.open_file(&f1, None, None, Some("edit"), None);
+        app.open_file(&f2, None, None, Some("edit"), None);
+        let id1 = app.docs[0].id;
+        let id2 = app.docs[1].id;
+        assert_eq!(app.tab_order, vec![UnifiedTab::Doc(id1), UnifiedTab::Doc(id2)]);
+
+        // Reorder tabs via `reorder_tab`
+        app.reorder_tab(DragSourceBar::Top, UnifiedTab::Doc(id2), 0);
+        assert_eq!(app.tab_order, vec![UnifiedTab::Doc(id2), UnifiedTab::Doc(id1)]);
+
+        // Simulate dragging b.rs from Row 0 downward into bottom zone -> docks in bottom split!
+        app.tab_drag = Some(TabDrag {
+            item: UnifiedTab::Doc(id2),
+            source_bar: DragSourceBar::Top,
+            start_row: 0,
+            start_col: 10,
+            cur_row: 0,
+            cur_col: 10,
+            active: false,
+        });
+        app.handle_event(
+            Event::Mouse {
+                kind: MouseKind::Drag(MouseBtn::Left),
+                col: 20,
+                row: 18,
+                mods: Modifiers::default(),
+            },
+            sz,
+        );
+        assert_eq!(app.intra_drop_hint(sz), Some(IntraDropHint::DockBottom));
+        app.handle_event(
+            Event::Mouse {
+                kind: MouseKind::Up(MouseBtn::Left),
+                col: 20,
+                row: 18,
+                mods: Modifiers::default(),
+            },
+            sz,
+        );
+        assert!(app.split_term_open);
+        assert_eq!(app.bot_tabs, vec![UnifiedTab::Doc(id2)]);
+        assert_eq!(app.tab_order, vec![UnifiedTab::Doc(id1)]);
+
+        // Simulate dragging b.rs from bottom divider upward -> promotes back to Row 0!
+        let (div_row, _, _) = app.split_layout(sz).unwrap();
+        app.tab_drag = Some(TabDrag {
+            item: UnifiedTab::Doc(id2),
+            source_bar: DragSourceBar::Bottom,
+            start_row: div_row,
+            start_col: 15,
+            cur_row: div_row,
+            cur_col: 15,
+            active: false,
+        });
+        app.handle_event(
+            Event::Mouse {
+                kind: MouseKind::Drag(MouseBtn::Left),
+                col: 20,
+                row: 2,
+                mods: Modifiers::default(),
+            },
+            sz,
+        );
+        assert_eq!(app.intra_drop_hint(sz), Some(IntraDropHint::PromoteTop));
+        app.handle_event(
+            Event::Mouse {
+                kind: MouseKind::Up(MouseBtn::Left),
+                col: 20,
+                row: 2,
+                mods: Modifiers::default(),
+            },
+            sz,
+        );
+        assert!(!app.split_term_open);
+        assert!(app.bot_tabs.is_empty());
+        assert_eq!(app.tab_order, vec![UnifiedTab::Doc(id1), UnifiedTab::Doc(id2)]);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cross_pane_transfer_and_smart_survivor_merge() {
+        let dir = std::env::temp_dir().join(format!("rexbench-xfer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("alpha.py");
+        let f2 = dir.join("beta.py");
+        fs::write(&f1, "print('alpha')\n").unwrap();
+        fs::write(&f2, "print('beta')\n").unwrap();
+
+        let sz = TermSize { cols: 80, rows: 24, px_w: 640, px_h: 384 };
+        let make_app = |root: &Path| {
+            let mut pfd = [0i32; 2];
+            assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+            let wrd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
+            let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(pfd[1]) });
+            let (_tx, rx) = mpsc::channel::<(IpcMsg, Vec<OwnedFd>)>();
+            let app = EditorApp::new(root.to_path_buf(), Vec::new(), rx, Arc::clone(&wwr));
+            (app, wrd, wwr)
+        };
+
+        // Left pane = 2 Python files (with unsaved edit!), 0 terminals
+        // Right pane = 2 live bash terminals, 0 files
+        let (mut left, _lrd, _lwr) = make_app(&dir);
+        let (mut right, _rrd, _rwr) = make_app(&dir);
+        left.open_file(&f1, None, None, Some("edit"), None);
+        left.open_file(&f2, None, None, Some("edit"), None);
+        left.docs[1].insert_str("# unsaved ");
+        assert!(left.docs[1].dirty);
+
+        right.spawn_term_tab(sz);
+        right.spawn_term_tab(sz);
+        assert_eq!(right.terms.len(), 2);
+        let right_tids: Vec<u64> = right.terms.iter().map(|t| t.id).collect();
+
+        // Smart Survivor: Left packs its files and sends `SmartMergeFromTarget` into Right
+        // with `DropZone::BottomSplit` -> Right keeps its 2 live PTYs untouched in bot_tabs,
+        // and places Left's 2 Python files (including unsaved edit!) in top_tabs!
+        let left_items = left.all_items_ordered();
+        let active_doc = left.top_doc_idx();
+        let (docs, terms, fds) = left.extract_items_for_transfer(&left_items);
+        right.handle_smart_merge_from_target(
+            "left-blk".into(),
+            DropZone::BottomSplit,
+            docs,
+            terms,
+            fds,
+            active_doc,
+            None,
+            sz,
+        );
+
+        assert!(right.split_term_open);
+        assert_eq!(right.docs.len(), 2);
+        assert_eq!(right.tab_order.len(), 2);
+        assert_eq!(right.bot_tabs.len(), 2);
+        // Right's original live PTYs stayed in-process with identical IDs!
+        assert_eq!(
+            right.bot_tabs,
+            vec![UnifiedTab::Term(right_tids[0]), UnifiedTab::Term(right_tids[1])]
+        );
+        // Unsaved edit in beta.py survived intact!
+        let beta = right.docs.iter().find(|d| d.path.ends_with("beta.py")).unwrap();
+        assert!(beta.dirty);
+        assert!(beta.line_str(0).starts_with("# unsaved "));
+        // Top active tab preserved beta.py!
+        assert_eq!(right.top_active, Some(UnifiedTab::Doc(beta.id)));
+
+        // Also verify direct PTY transfer (`extract_items_for_transfer` -> `import_transferred_items`)
+        // moving a single live terminal tab into a fresh pane!
+        let (mut third, _trd, _twr) = make_app(&dir);
+        let one_term = UnifiedTab::Term(right_tids[0]);
+        let (tdocs, tterms, tfds) = right.extract_items_for_transfer(&[one_term]);
+        assert_eq!(tterms.len(), 1);
+        assert_eq!(tfds.len(), 1);
+        assert_eq!(right.terms.len(), 1);
+        third.import_transferred_items(DropZone::TopTabs, tdocs, tterms, tfds, false, sz);
+        assert_eq!(third.terms.len(), 1);
+        assert!(third.has_top_term());
+
+        drop(third);
+        drop(right);
+        drop(left);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bottom_divider_move_mode_targets_bottom_group_and_single_tab() {
+        let dir = std::env::temp_dir().join(format!("rexbench-botmove-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("top.py");
+        fs::write(&f1, "x = 1\n").unwrap();
+
+        let mut pfd = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        let _wrd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
+        let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(pfd[1]) });
+        let (_tx, rx) = mpsc::channel::<(IpcMsg, Vec<OwnedFd>)>();
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
+        let sz = TermSize { cols: 80, rows: 24, px_w: 640, px_h: 384 };
+
+        app.open_file(&f1, None, None, Some("edit"), None);
+        app.spawn_term_tab_in(sz, true);
+        app.spawn_term_tab_in(sz, true);
+        let t1 = app.terms[0].id;
+        let t2 = app.terms[1].id;
+        // Focus top file, then tap bottom-divider `⇄`: must still target the bottom group!
+        app.split_focus_term = false;
+        app.run_hit(TabHit::ToggleBottomMoveMode, sz);
+        let om = app.outgoing_move.as_ref().expect("bottom move mode active");
+        assert_eq!(om.origin, MoveBarOrigin::Bottom);
+        assert!(om.all_tabs);
+        assert_eq!(
+            app.outgoing_move_items(om),
+            vec![UnifiedTab::Term(t1), UnifiedTab::Term(t2)]
+        );
+
+        // Switching scope to Single targets only the active bottom tab (t2), leaving t1 docked
+        app.run_hit(TabHit::MoveScopeSingle, sz);
+        let om2 = app.outgoing_move.as_ref().unwrap();
+        assert!(!om2.all_tabs);
+        assert_eq!(app.outgoing_move_items(om2), vec![UnifiedTab::Term(t2)]);
+
+        // Promoting Single moves only t2 to top, keeping t1 in bottom split
+        app.run_hit(TabHit::MoveSingleDock, sz);
+        assert!(app.split_term_open);
+        assert_eq!(app.bot_tabs, vec![UnifiedTab::Term(t1)]);
+        assert!(app.tab_order.contains(&UnifiedTab::Term(t2)));
+
+        // Re-dock t2, trigger bottom `⇄` (All Bottom), and click `▲ Top` -> promotes whole group!
+        app.dock_tab_bottom(UnifiedTab::Term(t2), sz);
+        app.run_hit(TabHit::ToggleBottomMoveMode, sz);
+        app.run_hit(TabHit::MoveSingleDock, sz);
+        assert!(!app.split_term_open);
+        assert!(app.bot_tabs.is_empty());
+        assert_eq!(app.tab_order.len(), 3);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_empty_pane_move_mode_tiling_and_close() {
+        let dir = std::env::temp_dir().join(format!("rexbench-emptytile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut pfd = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        let _wrd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
+        let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(pfd[1]) });
+        let (_tx, rx) = mpsc::channel::<(IpcMsg, Vec<OwnedFd>)>();
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
+        let sz = TermSize { cols: 80, rows: 24, px_w: 640, px_h: 384 };
+
+        // Empty pane can still enter Move Mode (1-pane tiling split controls)
+        assert_eq!(app.total_tab_count(), 0);
+        app.run_hit(TabHit::ToggleMoveMode, sz);
+        let om = app.outgoing_move.as_ref().expect("empty pane enters move mode");
+        assert_eq!(om.origin, MoveBarOrigin::Top);
+        assert!(om.single_item.is_none());
+
+        // With no siblings, MoveCloseEmptyPane must NOT close the last pane
+        app.run_hit(TabHit::MoveCloseEmptyPane, sz);
+        assert!(!app.should_quit);
+
+        // With a sibling pane, MoveCloseEmptyPane cleanly closes the empty secondary pane
+        app.outgoing_move = Some(OutgoingMove {
+            origin: MoveBarOrigin::Top,
+            all_tabs: true,
+            single_item: None,
+            siblings: vec!["other-blk".into()],
+            expires_at: Instant::now() + Duration::from_secs(20),
+        });
+        app.run_hit(TabHit::MoveCloseEmptyPane, sz);
+        assert!(app.should_quit);
+
+        // Sibling receiving an empty-pane MoveOffer (tab_count == 0) renders 5 spatial tiling zones!
+        app.should_quit = false;
+        app.incoming_offer = Some(IncomingOffer {
+            source_block: "empty-blk".into(),
+            tab_count: 0,
+            single_label: String::new(),
+            all_tabs: true,
+            whole_pane: true,
+            term_count: 0,
+            expires_at: Instant::now() + Duration::from_secs(20),
+        });
+        let mut rows_out = Vec::new();
+        let t = app.theme.clone();
+        app.hits.clear();
+        app.draw_incoming_drop_overlay(&mut rows_out, 80, 24, &t);
+        assert!(app.hits.iter().any(|h| h.action == TabHit::DropPaneMove("above")));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::DropPaneMove("below")));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::DropPaneMove("left")));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::DropPaneMove("right")));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::DropPaneMove("swap")));
+        assert!(!app.hits.iter().any(|h| matches!(h.action, TabHit::DropAccept(_))));
+
+        drop(app);
         let _ = fs::remove_dir_all(&dir);
     }
 }

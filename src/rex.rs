@@ -127,13 +127,44 @@ fn run_rex_json(args: &[&str], stdin_data: Option<&str>) -> Option<Value> {
 }
 
 pub fn whoami() -> Option<WhoAmI> {
-    let v = run_rex_json(&["whoami", "--json"], None)?;
-    let session_id = v.get("session_id")?.as_str()?.to_string();
-    let window_id = v.get("window_id")?.as_str()?.to_string();
-    let block_id = v.get("block_id")?.as_str()?.to_string();
-    if session_id.is_empty() || window_id.is_empty() {
+    if let Some(v) = run_rex_json(&["whoami", "--json"], None) {
+        let session_id = v
+            .get("session_id")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let window_id = v
+            .get("window_id")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let block_id = v
+            .get("block_id")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !session_id.is_empty() && !window_id.is_empty() {
+            return Some(WhoAmI {
+                session_id,
+                window_id,
+                block_id,
+            });
+        }
+    }
+    // Fallback for migrated embedded shells whose original `$REX_BLOCK` was closed after a
+    // cross-pane merge: recover the live Rex tab from `REX_SESSION` + `REXBENCH_WINDOW`.
+    let session_id = std::env::var("REX_SESSION").ok().filter(|s| !s.is_empty())?;
+    let window_id = std::env::var("REXBENCH_WINDOW").ok().filter(|s| !s.is_empty())?;
+    let view = session_view(&session_id)?;
+    if !window_exists(&view, &window_id) {
         return None;
     }
+    let blocks = window_blocks(&view, &window_id);
+    let block_id = blocks
+        .iter()
+        .find(|b| b.label == LABEL_EDITOR && b.placement == "placed")
+        .or_else(|| blocks.iter().find(|b| b.placement == "placed"))
+        .map(|b| b.block_id.clone())?;
     Some(WhoAmI {
         session_id,
         window_id,
@@ -257,6 +288,98 @@ pub fn rename_block(block_id: &str, label: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+/// Move a visible Rex block next to `anchor_id` (`direction`: "left" | "right" | "above" | "below").
+pub fn move_block(
+    session_id: &str,
+    block_id: &str,
+    direction: &str,
+    anchor_id: &str,
+    ratio_pct: Option<u32>,
+) -> bool {
+    let mut cmd = rex_cmd();
+    cmd.args(["move", block_id, direction, anchor_id, "-s", session_id]);
+    if let Some(pct) = ratio_pct {
+        cmd.args(["--ratio", &pct.clamp(10, 90).to_string()]);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Swap the layout positions of two visible Rex blocks in the same session.
+pub fn swap_blocks(session_id: &str, block_a: &str, block_b: &str) -> bool {
+    rex_cmd()
+        .args(["swap", block_a, block_b, "-s", session_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// List every OTHER placed `rb-editor` block ID in `window_id`.
+pub fn sibling_editors(session_id: &str, window_id: &str, self_block: &str) -> Vec<String> {
+    let Some(view) = session_view(session_id) else {
+        return Vec::new();
+    };
+    window_blocks(&view, window_id)
+        .into_iter()
+        .filter(|b| {
+            b.label == LABEL_EDITOR
+                && b.placement == "placed"
+                && b.block_id != self_block
+        })
+        .map(|b| b.block_id)
+        .collect()
+}
+
+/// Returns `true` if `block_a` and `block_b` are direct sibling leaves of the same tiled split.
+pub fn are_direct_siblings(view: &Value, window_id: &str, block_a: &str, block_b: &str) -> bool {
+    let Some(win) = view
+        .get("windows")
+        .and_then(|w| w.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|w| w.get("window_id").and_then(|s| s.as_str()) == Some(window_id))
+        })
+    else {
+        return false;
+    };
+    let Some(layout) = win
+        .get("layers")
+        .and_then(|l| l.as_array())
+        .and_then(|arr| arr.iter().find(|l| l.get("kind").and_then(|s| s.as_str()) == Some("tiled")))
+        .and_then(|l| l.get("layout"))
+    else {
+        return false;
+    };
+
+    fn walk(n: &Value, a: &str, b: &str) -> bool {
+        let Some(s) = n.get("split") else {
+            return false;
+        };
+        let before_id = s
+            .get("before")
+            .and_then(|x| x.get("block_id"))
+            .and_then(|x| x.as_str());
+        let after_id = s
+            .get("after")
+            .and_then(|x| x.get("block_id"))
+            .and_then(|x| x.as_str());
+        if (before_id == Some(a) && after_id == Some(b))
+            || (before_id == Some(b) && after_id == Some(a))
+        {
+            return true;
+        }
+        s.get("before").is_some_and(|x| walk(x, a, b))
+            || s.get("after").is_some_and(|x| walk(x, a, b))
+    }
+
+    walk(layout, block_a, block_b)
 }
 
 /// Create a new Rex tab running `cmd` with `label`. Returns `(window_id, block_id)`.

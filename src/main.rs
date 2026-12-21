@@ -923,7 +923,10 @@ fn cmd_live(args: &[String]) {
 }
 
 fn cmd_whereami() -> i32 {
-    if std::env::var("REX_BLOCK").unwrap_or_default().is_empty() {
+    let has_rex_env = !std::env::var("REX_BLOCK").unwrap_or_default().is_empty()
+        || (!std::env::var("REX_SESSION").unwrap_or_default().is_empty()
+            && !std::env::var("REXBENCH_WINDOW").unwrap_or_default().is_empty());
+    if !has_rex_env {
         println!("Not inside Rexbench: this terminal is not a Rex pane.");
         return 1;
     }

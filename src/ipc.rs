@@ -5,6 +5,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,39 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropZone {
+    TopTabs,
+    BottomSplit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferDocPayload {
+    pub path: String,
+    pub text: String,
+    pub dirty: bool,
+    pub read_only: bool,
+    pub row: usize,
+    pub col: usize,
+    pub scroll_y: usize,
+    pub scroll_x: usize,
+    pub mode: String, // "edit" | "diff" | "preview" | "image" | "binary"
+    #[serde(default)]
+    pub diff_base: Option<String>,
+    #[serde(default)]
+    pub crlf: bool,
+    #[serde(default)]
+    pub final_nl: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferTermPayload {
+    pub label: String,
+    pub child_pid: i32,
+    pub snapshot: crate::vterm::VTermSnapshot,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -80,6 +114,52 @@ pub enum IpcMsg {
     ToggleSplitTerm,
     /// Notify editor pane whether the left sidebar is currently collapsed.
     SetSidebarCollapsed { collapsed: bool },
+    /// Broadcast by a source `rb-editor` pane to light up drop zones on sibling `rb-editor` panes.
+    MoveOffer {
+        source_block: String,
+        tab_count: usize,
+        single_label: String,
+        all_tabs: bool,
+        #[serde(default = "default_true")]
+        whole_pane: bool,
+        term_count: usize,
+    },
+    /// Clear active cross-pane drop zones / cancel pending move.
+    MoveCancel { source_block: String },
+    /// Sent by a target `rb-editor` pane back to the source when user clicks a drop zone.
+    MoveAccept {
+        target_block: String,
+        zone: DropZone,
+    },
+    /// Transfer file tabs and live embedded terminals (PTY FDs via `SCM_RIGHTS`) into this pane.
+    TransferTabs {
+        source_block: String,
+        zone: DropZone,
+        #[serde(default)]
+        docs: Vec<TransferDocPayload>,
+        #[serde(default)]
+        terms: Vec<TransferTermPayload>,
+        #[serde(default)]
+        focus: bool,
+        #[serde(default)]
+        close_source: bool,
+    },
+    /// Smart-survivor reverse merge: target sends its own tabs into source (which keeps its live
+    /// terminals in place so `$REX_BLOCK` stays live) and then closes target.
+    SmartMergeFromTarget {
+        target_block: String,
+        zone: DropZone,
+        #[serde(default)]
+        docs: Vec<TransferDocPayload>,
+        #[serde(default)]
+        terms: Vec<TransferTermPayload>,
+        #[serde(default)]
+        active_doc_idx: Option<usize>,
+        #[serde(default)]
+        active_term_idx: Option<usize>,
+    },
+    /// Ask this `rb-editor` pane to exit cleanly after all its tabs have been safely transferred.
+    ClosePane,
     /// Refresh integrated terminal tabs (legacy no-op for compatibility).
     RefreshTerms,
     /// Lightweight liveness check.
@@ -321,6 +401,8 @@ pub fn save_settings(s: &Settings) {
 }
 
 const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
+const MAX_IPC_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SCM_FDS: usize = 32;
 
 /// Start listening on a pane's Unix socket in a background thread.
 /// Writes a single byte to `wake_fd` (if >= 0) whenever a message arrives so `poll()` wakes immediately.
@@ -356,6 +438,131 @@ pub fn spawn_socket_server(path: PathBuf, tx: Sender<IpcMsg>, wake_fd: Option<i3
     Ok(())
 }
 
+/// Cross-platform `SCM_RIGHTS` socket server supporting both plain JSON IPC messages and
+/// large transfer payloads carrying live PTY file descriptors (Linux & macOS).
+pub fn spawn_socket_server_with_fds(
+    path: PathBuf,
+    tx: Sender<(IpcMsg, Vec<OwnedFd>)>,
+    wake_fd: Option<i32>,
+) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent);
+    }
+    let _ = fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)?;
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf: Vec<u8> = Vec::new();
+            let mut fds: Vec<OwnedFd> = Vec::new();
+            let raw = stream.as_raw_fd();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match recv_with_fds(raw, &mut chunk, &mut fds) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if buf.len().saturating_add(n) > MAX_IPC_TRANSFER_BYTES {
+                            buf.clear();
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        // Fast path: deliver as soon as we see a complete newline-terminated line
+                        // when no more bytes are expected on single-message connections.
+                        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                            let line_bytes: Vec<u8> = buf.drain(..=nl).collect();
+                            if let Ok(line_str) = std::str::from_utf8(&line_bytes) {
+                                if let Ok(msg) = serde_json::from_str::<IpcMsg>(line_str.trim()) {
+                                    let msg_fds = std::mem::take(&mut fds);
+                                    if tx.send((msg, msg_fds)).is_err() {
+                                        return;
+                                    }
+                                    if let Some(fd) = wake_fd {
+                                        unsafe {
+                                            let b = 1u8;
+                                            libc::write(fd, &b as *const u8 as *const libc::c_void, 1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if !buf.is_empty() {
+                if let Ok(line_str) = std::str::from_utf8(&buf) {
+                    if let Ok(msg) = serde_json::from_str::<IpcMsg>(line_str.trim()) {
+                        let msg_fds = std::mem::take(&mut fds);
+                        if tx.send((msg, msg_fds)).is_err() {
+                            return;
+                        }
+                        if let Some(fd) = wake_fd {
+                            unsafe {
+                                let b = 1u8;
+                                libc::write(fd, &b as *const u8 as *const libc::c_void, 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+fn recv_with_fds(sock: RawFd, buf: &mut [u8], fds_out: &mut Vec<OwnedFd>) -> io::Result<usize> {
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: buf.len(),
+    };
+    let cmsg_cap = unsafe { libc::CMSG_SPACE((MAX_SCM_FDS * std::mem::size_of::<RawFd>()) as u32) } as usize;
+    let mut cmsg_buf = vec![0u8; cmsg_cap.max(64)];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cmsg_buf.len() as _;
+
+    let n = unsafe { libc::recvmsg(sock, &mut msg, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data = libc::CMSG_DATA(cmsg);
+                let hdr_len = libc::CMSG_LEN(0) as usize;
+                let total_len = (*cmsg).cmsg_len as usize;
+                if total_len > hdr_len {
+                    let count = (total_len - hdr_len) / std::mem::size_of::<RawFd>();
+                    for i in 0..count {
+                        let mut fd: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(
+                            data.add(i * std::mem::size_of::<RawFd>()),
+                            &mut fd as *mut RawFd as *mut u8,
+                            std::mem::size_of::<RawFd>(),
+                        );
+                        if fd >= 0 {
+                            let flags = libc::fcntl(fd, libc::F_GETFD);
+                            if flags >= 0 {
+                                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                            }
+                            fds_out.push(OwnedFd::from_raw_fd(fd));
+                        }
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    Ok(n as usize)
+}
+
 /// Send one JSON IPC message to a pane socket.
 pub fn send_msg(path: &Path, msg: &IpcMsg) -> bool {
     let Ok(mut stream) = UnixStream::connect(path) else {
@@ -367,6 +574,84 @@ pub fn send_msg(path: &Path, msg: &IpcMsg) -> bool {
     };
     line.push('\n');
     stream.write_all(line.as_bytes()).is_ok()
+}
+
+/// Send one JSON IPC message along with optional Unix file descriptors (`SCM_RIGHTS`).
+pub fn send_msg_with_fds(path: &Path, msg: &IpcMsg, fds: &[RawFd]) -> bool {
+    if fds.is_empty() {
+        return send_msg(path, msg);
+    }
+    if fds.len() > MAX_SCM_FDS {
+        return false;
+    }
+    let Ok(mut stream) = UnixStream::connect(path) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let Ok(mut line) = serde_json::to_string(msg) else {
+        return false;
+    };
+    line.push('\n');
+    let bytes = line.as_bytes();
+    let first_len = bytes.len().min(4096);
+
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: first_len,
+    };
+    let fd_bytes = fds.len() * std::mem::size_of::<RawFd>();
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fd_bytes as u32) } as usize;
+    let mut cmsg_buf = vec![0u8; cmsg_space];
+
+    let mut msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
+    msghdr.msg_iov = &mut iov;
+    msghdr.msg_iovlen = 1;
+    msghdr.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    msghdr.msg_controllen = cmsg_space as _;
+
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msghdr);
+        if cmsg.is_null() {
+            return false;
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes as u32) as _;
+        let data = libc::CMSG_DATA(cmsg);
+        std::ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, data, fd_bytes);
+    }
+
+    #[cfg(target_os = "linux")]
+    let send_flags = libc::MSG_NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let send_flags = 0;
+
+    let sent = loop {
+        let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msghdr, send_flags) };
+        if n < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        break n as usize;
+    };
+    if sent < bytes.len() && stream.write_all(&bytes[sent..]).is_err() {
+        return false;
+    }
+    true
+}
+
+/// Retry sending an IPC message with FDs up to `timeout` (useful right after spawning a split pane).
+pub fn send_msg_with_fds_wait(path: &Path, msg: &IpcMsg, fds: &[RawFd], timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !send_msg_with_fds(path, msg, fds) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(60));
+    }
+    true
 }
 
 /// Retry sending an IPC message up to `timeout` (useful right after spawning a pane).
@@ -441,5 +726,67 @@ mod tests {
         let json = serde_json::to_string(&IpcMsg::SetSidebarCollapsed { collapsed: true }).unwrap();
         let parsed: IpcMsg = serde_json::from_str(&json).unwrap();
         assert!(matches!(parsed, IpcMsg::SetSidebarCollapsed { collapsed: true }));
+    }
+
+    #[test]
+    fn test_unix_socket_fd_passing_roundtrip() {
+        let sock = std::env::temp_dir().join(format!("rexbench-fd-test-{}.sock", std::process::id()));
+        let (tx, rx) = mpsc::channel();
+        spawn_socket_server_with_fds(sock.clone(), tx, None).unwrap();
+
+        // Create a real OS pipe and pass its read end over the Unix socket via SCM_RIGHTS
+        let mut p = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        let rd = unsafe { OwnedFd::from_raw_fd(p[0]) };
+        let wr = unsafe { OwnedFd::from_raw_fd(p[1]) };
+        let payload = b"SCM_RIGHTS_OK";
+        assert_eq!(
+            unsafe {
+                libc::write(
+                    wr.as_raw_fd(),
+                    payload.as_ptr() as *const libc::c_void,
+                    payload.len(),
+                )
+            },
+            payload.len() as isize
+        );
+
+        let ok = send_msg_with_fds_wait(
+            &sock,
+            &IpcMsg::TransferTabs {
+                source_block: "blk-src".into(),
+                zone: DropZone::BottomSplit,
+                docs: Vec::new(),
+                terms: Vec::new(),
+                focus: true,
+                close_source: false,
+            },
+            &[rd.as_raw_fd()],
+            Duration::from_secs(2),
+        );
+        assert!(ok);
+        drop(rd);
+        drop(wr);
+
+        let (msg, mut fds) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            msg,
+            IpcMsg::TransferTabs {
+                zone: DropZone::BottomSplit,
+                ..
+            }
+        ));
+        assert_eq!(fds.len(), 1);
+        let recv_fd = fds.pop().unwrap();
+        let mut out = [0u8; 32];
+        let n = unsafe {
+            libc::read(
+                recv_fd.as_raw_fd(),
+                out.as_mut_ptr() as *mut libc::c_void,
+                out.len(),
+            )
+        };
+        assert_eq!(&out[..n as usize], payload);
+        let _ = fs::remove_file(&sock);
     }
 }
