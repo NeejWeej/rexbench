@@ -134,6 +134,7 @@ enum BtnAction {
     NewMenu,
     History,
     Terminal,
+    Settings,
     Help,
     // Inline sidebar Find & Search actions
     FindBox,
@@ -203,6 +204,7 @@ impl BtnAction {
             Self::NewMenu => "Create file/folder, rename, or delete (right-click item, or a/A/R/D)",
             Self::History => "Restore earlier saved versions of current file",
             Self::Terminal => "Open a new integrated terminal tab (Ctrl+T in editor)",
+            Self::Settings => "Open Rexbench Settings tab (editor & workspace preferences)",
             Self::Help => "Show mouse & keyboard cheat sheet (?)",
             Self::CtxDiff => "Open git diff for selected file",
             Self::CtxNewFile => "Create a new file in this folder (a)",
@@ -1431,6 +1433,11 @@ impl Sidebar {
                     self.set_msg(e);
                 }
             }
+            BtnAction::Settings => {
+                if let Err(e) = self.send_to_editor(IpcMsg::OpenSettings, true) {
+                    self.set_msg(e);
+                }
+            }
             BtnAction::Help => self.spawn_cli(&["help"]),
             BtnAction::TrustWorkspace => {
                 self.settings.trust_workspace(&self.root);
@@ -2103,6 +2110,7 @@ impl Sidebar {
                         ("+ New", BtnAction::NewMenu, false, false),
                         ("Hist", BtnAction::History, false, false),
                         (shell_label, BtnAction::Terminal, false, self.missing_term),
+                        ("⚙", BtnAction::Settings, false, false),
                         ("Help", BtnAction::Help, false, false),
                     ]
                 } else {
@@ -2110,6 +2118,7 @@ impl Sidebar {
                         ("+ New", BtnAction::NewMenu, false, false),
                         ("History", BtnAction::History, false, false),
                         (shell_label, BtnAction::Terminal, false, self.missing_term),
+                        ("⚙", BtnAction::Settings, false, false),
                         ("Help", BtnAction::Help, false, false),
                     ]
                 };
@@ -2279,6 +2288,7 @@ impl Sidebar {
                         ("+ New", BtnAction::NewMenu, false, false),
                         ("Hist", BtnAction::History, false, false),
                         (shell_label, BtnAction::Terminal, false, self.missing_term),
+                        ("⚙", BtnAction::Settings, false, false),
                         ("Help", BtnAction::Help, false, false),
                     ]
                 } else {
@@ -2286,6 +2296,7 @@ impl Sidebar {
                         ("+ New", BtnAction::NewMenu, false, false),
                         ("History", BtnAction::History, false, false),
                         (shell_label, BtnAction::Terminal, false, self.missing_term),
+                        ("⚙", BtnAction::Settings, false, false),
                         ("Help", BtnAction::Help, false, false),
                     ]
                 };
@@ -2552,6 +2563,7 @@ impl Sidebar {
                         ("+ New", BtnAction::NewMenu, false, false),
                         ("Hist", BtnAction::History, false, false),
                         (shell_label, BtnAction::Terminal, false, self.missing_term),
+                        ("⚙", BtnAction::Settings, false, false),
                         ("Help", BtnAction::Help, false, false),
                     ]
                 } else {
@@ -2559,6 +2571,7 @@ impl Sidebar {
                         ("+ New", BtnAction::NewMenu, false, false),
                         ("History", BtnAction::History, false, false),
                         (shell_label, BtnAction::Terminal, false, self.missing_term),
+                        ("⚙", BtnAction::Settings, false, false),
                         ("Help", BtnAction::Help, false, false),
                     ]
                 };
@@ -2949,6 +2962,7 @@ impl Sidebar {
                     ("+ New", BtnAction::NewMenu, self.file_op.is_some(), false),
                     ("Hist", BtnAction::History, false, false),
                     (shell_label, BtnAction::Terminal, false, self.missing_term),
+                    ("⚙", BtnAction::Settings, false, false),
                     ("Help", BtnAction::Help, false, false),
                 ]
             } else {
@@ -2956,6 +2970,7 @@ impl Sidebar {
                     ("+ New", BtnAction::NewMenu, self.file_op.is_some(), false),
                     ("History", BtnAction::History, false, false),
                     (shell_label, BtnAction::Terminal, false, self.missing_term),
+                    ("⚙", BtnAction::Settings, false, false),
                     ("Help", BtnAction::Help, false, false),
                 ]
             };
@@ -3058,6 +3073,7 @@ impl Sidebar {
                 self.theme = Theme::from_terminal(None, None, Some(light));
                 self.screen.invalidate();
             }
+            Event::ModifierKey { .. } | Event::Focus(_) => return (true, false),
             Event::Mouse { kind, col, row, mods } => {
                 if matches!(kind, MouseKind::Move) {
                     let prev_row = self.hover_row;
@@ -3877,6 +3893,14 @@ pub fn run_sidebar(
                 }
                 IpcMsg::TrustWorkspace { .. } => {
                     sb.settings = load_settings();
+                    dirty = true;
+                }
+                IpcMsg::SettingsChanged => {
+                    let prev_ignored = sb.settings.show_ignored;
+                    sb.settings = load_settings();
+                    if sb.settings.show_ignored != prev_ignored {
+                        sb.rebuild_rows();
+                    }
                     dirty = true;
                 }
                 IpcMsg::Refresh => {

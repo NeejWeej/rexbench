@@ -9,9 +9,11 @@ mod history;
 mod image;
 mod inspect;
 mod ipc;
+mod keymap;
 mod liveserver;
 mod lsp;
 mod markdown;
+mod math;
 mod mermaid;
 mod modals;
 mod rex;
@@ -1414,6 +1416,20 @@ fn cmd_editor_ipc(msg: IpcMsg) {
     }
 }
 
+fn cmd_settings() {
+    let Some(who) = whoami() else {
+        return;
+    };
+    let ed = target_editor(&who.session_id, &who.window_id, &who.block_id).or_else(|| {
+        let root = resolve_root(&who.window_id).unwrap_or_else(|| PathBuf::from("."));
+        ensure_layout(&who.session_id, &who.window_id, &who.block_id, &root, false)
+    });
+    if let Some(ed) = ed {
+        let _ = send_msg_wait(&pane_socket(&ed), &IpcMsg::OpenSettings, Duration::from_secs(2));
+        focus_block(&ed);
+    }
+}
+
 fn parse_file_spec(spec: &str, root: &Path) -> (PathBuf, Option<usize>, Option<usize>) {
     if Path::new(spec).exists() {
         return (PathBuf::from(spec), None, None);
@@ -1467,6 +1483,7 @@ fn main() {
         "git" => cmd_modal(LABEL_GIT, [0.04, 0.04, 0.92, 0.90], true, "_git", &[]),
         "compare" => cmd_compare(),
         "history" => cmd_history(),
+        "settings" => cmd_settings(),
         "help" => cmd_modal(LABEL_HELP, [0.14, 0.08, 0.72, 0.82], true, "_help", &[]),
         "split" => cmd_split(args.get(1).map(|s| s.as_str())),
         "sidebar" => cmd_sidebar(&args[1..]),

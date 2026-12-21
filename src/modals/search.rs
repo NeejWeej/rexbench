@@ -454,6 +454,9 @@ pub fn run_search(root: PathBuf, initial_query: String) -> std::io::Result<()> {
                     screen.invalidate();
                     term.query_theme();
                 }
+                Event::ModifierKey { .. } | Event::Focus(_) => {
+                    dirty = false;
+                }
                 Event::Mouse { kind, col, row, mods } => {
                     hover = Some((row, col));
                     match kind {

@@ -41,7 +41,10 @@ const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(15);
 const RELOAD_ENDPOINT: &str = "/__rexbench_reload";
 const VIEW_ENDPOINT: &str = "/__rexbench_view";
 const DIFF_ENDPOINT: &str = "/__rexbench_diff";
+const MD_ENDPOINT: &str = "/__rexbench_md";
+const MAX_MD_RENDER_BYTES: u64 = 2 * 1024 * 1024;
 const VIEWER_CSP: &str = "Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'\r\n";
+const MD_CSP: &str = "Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; img-src 'self' https:; style-src 'unsafe-inline' https://cdn.jsdelivr.net; script-src 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self' https://cdn.jsdelivr.net; connect-src 'self'\r\n";
 const SVG_CSP: &str = "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox\r\n";
 
 const RELOAD_SCRIPT: &str = concat!(
@@ -351,9 +354,20 @@ impl LiveServer {
 
     /// Build the best preview URL for `path`:
     /// - HTML opens directly at `/<rel>` (with live-reload injected).
+    /// - Markdown opens in `/__rexbench_md?path=<rel>` (with KaTeX math & live-reload).
     /// - GIFs, images, SVGs, and videos open in `/__rexbench_view?path=<rel>` (with zoom/bg/live-reload).
     pub fn url_for_preview(&self, path: &Path) -> Option<String> {
-        if Self::is_media(path) {
+        if Self::is_markdown(path) {
+            let encoded = self.encoded_rel_path(path)?;
+            let rel = encoded.trim_start_matches('/');
+            if rel.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "http://127.0.0.1:{}{MD_ENDPOINT}?path={rel}",
+                self.port
+            ))
+        } else if Self::is_media(path) {
             let encoded = self.encoded_rel_path(path)?;
             let rel = encoded.trim_start_matches('/');
             if rel.is_empty() {
@@ -390,6 +404,17 @@ impl LiveServer {
         format!("http://127.0.0.1:{}/", self.port)
     }
 
+    /// Check if `path` is a Markdown document viewable via `/__rexbench_md`.
+    pub fn is_markdown(path: &Path) -> bool {
+        matches!(
+            path.extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref(),
+            Some("md" | "markdown" | "mdx" | "mkd")
+        )
+    }
+
     /// Check if `path` is a browser-viewable media asset (GIF, PNG, JPG, WebP, AVIF, SVG, BMP, ICO, MP4, WebM).
     pub fn is_media(path: &Path) -> bool {
         matches!(
@@ -401,7 +426,7 @@ impl LiveServer {
         )
     }
 
-    /// Check if `path` is a previewable web document or media asset (`.html`, `.htm`, `.svg`, `.gif`, images, video).
+    /// Check if `path` is a previewable web document, Markdown doc, or media asset.
     pub fn is_previewable(path: &Path) -> bool {
         matches!(
             path.extension()
@@ -409,7 +434,8 @@ impl LiveServer {
                 .map(|s| s.to_ascii_lowercase())
                 .as_deref(),
             Some("html" | "htm")
-        ) || Self::is_media(path)
+        ) || Self::is_markdown(path)
+            || Self::is_media(path)
     }
 }
 
@@ -619,6 +645,98 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) {
             rev.as_bytes(),
             is_head,
             false,
+        );
+        return;
+    }
+
+    // Built-in live-reloading Markdown + KaTeX browser viewer.
+    if raw_path == MD_ENDPOINT {
+        let Some(raw_rel) = query_param(raw_query, "path") else {
+            let _ = write_error(&mut stream, 400, "Bad Request", is_head);
+            return;
+        };
+        let req_path = format!("/{}", raw_rel.trim_start_matches('/'));
+        let resolved = match resolve_safe_path(&state.root, &req_path) {
+            Ok(p) => p,
+            Err(PathErr::BadRequest) => {
+                let _ = write_error(&mut stream, 400, "Bad Request", is_head);
+                return;
+            }
+            Err(PathErr::Forbidden) => {
+                let _ = write_error(&mut stream, 403, "Forbidden", is_head);
+                return;
+            }
+            Err(PathErr::NotFound) => {
+                let _ = write_error(&mut stream, 404, "Not Found", is_head);
+                return;
+            }
+        };
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&resolved)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                match e.raw_os_error() {
+                    Some(code) if code == libc::ELOOP || code == libc::EACCES => {
+                        let _ = write_error(&mut stream, 403, "Forbidden", is_head);
+                    }
+                    _ => {
+                        let _ = write_error(&mut stream, 404, "Not Found", is_head);
+                    }
+                }
+                return;
+            }
+        };
+        let Ok(meta) = file.metadata() else {
+            let _ = write_error(&mut stream, 404, "Not Found", is_head);
+            return;
+        };
+        if !meta.is_file() {
+            let _ = write_error(&mut stream, 403, "Forbidden", is_head);
+            return;
+        }
+        if meta.len() > MAX_MD_RENDER_BYTES {
+            let _ = write_error(&mut stream, 413, "Payload Too Large", is_head);
+            return;
+        }
+        let mut raw_bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        let Ok(_) = file.take(MAX_MD_RENDER_BYTES + 1).read_to_end(&mut raw_bytes) else {
+            let _ = write_error(&mut stream, 404, "Not Found", is_head);
+            return;
+        };
+        if (raw_bytes.len() as u64) > MAX_MD_RENDER_BYTES {
+            let _ = write_error(&mut stream, 413, "Payload Too Large", is_head);
+            return;
+        }
+        state.watch_file(&resolved);
+        let rel_display = resolved
+            .strip_prefix(&state.root)
+            .unwrap_or(&resolved)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut raw_url = String::new();
+        for seg in rel_display.split('/') {
+            if !seg.is_empty() {
+                raw_url.push('/');
+                raw_url.push_str(&percent_encode_segment(seg));
+            }
+        }
+        let md_src = String::from_utf8_lossy(&raw_bytes);
+        let html = crate::webdiff::render_markdown_browser_html(
+            &rel_display,
+            &raw_url,
+            &md_src,
+            RELOAD_SCRIPT,
+        );
+        let _ = write_bytes_response_csp(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            html.as_bytes(),
+            is_head,
+            MD_CSP,
         );
         return;
     }
@@ -1567,6 +1685,68 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(2), "long-poll should wake immediately");
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(resp.ends_with("\r\n\r\n2"), "got: {resp:?}");
+
+        drop(srv);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_markdown_browser_endpoint_katex_links_and_security() {
+        let base = std::env::temp_dir().join(format!("rb-live-md-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("notes")).unwrap();
+        fs::create_dir_all(base.join("docs")).unwrap();
+        fs::write(base.join(".env"), "TOP_SECRET=1\n").unwrap();
+        fs::write(
+            base.join("notes/paper.md"),
+            "# Three quantities and two length conventions\n\n\
+             See [deadline](../docs/third-jump.md#three-quantities-and-two-length-conventions) and [xss](javascript:alert(1)).\n\n\
+             Let $x=\\Omega$ and $B^x(l)$.\n\n\
+             $$\n\\boxed{B^{0''}_{\\rm pf}(t)<L(t+a).} \\tag{1}\n$$\n\n\
+             <script>alert('xss')</script>\n",
+        )
+        .unwrap();
+
+        let srv = LiveServer::start(&base).unwrap();
+        let p = srv.port();
+
+        assert!(LiveServer::is_markdown(Path::new("notes/paper.md")));
+        assert!(LiveServer::is_previewable(Path::new("notes/paper.md")));
+        let url = srv.url_for_preview(&base.join("notes/paper.md")).unwrap();
+        assert!(url.contains("/__rexbench_md?path=notes/paper.md"), "got {url}");
+
+        let resp = send_raw_http(
+            p,
+            &format!(
+                "GET /__rexbench_md?path=notes/paper.md HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n"
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "got: {resp}");
+        assert!(resp.contains("https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"));
+        assert!(resp.contains("id=\"three-quantities-and-two-length-conventions\""));
+        assert!(resp.contains(
+            "href=\"/__rexbench_md?path=docs/third-jump.md#three-quantities-and-two-length-conventions\""
+        ));
+        assert!(!resp.contains("javascript:alert(1)"));
+        assert!(resp.contains("data-tex=\"x=\\Omega\""));
+        assert!(resp.contains("x = Ω"));
+        assert!(resp.contains("B⁰′′_pf(t) &lt; L(t+a)."));
+        assert!(resp.contains("(1)"));
+        assert!(resp.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
+        assert!(!resp.contains("<script>alert('xss')</script>"));
+        assert!(resp.contains("data-rexbench-live"));
+
+        // Must reject traversal and dotfiles
+        for bad in ["../outside.md", ".env", "%2e%2e/etc/passwd"] {
+            let r_bad = send_raw_http(
+                p,
+                &format!("GET /__rexbench_md?path={bad} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n"),
+            );
+            assert!(
+                r_bad.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "expected 403 for {bad}, got: {r_bad}"
+            );
+        }
 
         drop(srv);
         let _ = fs::remove_dir_all(&base);

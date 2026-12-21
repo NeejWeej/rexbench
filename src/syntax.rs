@@ -95,13 +95,14 @@ impl Lang {
         }
     }
 
-    pub fn comment_prefix(self) -> &'static str {
+    /// Returns `(prefix, suffix)` for `Cmd+/` commenting (suffix is non-empty for HTML/CSS).
+    pub fn comment_delimiters(self) -> (&'static str, &'static str) {
         match self {
-            Self::Python | Self::Shell | Self::Yaml | Self::Toml => "# ",
-            Self::Lua | Self::Sql => "-- ",
-            Self::HtmlXml => "<!-- ",
-            Self::Css => "/* ",
-            _ => "// ",
+            Self::Python | Self::Shell | Self::Yaml | Self::Toml => ("# ", ""),
+            Self::Lua | Self::Sql => ("-- ", ""),
+            Self::HtmlXml => ("<!-- ", " -->"),
+            Self::Css => ("/* ", " */"),
+            _ => ("// ", ""),
         }
     }
 
@@ -109,7 +110,7 @@ impl Lang {
         matches!(self, Self::Python | Self::Yaml)
     }
 
-    fn line_comment(self) -> Option<&'static str> {
+    pub fn line_comment(self) -> Option<&'static str> {
         match self {
             Self::Rust | Self::JsTs | Self::Go | Self::Zig | Self::JavaKotlin | Self::CCpp => Some("//"),
             Self::Python | Self::Shell | Self::Yaml | Self::Toml => Some("#"),

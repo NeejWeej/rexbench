@@ -2,19 +2,24 @@
 //! hardened localhost `LiveServer`:
 //! 1. Animated GIF / image / media viewer (`/__rexbench_view?path=...`)
 //! 2. GitHub-style Side-by-Side & Unified Git Diff viewer (`/__rexbench_diff`)
+//! 3. Live-reloading Markdown + KaTeX document viewer (`/__rexbench_md?path=...`)
 //!
-//! Zero external JS/CSS/CDN dependencies, read-only, works seamlessly on iPad & macOS via Rex.
+//! Strictly read-only and works seamlessly on iPad & macOS via Rex.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use similar::{ChangeTag, TextDiff};
 
 use crate::git::{GitKind, GitStatus};
 use crate::image::png_dimensions_from_bytes;
+use crate::markdown::slugify_heading;
+use crate::math::{render_display_math, render_inline_math};
 
 const MAX_DIFF_FILES: usize = 60;
 const MAX_DIFF_LINES_PER_FILE: usize = 1500;
@@ -1200,6 +1205,557 @@ pub fn encode_query_val(s: &str) -> String {
         }
     }
     out
+}
+
+/// Resolve a relative URL path (like `../docs/third-jump.md`) lexically against
+/// the directory of `cur_rel` (like `notes/finite-state.md`). Returns `None` if
+/// it attempts to traverse above the workspace root or touches a hidden/secret segment.
+fn resolve_rel_link(cur_rel: &str, target: &str) -> Option<String> {
+    let base_dir = cur_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let mut parts: Vec<&str> = Vec::new();
+    if !target.starts_with('/') {
+        for seg in base_dir.split('/') {
+            if !seg.is_empty() {
+                parts.push(seg);
+            }
+        }
+    }
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => {
+                if s.starts_with('.') || is_secret_diff_segment(s) {
+                    return None;
+                }
+                parts.push(s);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn rewrite_md_href(cur_rel: &str, raw_url: &str) -> Option<(String, bool)> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('#') {
+        return Some((trimmed.to_string(), false));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+        return Some((trimmed.to_string(), true));
+    }
+    // Block javascript:, data:, vbscript:, file:, etc.
+    if trimmed.contains(':') && !trimmed.starts_with('/') && !trimmed.starts_with('.') {
+        return None;
+    }
+    let (path_part, frag) = match trimmed.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (trimmed, None),
+    };
+    let path_clean = path_part.split('?').next().unwrap_or(path_part);
+    let resolved = resolve_rel_link(cur_rel, path_clean)?;
+    let ext = resolved
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase());
+    let mut out = if matches!(ext.as_deref(), Some("md" | "markdown" | "mdx" | "mkd")) {
+        format!("/__rexbench_md?path={}", encode_query_val(&resolved))
+    } else if matches!(
+        ext.as_deref(),
+        Some("gif" | "png" | "jpg" | "jpeg" | "webp" | "avif" | "bmp" | "ico" | "svg" | "mp4" | "webm")
+    ) {
+        format!("/__rexbench_view?path={}", encode_query_val(&resolved))
+    } else {
+        let mut raw = String::new();
+        for seg in resolved.split('/') {
+            raw.push('/');
+            raw.push_str(&encode_query_val(seg));
+        }
+        raw
+    };
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    Some((out, false))
+}
+
+fn rewrite_md_img_src(cur_rel: &str, raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.contains(':') && !trimmed.starts_with('/') && !trimmed.starts_with('.') {
+        return None;
+    }
+    let path_clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let resolved = resolve_rel_link(cur_rel, path_clean)?;
+    let mut out = String::new();
+    for seg in resolved.split('/') {
+        out.push('/');
+        out.push_str(&encode_query_val(seg));
+    }
+    Some(out)
+}
+
+/// Render a Markdown document into a clean, safe, live-reloading HTML page with
+/// KaTeX math rendering (and built-in Rust Unicode math as an instant offline fallback).
+pub fn render_markdown_browser_html(
+    rel_display: &str,
+    raw_url: &str,
+    md_src: &str,
+    reload_script: &str,
+) -> String {
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TASKLISTS);
+    opts.insert(Options::ENABLE_MATH);
+
+    let parser = Parser::new_ext(md_src, opts);
+    let mut body = String::with_capacity(md_src.len() * 2 + 512);
+    let mut has_math = false;
+
+    // Heading buffer so we can compute exact GitHub-style `id="..."` anchors
+    let mut in_heading: Option<(HeadingLevel, String, String)> = None; // (level, html_buf, plain_buf)
+    let mut slug_counts: HashMap<String, usize> = HashMap::new();
+    // Image buffer so nested text becomes `alt="..."`
+    let mut in_image: Option<(Option<String>, String)> = None; // (safe_src, alt_buf)
+    // Table state
+    let mut table_aligns: Vec<Alignment> = Vec::new();
+    let mut in_table_head = false;
+    let mut table_col_idx = 0usize;
+
+    let push_html = |target: &mut String, in_heading: &mut Option<(HeadingLevel, String, String)>, s: &str| {
+        if let Some((_, hbuf, _)) = in_heading {
+            hbuf.push_str(s);
+        } else {
+            target.push_str(s);
+        }
+    };
+
+    for ev in parser {
+        if let Some((ref src_opt, ref mut alt_buf)) = in_image {
+            match ev {
+                Event::Text(t) | Event::Code(t) => alt_buf.push_str(&t),
+                Event::InlineMath(t) | Event::DisplayMath(t) => alt_buf.push_str(&render_inline_math(&t)),
+                Event::SoftBreak | Event::HardBreak => alt_buf.push(' '),
+                Event::End(TagEnd::Image) => {
+                    let alt = escape_html(alt_buf.trim());
+                    let img_html = if let Some(src) = src_opt {
+                        format!(r#"<img src="{}" alt="{alt}" loading="lazy">"#, escape_html(src))
+                    } else {
+                        format!(r#"<span class="muted">[{alt}]</span>"#)
+                    };
+                    in_image = None;
+                    push_html(&mut body, &mut in_heading, &img_html);
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        match ev {
+            Event::Start(Tag::Heading { level, .. }) => {
+                in_heading = Some((level, String::new(), String::new()));
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some((level, hbuf, plain)) = in_heading.take() {
+                    let tag = match level {
+                        HeadingLevel::H1 => "h1",
+                        HeadingLevel::H2 => "h2",
+                        HeadingLevel::H3 => "h3",
+                        HeadingLevel::H4 => "h4",
+                        HeadingLevel::H5 => "h5",
+                        HeadingLevel::H6 => "h6",
+                    };
+                    let base_slug = slugify_heading(&plain);
+                    let id_attr = if base_slug.is_empty() {
+                        String::new()
+                    } else {
+                        let cnt = slug_counts.entry(base_slug.clone()).or_insert(0);
+                        let unique = if *cnt == 0 {
+                            base_slug
+                        } else {
+                            format!("{base_slug}-{cnt}")
+                        };
+                        *cnt += 1;
+                        format!(r#" id="{}""#, escape_html(&unique))
+                    };
+                    body.push_str(&format!("<{tag}{id_attr}>{hbuf}</{tag}>\n"));
+                }
+            }
+            Event::Start(Tag::Paragraph) => push_html(&mut body, &mut in_heading, "<p>"),
+            Event::End(TagEnd::Paragraph) => push_html(&mut body, &mut in_heading, "</p>\n"),
+            Event::Start(Tag::BlockQuote(_)) => push_html(&mut body, &mut in_heading, "<blockquote>\n"),
+            Event::End(TagEnd::BlockQuote(_)) => push_html(&mut body, &mut in_heading, "</blockquote>\n"),
+            Event::Start(Tag::List(None)) => push_html(&mut body, &mut in_heading, "<ul>\n"),
+            Event::Start(Tag::List(Some(1))) => push_html(&mut body, &mut in_heading, "<ol>\n"),
+            Event::Start(Tag::List(Some(start))) => {
+                push_html(&mut body, &mut in_heading, &format!(r#"<ol start="{start}">"#));
+                push_html(&mut body, &mut in_heading, "\n");
+            }
+            Event::End(TagEnd::List(ordered)) => {
+                push_html(&mut body, &mut in_heading, if ordered { "</ol>\n" } else { "</ul>\n" });
+            }
+            Event::Start(Tag::Item) => push_html(&mut body, &mut in_heading, "<li>"),
+            Event::End(TagEnd::Item) => push_html(&mut body, &mut in_heading, "</li>\n"),
+            Event::TaskListMarker(checked) => {
+                let s = if checked {
+                    r#"<input type="checkbox" checked disabled> "#
+                } else {
+                    r#"<input type="checkbox" disabled> "#
+                };
+                push_html(&mut body, &mut in_heading, s);
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let lang_cls = match kind {
+                    CodeBlockKind::Fenced(info) => {
+                        let tok = info.split_whitespace().next().unwrap_or("");
+                        if tok.is_empty() {
+                            String::new()
+                        } else {
+                            format!(r#" data-lang="{}""#, escape_html(tok))
+                        }
+                    }
+                    CodeBlockKind::Indented => String::new(),
+                };
+                push_html(&mut body, &mut in_heading, &format!("<pre{lang_cls}><code>"));
+            }
+            Event::End(TagEnd::CodeBlock) => push_html(&mut body, &mut in_heading, "</code></pre>\n"),
+            Event::Start(Tag::Emphasis) => push_html(&mut body, &mut in_heading, "<em>"),
+            Event::End(TagEnd::Emphasis) => push_html(&mut body, &mut in_heading, "</em>"),
+            Event::Start(Tag::Strong) => push_html(&mut body, &mut in_heading, "<strong>"),
+            Event::End(TagEnd::Strong) => push_html(&mut body, &mut in_heading, "</strong>"),
+            Event::Start(Tag::Strikethrough) => push_html(&mut body, &mut in_heading, "<del>"),
+            Event::End(TagEnd::Strikethrough) => push_html(&mut body, &mut in_heading, "</del>"),
+            Event::Start(Tag::Link { dest_url, title, .. }) => {
+                let title_attr = if title.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#" title="{}""#, escape_html(&title))
+                };
+                if let Some((href, is_ext)) = rewrite_md_href(rel_display, &dest_url) {
+                    let ext_attrs = if is_ext {
+                        r#" target="_blank" rel="noopener noreferrer""#
+                    } else {
+                        ""
+                    };
+                    push_html(
+                        &mut body,
+                        &mut in_heading,
+                        &format!(r#"<a href="{}"{title_attr}{ext_attrs}>"#, escape_html(&href)),
+                    );
+                } else {
+                    push_html(&mut body, &mut in_heading, "<a>");
+                }
+            }
+            Event::End(TagEnd::Link) => push_html(&mut body, &mut in_heading, "</a>"),
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                let safe = rewrite_md_img_src(rel_display, &dest_url);
+                in_image = Some((safe, String::new()));
+            }
+            Event::Start(Tag::Table(aligns)) => {
+                table_aligns = aligns;
+                in_table_head = false;
+                push_html(&mut body, &mut in_heading, "<div class=\"table-wrap\"><table>\n");
+            }
+            Event::End(TagEnd::Table) => {
+                push_html(&mut body, &mut in_heading, "</tbody></table></div>\n");
+            }
+            Event::Start(Tag::TableHead) => {
+                in_table_head = true;
+                table_col_idx = 0;
+                push_html(&mut body, &mut in_heading, "<thead><tr>");
+            }
+            Event::End(TagEnd::TableHead) => {
+                in_table_head = false;
+                push_html(&mut body, &mut in_heading, "</tr></thead>\n<tbody>\n");
+            }
+            Event::Start(Tag::TableRow) => {
+                table_col_idx = 0;
+                push_html(&mut body, &mut in_heading, "<tr>");
+            }
+            Event::End(TagEnd::TableRow) => push_html(&mut body, &mut in_heading, "</tr>\n"),
+            Event::Start(Tag::TableCell) => {
+                let cell_tag = if in_table_head { "th" } else { "td" };
+                let align_attr = match table_aligns.get(table_col_idx) {
+                    Some(Alignment::Left) => r#" style="text-align:left""#,
+                    Some(Alignment::Center) => r#" style="text-align:center""#,
+                    Some(Alignment::Right) => r#" style="text-align:right""#,
+                    _ => "",
+                };
+                table_col_idx += 1;
+                push_html(&mut body, &mut in_heading, &format!("<{cell_tag}{align_attr}>"));
+            }
+            Event::End(TagEnd::TableCell) => {
+                let cell_tag = if in_table_head { "th" } else { "td" };
+                push_html(&mut body, &mut in_heading, &format!("</{cell_tag}>"));
+            }
+            Event::Rule => push_html(&mut body, &mut in_heading, "<hr>\n"),
+            Event::SoftBreak => push_html(&mut body, &mut in_heading, "\n"),
+            Event::HardBreak => push_html(&mut body, &mut in_heading, "<br>\n"),
+            Event::Code(c) => {
+                if let Some((_, _, ref mut plain)) = in_heading {
+                    plain.push_str(&c);
+                }
+                push_html(
+                    &mut body,
+                    &mut in_heading,
+                    &format!("<code>{}</code>", escape_html(&c)),
+                );
+            }
+            Event::Text(t) => {
+                if let Some((_, _, ref mut plain)) = in_heading {
+                    plain.push_str(&t);
+                }
+                push_html(&mut body, &mut in_heading, &escape_html(&t));
+            }
+            // Escape raw HTML strictly to prevent XSS on local origin
+            Event::Html(h) | Event::InlineHtml(h) => {
+                push_html(&mut body, &mut in_heading, &escape_html(&h));
+            }
+            Event::InlineMath(tex) => {
+                has_math = true;
+                let fallback = render_inline_math(&tex);
+                if let Some((_, _, ref mut plain)) = in_heading {
+                    plain.push_str(&fallback);
+                }
+                push_html(
+                    &mut body,
+                    &mut in_heading,
+                    &format!(
+                        r#"<span class="rb-math" data-tex="{}">{}</span>"#,
+                        escape_html(&tex),
+                        escape_html(&fallback)
+                    ),
+                );
+            }
+            Event::DisplayMath(tex) => {
+                has_math = true;
+                let dm = render_display_math(&tex);
+                let fallback = dm.lines.join("\n");
+                let tag_html = dm
+                    .tag
+                    .as_deref()
+                    .map(|t| format!(r#"<span class="rb-math-tag">{}</span>"#, escape_html(t)))
+                    .unwrap_or_default();
+                let box_cls = if dm.boxed { " rb-math-boxed" } else { "" };
+                push_html(
+                    &mut body,
+                    &mut in_heading,
+                    &format!(
+                        r#"<div class="rb-math-display{box_cls}" data-tex="{}"><span class="rb-math-fallback">{}</span>{tag_html}</div>"#,
+                        escape_html(&tex),
+                        escape_html(&fallback)
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let fname = rel_display.rsplit('/').next().unwrap_or(rel_display);
+    let esc_name = escape_html(fname);
+    let esc_rel = escape_html(rel_display);
+    let esc_raw = escape_html(raw_url);
+    let katex_head = if has_math {
+        concat!(
+            r#"<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">"#,
+            "\n",
+            r#"<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>"#
+        )
+    } else {
+        ""
+    };
+    let math_badge = if has_math {
+        r#"<span class="meta" id="math-status">Math: Unicode</span>"#
+    } else {
+        ""
+    };
+
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc_name} — Rexbench</title>
+{katex_head}
+<style>
+:root {{
+  color-scheme: light dark;
+  --bg: #ffffff; --surface: #f6f8fa; --border: #d0d7de; --fg: #1f2328; --muted: #59636e;
+  --accent: #0969da; --code-bg: #f3f5f8; --quote-bar: #0969da; --pill: #eaeef2;
+  --table-alt: #f8fafc;
+}}
+@media (prefers-color-scheme: dark) {{
+  :root:not([data-theme="light"]) {{
+    --bg: #0d1117; --surface: #161b22; --border: #30363d; --fg: #e6edf3; --muted: #8b949e;
+    --accent: #7aa2f7; --code-bg: #161b22; --quote-bar: #7aa2f7; --pill: #21262d;
+    --table-alt: #131820;
+  }}
+}}
+:root[data-theme="dark"] {{
+  color-scheme: dark;
+  --bg: #0d1117; --surface: #161b22; --border: #30363d; --fg: #e6edf3; --muted: #8b949e;
+  --accent: #7aa2f7; --code-bg: #161b22; --quote-bar: #7aa2f7; --pill: #21262d;
+  --table-alt: #131820;
+}}
+:root[data-theme="light"] {{
+  color-scheme: light;
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0; background: var(--bg); color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  font-size: 16px; line-height: 1.7;
+}}
+header {{
+  position: sticky; top: 0; z-index: 20; background: var(--surface);
+  border-bottom: 1px solid var(--border); padding: 9px 18px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+}}
+.title {{ display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 200px; }}
+.badge {{
+  font-size: 11px; font-weight: 700; letter-spacing: .04em; padding: 2px 7px; border-radius: 999px;
+  background: var(--accent); color: #ffffff; flex: none;
+}}
+.path {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+.meta {{ font-size: 12px; color: var(--muted); white-space: nowrap; }}
+.controls {{ display: flex; gap: 6px; align-items: center; }}
+button, a.btn {{
+  appearance: none; border: 1px solid var(--border); background: var(--pill); color: var(--fg);
+  padding: 5px 10px; border-radius: 7px; font-size: 12px; font-weight: 600; cursor: pointer;
+  text-decoration: none; line-height: 1.2;
+}}
+article {{
+  max-width: 820px; margin: 0 auto; padding: 36px 28px 45vh;
+  overflow-wrap: break-word;
+}}
+h1, h2, h3, h4, h5, h6 {{ line-height: 1.3; margin-top: 1.6em; margin-bottom: 0.6em; font-weight: 650; scroll-margin-top: 64px; }}
+h1 {{ font-size: 2em; padding-bottom: 0.3em; border-bottom: 1px solid var(--border); margin-top: 0; }}
+h2 {{ font-size: 1.5em; padding-bottom: 0.25em; border-bottom: 1px solid var(--border); }}
+h3 {{ font-size: 1.25em; }}
+p {{ margin: 0 0 1.05em; }}
+a {{ color: var(--accent); text-decoration: none; }}
+a:hover {{ text-decoration: underline; }}
+code {{
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88em; background: var(--code-bg); padding: 0.16em 0.4em; border-radius: 5px;
+}}
+pre {{
+  background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
+  padding: 14px 16px; overflow-x: auto; line-height: 1.5; margin: 1.2em 0;
+}}
+pre code {{ background: none; padding: 0; font-size: 0.86em; }}
+blockquote {{
+  margin: 1.1em 0; padding: 2px 0 2px 16px; border-left: 3px solid var(--quote-bar);
+  color: var(--muted);
+}}
+ul, ol {{ padding-left: 1.7em; margin: 0 0 1.05em; }}
+li + li {{ margin-top: 0.28em; }}
+hr {{ border: 0; border-top: 1px solid var(--border); margin: 1.8em 0; }}
+img {{ max-width: 100%; height: auto; border-radius: 6px; }}
+.table-wrap {{ overflow-x: auto; margin: 1.2em 0; }}
+table {{ border-collapse: collapse; width: 100%; font-size: 0.94em; }}
+th, td {{ border: 1px solid var(--border); padding: 7px 12px; }}
+th {{ background: var(--surface); font-weight: 600; }}
+tbody tr:nth-child(even) {{ background: var(--table-alt); }}
+.rb-math {{ font-family: "STIX Two Math", "Cambria Math", Georgia, serif; }}
+.rb-math-display {{
+  display: block; text-align: center; margin: 1.25em 0; overflow-x: auto; overflow-y: hidden;
+  padding: 4px 0; position: relative;
+}}
+.rb-math-display .rb-math-fallback {{
+  font-family: "STIX Two Math", "Cambria Math", Georgia, serif; font-size: 1.08em; white-space: pre-wrap;
+}}
+.rb-math-display.rb-math-boxed .rb-math-fallback {{
+  display: inline-block; border: 1px solid var(--border); border-radius: 6px;
+  padding: 8px 16px; background: var(--surface);
+}}
+.rb-math-display .rb-math-tag {{
+  float: right; color: var(--muted); font-size: 0.92em; margin-left: 12px;
+}}
+.katex-display {{ margin: 0.2em 0; overflow-x: auto; overflow-y: hidden; }}
+.katex-display > .katex {{ white-space: nowrap; }}
+</style>
+</head>
+<body>
+<header>
+  <div class="title">
+    <span class="badge">MD</span>
+    <span class="path" title="{esc_rel}">{esc_rel}</span>
+    {math_badge}
+  </div>
+  <div class="controls">
+    <button type="button" id="btn-theme">Theme: Auto</button>
+    <a class="btn" href="{esc_raw}" target="_blank" rel="noopener">Raw ↗</a>
+  </div>
+</header>
+<article id="doc">
+{body}
+</article>
+<script>
+(function(){{
+  var root = document.documentElement;
+  var theme = localStorage.getItem('rb_md_theme') || 'auto';
+  var btnTheme = document.getElementById('btn-theme');
+  function applyTheme(){{
+    if(theme === 'auto') root.removeAttribute('data-theme');
+    else root.setAttribute('data-theme', theme);
+    btnTheme.textContent = theme === 'auto' ? 'Theme: Auto' : (theme === 'dark' ? 'Theme: Dark' : 'Theme: Light');
+  }}
+  btnTheme.onclick = function(){{
+    theme = theme === 'auto' ? 'dark' : (theme === 'dark' ? 'light' : 'auto');
+    localStorage.setItem('rb_md_theme', theme);
+    applyTheme();
+  }};
+  applyTheme();
+
+  function renderMath(){{
+    if(typeof window.katex === 'undefined') return;
+    document.querySelectorAll('.rb-math, .rb-math-display').forEach(function(el){{
+      var tex = el.getAttribute('data-tex');
+      if(tex === null) return;
+      var displayMode = el.classList.contains('rb-math-display');
+      try {{
+        window.katex.render(tex, el, {{
+          displayMode: displayMode,
+          throwOnError: false,
+          trust: false,
+          strict: false
+        }});
+        el.classList.remove('rb-math-boxed');
+      }} catch (_e) {{}}
+    }});
+    var st = document.getElementById('math-status');
+    if(st) st.textContent = 'KaTeX ✓';
+  }}
+  if(document.readyState === 'complete') renderMath();
+  else window.addEventListener('load', renderMath);
+
+  // Preserve scroll across live reloads unless navigating to a fresh #hash
+  var skey = 'rb_md_scroll:' + location.pathname + location.search;
+  if(!location.hash){{
+    var prevY = sessionStorage.getItem(skey);
+    if(prevY !== null) window.scrollTo(0, parseInt(prevY, 10) || 0);
+  }}
+  window.addEventListener('scroll', function(){{ sessionStorage.setItem(skey, String(window.scrollY)); }}, {{passive:true}});
+}})();
+</script>
+{reload_script}
+</body>
+</html>"#
+    )
 }
 
 #[cfg(test)]
