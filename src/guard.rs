@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::ipc::{
-    ExternalTermInfo, IpcMsg, clear_sidebar_ratio, is_sidebar_collapsed, load_current_file,
-    pane_socket, save_focused_editor, save_sidebar_ratio, send_msg, set_sidebar_collapsed,
+    ExternalTermInfo, IpcMsg, clear_sidebar_ratio, clear_window_editors, is_sidebar_collapsed,
+    load_current_file, pane_socket, save_focused_editor, save_sidebar_ratio, save_window_editors,
+    send_msg, set_sidebar_collapsed,
 };
 use crate::rex::{
     LABEL_COMPARE, LABEL_EDITOR, LABEL_GIT, LABEL_HISTORY, LABEL_SEARCH, LABEL_SIDEBAR,
@@ -125,12 +126,14 @@ impl Guard {
         if !window_exists(&view, &self.window) {
             set_sidebar_collapsed(&self.window, false);
             clear_sidebar_ratio(&self.window);
+            clear_window_editors(&self.window);
             self.restore_swipe_on_exit();
             return false;
         }
         let blocks = window_blocks(&view, &self.window);
         if !blocks.iter().any(|b| is_rexbench_label(&b.label)) {
             set_sidebar_collapsed(&self.window, false);
+            clear_window_editors(&self.window);
             self.restore_swipe_on_exit();
             return false;
         }
@@ -255,6 +258,15 @@ impl Guard {
         // no `rb-term` exists in the tab).
         let ext_terms = query_external_terms_from_view(&view, &self.window);
         let editors_changed = editor_ids != self.last_editor_ids;
+        if editors_changed {
+            save_window_editors(&self.window, &editor_ids);
+            let ed_msg = IpcMsg::SyncEditors {
+                editor_ids: editor_ids.clone(),
+            };
+            for ed_id in &editor_ids {
+                let _ = send_msg(&pane_socket(ed_id), &ed_msg);
+            }
+        }
         if self.last_ext_terms.as_ref() != Some(&ext_terms) || editors_changed {
             self.last_ext_terms = Some(ext_terms.clone());
             self.last_editor_ids = editor_ids.clone();

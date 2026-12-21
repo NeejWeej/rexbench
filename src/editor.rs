@@ -28,10 +28,13 @@ use crate::git::{
 use crate::history::{format_time_hms, save_snapshot};
 use crate::image::{PreparedImage, is_image_path, prepare_image, render_kitty_image};
 use crate::ipc::{
-    DropZone, ExternalTermInfo, IpcMsg, Settings, TransferDocPayload, TransferTermPayload,
-    is_inplace_editor, is_sidebar_collapsed, load_settings, pane_socket, save_current_file,
-    save_focused_editor, save_settings, send_msg, send_msg_with_fds, send_msg_with_fds_wait,
-    settings_path, spawn_socket_server_with_fds,
+    BackSpotPayload, DropZone, ExternalTermInfo, IpcMsg, OpenTabEntry, Settings,
+    TransferDocPayload, TransferTermPayload, clear_open_tabs, find_sibling_panes_with_file,
+    is_inplace_editor, is_sidebar_collapsed, load_focused_editor, load_settings,
+    load_window_editors, pane_socket, preferred_open_mode, rank_panes_with_open_file,
+    register_window_editor, save_current_file, save_focused_editor, save_open_tabs, save_settings,
+    send_msg, send_msg_wait, send_msg_with_fds, send_msg_with_fds_wait, settings_path,
+    spawn_socket_server_with_fds, unregister_window_editor,
 };
 use crate::keymap::{
     CompatAction, KEYBOARD_REFERENCE_SECTIONS, is_extend_selection_click, is_goto_def_click,
@@ -63,8 +66,8 @@ use crate::vterm::{EmbeddedTerm, TransferredTerm, encode_key, encode_mouse_sgr};
 const MAX_EDIT_BYTES: u64 = 4 * 1024 * 1024;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(1000);
 const HISTORY_THROTTLE: Duration = Duration::from_secs(120);
-const SETTINGS_ITEM_COUNT: usize = 11;
-const SETTINGS_TOTAL_LINES: usize = 56;
+const SETTINGS_ITEM_COUNT: usize = 12;
+const SETTINGS_TOTAL_LINES: usize = 59;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocMode {
@@ -86,6 +89,7 @@ struct UndoSnap {
 
 #[derive(Debug, Clone)]
 struct BackSpot {
+    block_id: Option<String>,
     path: PathBuf,
     line: usize,
     col: usize,
@@ -112,6 +116,11 @@ enum TabHit {
     TrustWorkspace,
     UnlockEdit,
     PopOut,
+    ToggleSplitMenu,
+    SplitMenuCancel,
+    DuplicateSplitRight,
+    DuplicateSplitBelow,
+    NewEmptySplit,
     WelcomeFind,
     WelcomeSearch,
     WelcomeGit,
@@ -171,6 +180,7 @@ enum TabHit {
     MoveSingleSplitRight,
     MoveSingleSplitLeft,
     MoveSingleSplitBelow,
+    MoveSingleDuplicateRight,
     MoveCloseEmptyPane,
     DropAccept(DropZone),
     DropPaneMove(&'static str),
@@ -1692,9 +1702,67 @@ impl Doc {
             self.disk_conflict = true;
             return true;
         }
-        // Reload unmodified file seamlessly when modified externally on disk
-        self.reload(root);
-        true
+        // Reload unmodified file seamlessly in place while preserving cached git HEAD & diagnostics
+        self.reload_preserving_cache(root)
+    }
+
+    /// Update buffer from disk in place while preserving cached `head_text`, `diagnostics`,
+    /// cursor/scroll, and `DocMode` so `ScreenDiff` emits a single minimal row-diff frame
+    /// (zero gutter/diagnostic flicker and zero wasted bytes over SSH).
+    /// Returns `true` if the visible document state changed.
+    pub fn reload_preserving_cache(&mut self, root: &Path) -> bool {
+        if self.mode == DocMode::Settings {
+            return false;
+        }
+        if self.dirty {
+            self.disk_conflict = true;
+            return true;
+        }
+        if matches!(self.mode, DocMode::Image | DocMode::Binary) {
+            self.reload(root);
+            return true;
+        }
+        let meta = fs::metadata(&self.path).ok();
+        let cur_mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        if file_len > MAX_EDIT_BYTES {
+            self.reload(root);
+            return true;
+        }
+        let Ok(bytes) = fs::read(&self.path) else {
+            return false;
+        };
+        if bytes.iter().take(4096).any(|&b| b == 0) {
+            self.reload(root);
+            return true;
+        }
+        let s = String::from_utf8_lossy(&bytes).into_owned();
+        let crlf = s.contains("\r\n");
+        let final_nl = s.ends_with('\n');
+        let norm = if crlf { s.replace("\r\n", "\n") } else { s };
+        let text_changed = self.rope != norm.as_str();
+        let mtime_changed = cur_mtime != self.disk_mtime;
+        self.disk_mtime = cur_mtime;
+        self.last_saved_at = cur_mtime.or(self.last_saved_at);
+        self.disk_conflict = false;
+        if text_changed {
+            self.rope = Rope::from_str(&norm);
+            self.crlf = crlf;
+            self.final_nl = final_nl;
+            self.max_line_w = compute_max_line_w(&self.rope);
+            self.syn_cache.clear();
+            self.syn_states.clear();
+            self.md_cache = None;
+            self.edit_rev = self.edit_rev.wrapping_add(1);
+            self.row = self.row.min(self.line_count().saturating_sub(1));
+            self.col = self.col.min(self.line_len_chars(self.row));
+            self.anchor = None;
+            if let Some(ref head) = self.head_text {
+                self.gutter_marks = compute_gutter_marks(head, &norm);
+            }
+            self.gutter_dirty = false;
+        }
+        text_changed || mtime_changed
     }
 
     pub fn reload(&mut self, root: &Path) {
@@ -1967,6 +2035,9 @@ struct EditorApp {
     ext_terms: Vec<ExternalTermInfo>,
     ext_terms_rx: Receiver<Vec<ExternalTermInfo>>,
     agent_menu_block: Option<String>,
+    split_menu_open: bool,
+    sibling_editor_ids: Vec<String>,
+    last_published_tabs: Vec<OpenTabEntry>,
 }
 
 impl EditorApp {
@@ -2070,6 +2141,10 @@ impl EditorApp {
         }
 
         let sidebar_collapsed = is_sidebar_collapsed(&window_id);
+        let initial_siblings = load_window_editors(&window_id);
+        if !window_id.is_empty() && !rex_block.is_empty() {
+            register_window_editor(&window_id, &rex_block);
+        }
         let mut app = Self {
             root,
             docs: Vec::new(),
@@ -2160,12 +2235,243 @@ impl EditorApp {
             ext_terms: Vec::new(),
             ext_terms_rx,
             agent_menu_block: None,
+            split_menu_open: false,
+            sibling_editor_ids: initial_siblings,
+            last_published_tabs: Vec::new(),
         };
 
         for (p, line, col) in initial_files {
             app.open_file(&p, line, col, None, None);
         }
+        app.sync_open_tabs_manifest();
         app
+    }
+
+    fn doc_mode_tag(mode: DocMode) -> &'static str {
+        match mode {
+            DocMode::Edit => "edit",
+            DocMode::MarkdownPreview => "preview",
+            DocMode::Diff => "diff",
+            DocMode::Image => "image",
+            DocMode::Binary => "binary",
+            DocMode::Settings => "settings",
+        }
+    }
+
+    fn current_open_tab_entries(&self) -> Vec<OpenTabEntry> {
+        let mut out = Vec::new();
+        for d in &self.docs {
+            if d.mode == DocMode::Settings {
+                continue;
+            }
+            let item = UnifiedTab::Doc(d.id);
+            let is_top_vis = self.top_active == Some(item);
+            let is_bot_vis = self.split_term_open && self.bot_active == Some(item);
+            out.push(OpenTabEntry {
+                path: d.path.display().to_string(),
+                mode: Self::doc_mode_tag(d.mode).to_string(),
+                active: is_top_vis || is_bot_vis,
+            });
+        }
+        out
+    }
+
+    fn sync_open_tabs_manifest(&mut self) {
+        if self.rex_block.is_empty() {
+            return;
+        }
+        let entries = self.current_open_tab_entries();
+        if entries != self.last_published_tabs {
+            save_open_tabs(&self.rex_block, &entries);
+            self.last_published_tabs = entries;
+        }
+    }
+
+    fn known_window_editors(&self) -> Vec<String> {
+        let mut ids = load_window_editors(&self.window_id);
+        for id in &self.sibling_editor_ids {
+            if !id.is_empty() && !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
+    fn sibling_copies_of(&self, path: &Path) -> Vec<String> {
+        if self.rex_block.is_empty() || self.window_id.is_empty() {
+            return Vec::new();
+        }
+        let editors = self.known_window_editors();
+        if editors.len() <= 1 {
+            return Vec::new();
+        }
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        find_sibling_panes_with_file(&editors, &self.rex_block, &canon)
+    }
+
+    fn notify_siblings_saved(&self, path: &Path) {
+        let targets = self.sibling_copies_of(path);
+        if targets.is_empty() {
+            return;
+        }
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let msg = IpcMsg::Reload {
+            path: Some(canon.display().to_string()),
+        };
+        thread::spawn(move || {
+            for blk in targets {
+                let _ = send_msg(&pane_socket(&blk), &msg);
+            }
+        });
+    }
+
+    /// If `reuse_open_tab` is enabled and `dest` is NOT open in this pane, try routing the jump
+    /// to a live sibling `rb-editor` pane in this tab that already has `dest` open.
+    fn try_jump_in_sibling(
+        &mut self,
+        dest: &Path,
+        line: Option<usize>,
+        col: Option<usize>,
+        mode: Option<&str>,
+        anchor: Option<&str>,
+        back_spot: Option<BackSpotPayload>,
+    ) -> bool {
+        if !self.settings.reuse_open_tab || self.rex_block.is_empty() || self.window_id.is_empty() {
+            return false;
+        }
+        let canon = fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+        if self.docs.iter().any(|d| d.path == canon) {
+            return false;
+        }
+        let editors = self.known_window_editors();
+        if editors.len() <= 1 {
+            return false;
+        }
+        let pref = preferred_open_mode(&canon, mode);
+        let focused = load_focused_editor(&self.window_id);
+        let candidates = rank_panes_with_open_file(
+            &editors,
+            Some(&self.rex_block),
+            &canon,
+            pref,
+            focused.as_deref(),
+        );
+        if candidates.is_empty() {
+            return false;
+        }
+        let msg = IpcMsg::Open {
+            path: canon.display().to_string(),
+            line,
+            col,
+            mode: mode.map(String::from),
+            diff_base: None,
+            anchor: anchor.map(String::from),
+            back_spot,
+            focus: true,
+        };
+        for blk in candidates {
+            if send_msg(&pane_socket(&blk), &msg) {
+                save_focused_editor(&self.window_id, &blk);
+                thread::spawn(move || focus_block(&blk));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Open `dest` in an adjacent sibling `rb-editor` pane (preferring a sibling that already
+    /// holds `dest`, otherwise any live sibling pane, or spawning a new right split if this is
+    /// the only editor pane in the tab). Leaves the current pane untouched.
+    fn open_in_side_pane(
+        &mut self,
+        dest: &Path,
+        line: Option<usize>,
+        col: Option<usize>,
+        mode: Option<&str>,
+        anchor: Option<&str>,
+        back_spot: Option<BackSpotPayload>,
+    ) -> bool {
+        if self.rex_block.is_empty() || self.window_id.is_empty() {
+            return false;
+        }
+        let canon = fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+        let msg = IpcMsg::Open {
+            path: canon.display().to_string(),
+            line,
+            col,
+            mode: mode.map(String::from),
+            diff_base: None,
+            anchor: anchor.map(String::from),
+            back_spot,
+            focus: true,
+        };
+        let editors = self.known_window_editors();
+        let pref = preferred_open_mode(&canon, mode);
+        let focused = load_focused_editor(&self.window_id);
+        let mut candidates = rank_panes_with_open_file(
+            &editors,
+            Some(&self.rex_block),
+            &canon,
+            pref,
+            focused.as_deref(),
+        );
+        for id in &editors {
+            if id != &self.rex_block && !candidates.contains(id) {
+                candidates.push(id.clone());
+            }
+        }
+        for blk in candidates {
+            if send_msg(&pane_socket(&blk), &msg) {
+                save_focused_editor(&self.window_id, &blk);
+                thread::spawn(move || focus_block(&blk));
+                return true;
+            }
+        }
+        if self.session_id.is_empty() {
+            return false;
+        }
+        let bin = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "rexbench".into());
+        let cmd = vec![bin, "_editor".into(), self.root.display().to_string()];
+        let mut env = vec![
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("REXBENCH_ROOT", self.root.display().to_string()),
+        ];
+        if let Ok(rb) = std::env::var("REXBENCH_REX_BIN") {
+            if !rb.is_empty() {
+                env.push(("REXBENCH_REX_BIN", rb));
+            }
+        }
+        if let Ok(st) = std::env::var("REXBENCH_STATE") {
+            if !st.is_empty() {
+                env.push(("REXBENCH_STATE", st));
+            }
+        }
+        let Some(new_blk) = new_split(
+            &self.session_id,
+            &self.rex_block,
+            "horizontal",
+            "after",
+            0.50,
+            LABEL_EDITOR,
+            &self.root,
+            &env,
+            Some(&cmd),
+            true,
+        ) else {
+            self.set_msg("Could not create side split pane in Rex");
+            return false;
+        };
+        let win_id = self.window_id.clone();
+        thread::spawn(move || {
+            let _ = send_msg_wait(&pane_socket(&new_blk), &msg, Duration::from_secs(4));
+            if !win_id.is_empty() {
+                save_focused_editor(&win_id, &new_blk);
+            }
+            focus_block(&new_blk);
+        });
+        true
     }
 
     fn queue_git(&self, path: &Path, diff_base: Option<String>, want_diff: bool) {
@@ -2276,7 +2582,9 @@ impl EditorApp {
                         doc.diff_base = diff_base.clone();
                         pending_git = Some((doc.path.clone(), diff_base, false));
                     }
-                    if mode == Some("edit") && doc.mode == DocMode::MarkdownPreview {
+                    if mode == Some("edit")
+                        && matches!(doc.mode, DocMode::MarkdownPreview | DocMode::Diff)
+                    {
                         doc.mode = DocMode::Edit;
                     } else if mode.is_none() && doc.mode == DocMode::Diff {
                         doc.mode = if doc.lang == Lang::Markdown {
@@ -2339,6 +2647,7 @@ impl EditorApp {
         }
         self.sync_active_doc();
         self.tab_follow_active = true;
+        self.sync_open_tabs_manifest();
         self.publish_active();
     }
 
@@ -2498,6 +2807,14 @@ impl EditorApp {
                 }
             }
             8 => {
+                self.settings.reuse_open_tab = !self.settings.reuse_open_tab;
+                if self.settings.reuse_open_tab {
+                    "Reuse Open Tab Across Panes ON (use ◫ ▾ Duplicate for split copies)"
+                } else {
+                    "Reuse Open Tab Across Panes OFF (always open in focused pane)"
+                }
+            }
+            9 => {
                 self.settings.follow_file = !self.settings.follow_file;
                 if self.settings.follow_file {
                     "Follow Active File in Tree ON"
@@ -2505,7 +2822,7 @@ impl EditorApp {
                     "Follow Active File in Tree OFF"
                 }
             }
-            9 => {
+            10 => {
                 self.settings.show_ignored = !self.settings.show_ignored;
                 if self.settings.show_ignored {
                     "Show Gitignored Files ON"
@@ -2513,7 +2830,7 @@ impl EditorApp {
                     "Show Gitignored Files OFF"
                 }
             }
-            10 => {
+            11 => {
                 trust_changed = true;
                 if self.settings.is_workspace_trusted(&self.root) {
                     self.settings.untrust_workspace(&self.root);
@@ -2553,6 +2870,16 @@ impl EditorApp {
     }
 
     fn open_markdown_link(&mut self, doc_idx: usize, raw_target: &str, sz: TermSize) {
+        self.open_markdown_link_opts(doc_idx, raw_target, sz, false);
+    }
+
+    fn open_markdown_link_opts(
+        &mut self,
+        doc_idx: usize,
+        raw_target: &str,
+        sz: TermSize,
+        to_side: bool,
+    ) {
         let target = raw_target.trim();
         if target.is_empty() {
             return;
@@ -2580,6 +2907,24 @@ impl EditorApp {
 
         // Same-document `#anchor` link
         if let Some(frag) = target.strip_prefix('#') {
+            if to_side {
+                if let Some((cur_path, ln, cl)) = self
+                    .docs
+                    .get(doc_idx)
+                    .map(|d| (d.path.clone(), d.row + 1, d.col + 1))
+                {
+                    let back_payload = (!self.rex_block.is_empty()).then(|| BackSpotPayload {
+                        block_id: self.rex_block.clone(),
+                        path: cur_path.display().to_string(),
+                        line: ln,
+                        col: cl,
+                    });
+                    if self.open_in_side_pane(&cur_path, None, None, None, Some(frag), back_payload)
+                    {
+                        return;
+                    }
+                }
+            }
             if self.scroll_to_md_anchor(doc_idx, frag, sz) {
                 self.set_msg(format!("Jumped to #{frag}"));
             } else {
@@ -2636,8 +2981,33 @@ impl EditorApp {
             return;
         };
 
+        let back_payload = cur_info.as_ref().and_then(|(cur_path, ln, cl)| {
+            (!self.rex_block.is_empty()).then(|| BackSpotPayload {
+                block_id: self.rex_block.clone(),
+                path: cur_path.display().to_string(),
+                line: *ln,
+                col: *cl,
+            })
+        });
+        let clean_frag = frag_opt.filter(|f| !f.is_empty());
+        if to_side {
+            if self.open_in_side_pane(&dest, jump_line, jump_col, None, clean_frag, back_payload) {
+                return;
+            }
+        } else if self.try_jump_in_sibling(
+            &dest,
+            jump_line,
+            jump_col,
+            None,
+            clean_frag,
+            back_payload,
+        ) {
+            return;
+        }
+
         if let Some((cur_path, ln, cl)) = cur_info {
             self.back_stack.push(BackSpot {
+                block_id: None,
                 path: cur_path,
                 line: ln,
                 col: cl,
@@ -2648,11 +3018,9 @@ impl EditorApp {
         }
 
         self.open_file(&dest, jump_line, jump_col, None, None);
-        if let Some(frag) = frag_opt {
-            if !frag.is_empty() {
-                let new_idx = self.active;
-                let _ = self.scroll_to_md_anchor(new_idx, frag, sz);
-            }
+        if let Some(frag) = clean_frag {
+            let new_idx = self.active;
+            let _ = self.scroll_to_md_anchor(new_idx, frag, sz);
         }
     }
 
@@ -2664,6 +3032,32 @@ impl EditorApp {
         let Some(doc) = self.docs.get_mut(doc_idx) else {
             return false;
         };
+        if doc.mode == DocMode::Edit {
+            // Find matching Markdown heading line (`# Heading`) directly in the source rope.
+            let line_count = doc.line_count();
+            for row in 0..line_count {
+                let raw = doc.line_str(row);
+                let trimmed = raw.trim_start();
+                let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+                if hashes == 0 || hashes > 6 {
+                    continue;
+                }
+                let rest = &trimmed[hashes..];
+                if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
+                    continue;
+                }
+                let heading = rest.trim().trim_end_matches('#').trim();
+                if slugify_heading(heading) == want {
+                    doc.row = row;
+                    doc.col = 0;
+                    doc.anchor = None;
+                    doc.follow_cursor = true;
+                    doc.scroll_y = row.saturating_sub(4);
+                    return true;
+                }
+            }
+            return false;
+        }
         let content_w = sz.cols.saturating_sub(8).clamp(28, 96);
         let lines = doc.ensure_md(content_w, &self.theme);
         // Find rendered line whose plain text matches the heading slug (best match: bold heading line)
@@ -2839,7 +3233,10 @@ impl EditorApp {
             return;
         }
         if self.docs[idx].dirty {
-            let _ = self.docs[idx].save(false);
+            let p = self.docs[idx].path.clone();
+            if self.docs[idx].save(false).is_ok() {
+                self.notify_siblings_saved(&p);
+            }
         }
         let doc_id = self.docs[idx].id;
         let item = UnifiedTab::Doc(doc_id);
@@ -2891,6 +3288,7 @@ impl EditorApp {
         }
         self.ensure_valid_actives();
         self.tab_follow_active = true;
+        self.sync_open_tabs_manifest();
         self.sync_term_sizes(self.last_sz);
         self.screen.invalidate();
         self.publish_active();
@@ -3186,6 +3584,7 @@ impl EditorApp {
         }
         self.ensure_valid_actives();
         self.tab_follow_active = true;
+        self.sync_open_tabs_manifest();
         self.sync_term_sizes(self.last_sz);
         self.screen.invalidate();
     }
@@ -4066,6 +4465,7 @@ impl EditorApp {
     }
 
     fn pop_out_current(&mut self) {
+        self.split_menu_open = false;
         let Some(item) = self.focused_item() else {
             self.set_msg("No open tab to pop out");
             return;
@@ -4073,7 +4473,98 @@ impl EditorApp {
         self.pop_out_item(item, "horizontal", "after");
     }
 
+    fn duplicate_doc_to_split(&mut self, doc_idx: usize, direction: &str, side: &str) {
+        self.split_menu_open = false;
+        let Some(doc) = self.docs.get_mut(doc_idx) else {
+            self.set_msg("No file tab to duplicate");
+            return;
+        };
+        if doc.mode == DocMode::Settings {
+            self.set_msg("Settings tab cannot be duplicated");
+            return;
+        }
+        // Flush clean save first when autosave is ON so both copies start in sync with disk.
+        if self.settings.autosave && doc.dirty && !doc.read_only && !doc.disk_conflict {
+            let _ = doc.save(false);
+        }
+        let payload = doc.to_transfer_payload();
+        let spec = format!("{}:{}:{}", doc.path.display(), doc.row + 1, doc.col + 1);
+        if self.session_id.is_empty() || self.rex_block.is_empty() {
+            self.spawn_cli(&["split", &spec]);
+            return;
+        }
+        let bin = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "rexbench".into());
+        let cmd = vec![bin, "_editor".into(), self.root.display().to_string()];
+        let mut env = vec![
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("REXBENCH_ROOT", self.root.display().to_string()),
+        ];
+        if let Ok(rb) = std::env::var("REXBENCH_REX_BIN") {
+            if !rb.is_empty() {
+                env.push(("REXBENCH_REX_BIN", rb));
+            }
+        }
+        if let Ok(st) = std::env::var("REXBENCH_STATE") {
+            if !st.is_empty() {
+                env.push(("REXBENCH_STATE", st));
+            }
+        }
+        let Some(new_blk) = new_split(
+            &self.session_id,
+            &self.rex_block,
+            direction,
+            side,
+            0.50,
+            LABEL_EDITOR,
+            &self.root,
+            &env,
+            Some(&cmd),
+            true,
+        ) else {
+            self.set_msg("Could not create split pane in Rex");
+            return;
+        };
+
+        let src_blk = self.rex_block.clone();
+        let win_id = self.window_id.clone();
+        thread::spawn(move || {
+            let msg = IpcMsg::TransferTabs {
+                source_block: src_blk,
+                zone: DropZone::TopTabs,
+                docs: vec![payload],
+                terms: Vec::new(),
+                focus: true,
+                close_source: false,
+            };
+            let _ = send_msg_with_fds_wait(
+                &pane_socket(&new_blk),
+                &msg,
+                &[],
+                Duration::from_secs(4),
+            );
+            if !win_id.is_empty() {
+                save_focused_editor(&win_id, &new_blk);
+            }
+            focus_block(&new_blk);
+        });
+    }
+
+    fn duplicate_current_to_split(&mut self, direction: &str, side: &str) {
+        if self.cur().is_none() {
+            self.set_msg("No file tab to duplicate");
+            return;
+        }
+        let idx = self.active;
+        self.duplicate_doc_to_split(idx, direction, side);
+    }
+
     fn goto_definition(&mut self) {
+        self.goto_definition_opts(false);
+    }
+
+    fn goto_definition_opts(&mut self, to_side: bool) {
         if !self.is_trusted() {
             self.set_msg("Restricted Mode · click [ Trust ] (top right) to enable LSP Go-to-Definition");
             return;
@@ -4125,7 +4616,35 @@ impl EditorApp {
         }
 
         if let Some(target) = loc {
+            let back_payload = (!self.rex_block.is_empty()).then(|| BackSpotPayload {
+                block_id: self.rex_block.clone(),
+                path: path.display().to_string(),
+                line: line0 + 1,
+                col: col0 + 1,
+            });
+            if to_side {
+                if self.open_in_side_pane(
+                    &target.path,
+                    Some(target.line),
+                    Some(target.col),
+                    Some("edit"),
+                    None,
+                    back_payload,
+                ) {
+                    return;
+                }
+            } else if self.try_jump_in_sibling(
+                &target.path,
+                Some(target.line),
+                Some(target.col),
+                Some("edit"),
+                None,
+                back_payload,
+            ) {
+                return;
+            }
             self.back_stack.push(BackSpot {
+                block_id: None,
                 path: path.clone(),
                 line: line0 + 1,
                 col: col0 + 1,
@@ -4151,7 +4670,29 @@ impl EditorApp {
             self.set_msg("Nothing to go back to");
             return;
         };
-        self.open_file(&spot.path, Some(spot.line), Some(spot.col), Some("edit"), None);
+        if let Some(orig_blk) = spot.block_id.as_deref() {
+            if !orig_blk.is_empty() && orig_blk != self.rex_block {
+                let msg = IpcMsg::Open {
+                    path: spot.path.display().to_string(),
+                    line: Some(spot.line),
+                    col: Some(spot.col),
+                    mode: None,
+                    diff_base: None,
+                    anchor: None,
+                    back_spot: None,
+                    focus: true,
+                };
+                if send_msg(&pane_socket(orig_blk), &msg) {
+                    if !self.window_id.is_empty() {
+                        save_focused_editor(&self.window_id, orig_blk);
+                    }
+                    let blk = orig_blk.to_string();
+                    thread::spawn(move || focus_block(&blk));
+                    return;
+                }
+            }
+        }
+        self.open_file(&spot.path, Some(spot.line), Some(spot.col), None, None);
     }
 
     fn spawn_cli(&self, args: &[&str]) {
@@ -4965,6 +5506,76 @@ impl EditorApp {
         rb.finish(t.bar_bg)
     }
 
+    fn draw_split_menu_bar(&mut self, row_idx: usize, cols: usize, t: &Theme) -> String {
+        let mut rb = RowBuf::new(row_idx + 1, cols, t.fg, t.bar_bg);
+        rb.push(" ◫ ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
+        let fname = self
+            .cur()
+            .filter(|d| d.mode != DocMode::Settings)
+            .and_then(|d| d.path.file_name())
+            .and_then(|s| s.to_str())
+            .map(|s| truncate(s, 18));
+        if let Some(ref f) = fname {
+            if cols >= 64 {
+                rb.push(&format!("{f} "), Style::new().fg(t.heading_fg).bg(t.bar_bg).bold());
+            }
+        } else {
+            rb.push("Split ", Style::new().fg(t.heading_fg).bg(t.bar_bg).bold());
+        }
+
+        let dup_r = if cols >= 58 { " ⧉ Duplicate → " } else { " ⧉ → " };
+        let dup_b = if cols >= 72 { " ⧉ Duplicate ↓ " } else { " ⧉ ↓ " };
+        let move_r = if cols >= 62 { " ◫ Move → " } else { " → " };
+        let new_sp = if cols >= 76 { " + New Split " } else { " + Split " };
+
+        let mut actions: Vec<(&str, TabHit, bool)> = Vec::new();
+        if fname.is_some() {
+            actions.push((dup_r, TabHit::DuplicateSplitRight, true));
+            actions.push((dup_b, TabHit::DuplicateSplitBelow, false));
+        }
+        if self.total_tab_count() > 1 {
+            actions.push((move_r, TabHit::PopOut, false));
+        }
+        actions.push((new_sp, TabHit::NewEmptySplit, false));
+
+        let cancel_lbl = " × ";
+        let cancel_w = str_width(cancel_lbl) + 1;
+        for (lbl, act, accent) in actions {
+            if rb.used + str_width(lbl) + cancel_w + 1 > cols {
+                break;
+            }
+            let x0 = rb.used;
+            let st = if accent {
+                Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+            } else {
+                Style::new().fg(t.fg).bg(t.pill_bg)
+            };
+            rb.push(lbl, st);
+            self.hits.push(HitBox {
+                row: row_idx,
+                x0,
+                x1: rb.used,
+                action: act,
+            });
+            rb.push(" ", Style::new().bg(t.bar_bg));
+        }
+        if cols > rb.used + cancel_w {
+            rb.push_spaces(cols - rb.used - cancel_w, t.bar_bg);
+        }
+        if rb.used + str_width(cancel_lbl) <= cols {
+            let cx0 = rb.used;
+            rb.push(cancel_lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+            self.hits.push(HitBox {
+                row: row_idx,
+                x0: cx0,
+                x1: rb.used,
+                action: TabHit::SplitMenuCancel,
+            });
+            rb.push(" ", Style::new().bg(t.bar_bg));
+        }
+        rb.finish(t.bar_bg)
+    }
+
     fn draw_outgoing_move_bar(&mut self, row_idx: usize, cols: usize, t: &Theme) -> String {
         let mut rb = RowBuf::new(row_idx + 1, cols, t.fg, t.bar_bg);
         let Some(om) = self.outgoing_move.clone() else {
@@ -5172,9 +5783,12 @@ impl EditorApp {
             let split_r = if cols >= 60 { " ◫ Right " } else { " → " };
             let split_l = if cols >= 68 { " ◫ Left " } else { " ← " };
             let split_b = if cols >= 74 { " ⬓ Split Below " } else { " ↓ " };
+            let dup_r = if cols >= 72 { " ⧉ Duplicate → " } else { " ⧉ → " };
             let cancel_lbl = " × ";
 
-            let actions: Vec<(&str, TabHit, bool)> = if is_bot {
+            let is_single_file = !om.all_tabs
+                && matches!(om.single_item, Some(UnifiedTab::Doc(id)) if self.doc_idx_by_id(id).is_some_and(|i| self.docs[i].mode != DocMode::Settings));
+            let mut actions: Vec<(&str, TabHit, bool)> = if is_bot {
                 vec![
                     (dock_lbl, TabHit::MoveSingleDock, true),
                     (split_r, TabHit::MoveSingleSplitRight, false),
@@ -5187,6 +5801,9 @@ impl EditorApp {
                     (split_b, TabHit::MoveSingleSplitBelow, false),
                 ]
             };
+            if is_single_file {
+                actions.push((dup_r, TabHit::MoveSingleDuplicateRight, false));
+            }
             for (lbl, act, accent) in actions {
                 if rb.used + str_width(lbl) + 5 > cols {
                     break;
@@ -5621,6 +6238,7 @@ impl EditorApp {
     }
 
     fn draw(&mut self, term: &RawTerminal, sz: TermSize) {
+        self.sync_open_tabs_manifest();
         self.hits.clear();
         self.top_tab_slots.clear();
         self.bot_tab_slots.clear();
@@ -5663,6 +6281,8 @@ impl EditorApp {
                 screen_rows.push(self.draw_outgoing_move_bar(0, cols, &t));
             } else if self.agent_menu_block.is_some() {
                 screen_rows.push(self.draw_agent_menu_bar(0, cols, &t));
+            } else if self.split_menu_open {
+                screen_rows.push(self.draw_split_menu_bar(0, cols, &t));
             } else {
                 let mut rb = RowBuf::new(1, cols, t.fg, t.bar_bg);
 
@@ -6944,13 +7564,21 @@ impl EditorApp {
                 "Map Ctrl+A/E/U to line start/end/kill for Rex Cmd+←/→ & Cmd+Backspace; Option+A selects all".into(),
                 s.macos_readline_keys,
             );
+            push_toggle(
+                &mut vis,
+                &mut toggle_vis_row,
+                8,
+                "Reuse Open Tab Across Panes",
+                "Focus an existing split pane when opening an already-open file (use ◫ ▾ Duplicate for copies)".into(),
+                s.reuse_open_tab,
+            );
             vis.push(VisLine::Blank);
 
             vis.push(VisLine::Section("SIDEBAR & WORKSPACE"));
             push_toggle(
                 &mut vis,
                 &mut toggle_vis_row,
-                8,
+                9,
                 "Follow Active File in Tree",
                 "Auto-expand and highlight the active editor file in the sidebar".into(),
                 s.follow_file,
@@ -6958,7 +7586,7 @@ impl EditorApp {
             push_toggle(
                 &mut vis,
                 &mut toggle_vis_row,
-                9,
+                10,
                 "Show Gitignored Files",
                 "Display gitignored files and folders dimmed in the sidebar tree".into(),
                 s.show_ignored,
@@ -6966,7 +7594,7 @@ impl EditorApp {
             push_toggle(
                 &mut vis,
                 &mut toggle_vis_row,
-                10,
+                11,
                 "Trust Current Workspace",
                 format!("Allow LSP servers, linters & Live Server in {repo_name}"),
                 trusted,
@@ -8571,9 +9199,8 @@ impl EditorApp {
             }
             bar_pills.push((" Diff ", TabHit::ToggleDiff, is_diff));
         }
-        if self.total_tab_count() > 1 && cols >= 64 {
-            bar_pills.push((" ◫ ", TabHit::PopOut, false));
-        }
+        let split_lbl = if cols >= 64 { " ◫ ▾ " } else { " ◫ " };
+        bar_pills.push((split_lbl, TabHit::ToggleSplitMenu, self.split_menu_open));
 
         let pills_w: usize = bar_pills.iter().map(|(s, _, _)| str_width(s) + 1).sum();
         let right = if doc.mode == DocMode::Image {
@@ -8724,8 +9351,37 @@ impl EditorApp {
                 }
                 return (true, false);
             }
-            Event::Focus(_) => {
+            Event::Focus(focused) => {
                 self.clear_held_mods();
+                if !focused && self.settings.autosave {
+                    let mut saved_paths: Vec<(PathBuf, Lang)> = Vec::new();
+                    let sibling_check: Vec<bool> = self
+                        .docs
+                        .iter()
+                        .map(|d| {
+                            d.dirty
+                                && !d.read_only
+                                && !d.disk_conflict
+                                && !self.sibling_copies_of(&d.path).is_empty()
+                        })
+                        .collect();
+                    for (d, should_flush) in self.docs.iter_mut().zip(sibling_check) {
+                        if should_flush && d.save(false).is_ok() {
+                            saved_paths.push((d.path.clone(), d.lang));
+                        }
+                    }
+                    if !saved_paths.is_empty() {
+                        if let Some(ref srv) = self.live_server {
+                            srv.notify_change();
+                        }
+                        self.notify_sidebar_refresh();
+                        for (p, lang) in saved_paths {
+                            self.notify_siblings_saved(&p);
+                            self.queue_lint(&p, lang);
+                        }
+                        return (true, true);
+                    }
+                }
                 return (true, false);
             }
             Event::ThemeColor { is_bg, rgb } => {
@@ -9005,6 +9661,10 @@ impl EditorApp {
                                     self.close_unified_tab(item);
                                     return (true, true);
                                 }
+                                TabHit::MarkdownLink { doc_idx, target } => {
+                                    self.open_markdown_link_opts(doc_idx, &target, sz, true);
+                                    return (true, true);
+                                }
                                 _ => {}
                             }
                         }
@@ -9019,6 +9679,16 @@ impl EditorApp {
                         }
                     }
                     MouseKind::Down(MouseBtn::Right) => {
+                        // Right-clicking a Markdown link opens it to the side!
+                        if let Some(TabHit::MarkdownLink { doc_idx, target }) = self
+                            .hits
+                            .iter()
+                            .find(|h| h.row == row && col >= h.x0 && col < h.x1)
+                            .map(|h| h.action.clone())
+                        {
+                            self.open_markdown_link_opts(doc_idx, &target, sz, true);
+                            return (true, true);
+                        }
                         // Right-clicking the live agent pill on Row 0 opens the inline Agent Action Bar!
                         if row == 0 {
                             if let Some(hit) = self
@@ -9122,6 +9792,11 @@ impl EditorApp {
                                         }
                                     }
                                 }
+                                return (true, true);
+                            }
+                            if let TabHit::MarkdownLink { doc_idx, target } = hit.action {
+                                let to_side = mods.cmd || mods.alt || mods.ctrl;
+                                self.open_markdown_link_opts(doc_idx, &target, sz, to_side);
                                 return (true, true);
                             }
                             // Arm intra-pane tab drag when pressing on a tab label (not its `×` close button!)
@@ -9244,7 +9919,7 @@ impl EditorApp {
                                 self.last_click = (row, col, now, clicks);
                                 self.click_body_pos_in(d_idx, btop, true, row, col, extend);
                                 if is_goto_def_click(mods) {
-                                    self.goto_definition();
+                                    self.goto_definition_opts(mods.alt);
                                 } else if !extend && clicks == 2 {
                                     let r = self.docs[d_idx].row;
                                     let c = self.docs[d_idx].col;
@@ -9367,7 +10042,7 @@ impl EditorApp {
                                     self.last_click = (row, col, now, clicks);
                                     self.click_body_pos(row, col, extend);
                                     if is_goto_def_click(mods) {
-                                        self.goto_definition();
+                                        self.goto_definition_opts(mods.alt);
                                     } else if !extend && clicks == 2 {
                                         let r = self.docs[d_idx].row;
                                         let c = self.docs[d_idx].col;
@@ -9810,6 +10485,20 @@ impl EditorApp {
                 self.set_msg("Editing unlocked for this external file");
             }
             TabHit::PopOut => self.pop_out_current(),
+            TabHit::ToggleSplitMenu => {
+                self.outgoing_move = None;
+                self.agent_menu_block = None;
+                self.split_menu_open = !self.split_menu_open;
+            }
+            TabHit::SplitMenuCancel => {
+                self.split_menu_open = false;
+            }
+            TabHit::DuplicateSplitRight => self.duplicate_current_to_split("horizontal", "after"),
+            TabHit::DuplicateSplitBelow => self.duplicate_current_to_split("vertical", "after"),
+            TabHit::NewEmptySplit => {
+                self.split_menu_open = false;
+                self.spawn_empty_split("horizontal", "after");
+            }
             TabHit::WelcomeFind => self.spawn_cli(&["palette"]),
             TabHit::WelcomeSearch => self.spawn_cli(&["grep"]),
             TabHit::WelcomeGit => self.spawn_cli(&["git"]),
@@ -9979,6 +10668,15 @@ impl EditorApp {
                     } else {
                         let items = self.outgoing_move_items(&om);
                         self.pop_out_items(&items, "vertical", "after");
+                    }
+                }
+            }
+            TabHit::MoveSingleDuplicateRight => {
+                if let Some(om) = self.outgoing_move.take() {
+                    if let Some(UnifiedTab::Doc(id)) = om.single_item {
+                        if let Some(idx) = self.doc_idx_by_id(id) {
+                            self.duplicate_doc_to_split(idx, "horizontal", "after");
+                        }
                     }
                 }
             }
@@ -10201,12 +10899,14 @@ impl EditorApp {
             self.jump_diagnostic(!mods.shift);
             return true;
         }
-        // Esc dismisses inline Agent Action Bar, Hunk Peek, or Info Peek if open
+        // Esc dismisses inline Split Menu, Agent Action Bar, Hunk Peek, or Info Peek if open
         if key == Key::Esc
-            && (self.agent_menu_block.is_some()
+            && (self.split_menu_open
+                || self.agent_menu_block.is_some()
                 || self.hunk_peek.is_some()
                 || self.info_peek.is_some())
         {
+            self.split_menu_open = false;
             self.agent_menu_block = None;
             self.hunk_peek = None;
             self.info_peek = None;
@@ -10238,6 +10938,7 @@ impl EditorApp {
                                 srv.notify_change();
                             }
                             self.notify_sidebar_refresh();
+                            self.notify_siblings_saved(&p);
                             self.set_msg("Saved");
                         }
                         Some(Err(e)) => self.set_msg(e),
@@ -10397,7 +11098,7 @@ impl EditorApp {
             return true;
         }
         if key == Key::F(12) {
-            self.goto_definition();
+            self.goto_definition_opts(mods.alt);
             return true;
         }
 
@@ -10908,19 +11609,65 @@ pub fn run_editor_with_opts(
                     col,
                     mode,
                     diff_base,
+                    anchor,
+                    back_spot,
                     ..
                 } => {
+                    if let Some(bs) = back_spot {
+                        app.back_stack.push(BackSpot {
+                            block_id: Some(bs.block_id),
+                            path: PathBuf::from(bs.path),
+                            line: bs.line,
+                            col: bs.col,
+                        });
+                        if app.back_stack.len() > 100 {
+                            app.back_stack.remove(0);
+                        }
+                    }
                     app.open_file(Path::new(&path), line, col, mode.as_deref(), diff_base);
+                    if let Some(frag) = anchor.filter(|f| !f.is_empty()) {
+                        let new_idx = app.active;
+                        let _ = app.scroll_to_md_anchor(new_idx, &frag, sz);
+                    }
                     dirty = true;
                 }
                 IpcMsg::Reload { path } => {
                     let root = app.root.clone();
+                    let target_canon = path
+                        .as_deref()
+                        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)));
+                    let mut conflict_seen = false;
+                    let mut refresh_diffs: Vec<(PathBuf, Option<String>)> = Vec::new();
+                    let mut refresh_lint: Vec<(PathBuf, Lang)> = Vec::new();
+                    let mut any_changed = false;
                     for d in &mut app.docs {
-                        if path.as_deref().is_none_or(|p| d.path == Path::new(p)) {
-                            d.reload(&root);
+                        if target_canon.as_ref().is_none_or(|p| &d.path == p) {
+                            let was_dirty = d.dirty;
+                            if d.reload_preserving_cache(&root) {
+                                any_changed = true;
+                                if was_dirty && d.disk_conflict {
+                                    conflict_seen = true;
+                                } else {
+                                    if d.mode == DocMode::Diff {
+                                        refresh_diffs.push((d.path.clone(), d.diff_base.clone()));
+                                    }
+                                    refresh_lint.push((d.path.clone(), d.lang));
+                                }
+                            }
                         }
                     }
-                    dirty = true;
+                    for (p, base) in refresh_diffs {
+                        app.queue_git(&p, base, true);
+                    }
+                    for (p, lang) in refresh_lint {
+                        app.queue_lint(&p, lang);
+                    }
+                    if conflict_seen {
+                        app.set_msg("File saved in another pane — Reload or Cmd+S to overwrite");
+                    }
+                    if any_changed {
+                        dirty = true;
+                    }
                 }
                 IpcMsg::GoToDef => {
                     app.goto_definition();
@@ -10933,6 +11680,18 @@ pub fn run_editor_with_opts(
                 IpcMsg::PopOut => {
                     app.pop_out_current();
                     dirty = true;
+                }
+                IpcMsg::DuplicateSplit { direction } => {
+                    let dir = if direction == "vertical" {
+                        "vertical"
+                    } else {
+                        "horizontal"
+                    };
+                    app.duplicate_current_to_split(dir, "after");
+                    dirty = true;
+                }
+                IpcMsg::SyncEditors { editor_ids } => {
+                    app.sibling_editor_ids = editor_ids;
                 }
                 IpcMsg::TrustWorkspace { .. } => {
                     app.settings = load_settings();
@@ -11145,6 +11904,9 @@ pub fn run_editor_with_opts(
                 srv.notify_change();
             }
             app.notify_sidebar_refresh();
+            for (p, _) in &to_lint {
+                app.notify_siblings_saved(p);
+            }
         }
         for (p, lang) in to_lint {
             app.queue_lint(&p, lang);
@@ -11368,12 +12130,20 @@ pub fn run_editor_with_opts(
 
     // Autosave any dirty tabs cleanly on pane close
     if app.settings.autosave {
+        let mut saved_on_exit = Vec::new();
         for d in &mut app.docs {
             if d.dirty && !d.disk_conflict {
-                let _ = d.save(false);
+                if d.save(false).is_ok() {
+                    saved_on_exit.push(d.path.clone());
+                }
             }
         }
+        for p in saved_on_exit {
+            app.notify_siblings_saved(&p);
+        }
     }
+    clear_open_tabs(&app.rex_block);
+    unregister_window_editor(&app.window_id, &app.rex_block);
     let _ = save_settings(&app.settings);
     if let Some(p) = sock_path {
         let _ = fs::remove_file(p);
@@ -12339,6 +13109,9 @@ mod tests {
 
     #[test]
     fn test_settings_tab_toggle_persist_and_open_json() {
+        let _guard = crate::ipc::TEST_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("rexbench-settingstab-{}", std::process::id()));
         let state = dir.join("state");
         let _ = fs::remove_dir_all(&dir);
@@ -12510,6 +13283,253 @@ mod tests {
         app.docs[ed_idx].scroll_by_opts(10, 0, 20, 0, false);
         assert_eq!(app.docs[ed_idx].scroll_y, 0);
 
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unified_split_menu_pill_and_actions() {
+        let dir = std::env::temp_dir().join(format!("rexbench-splitmenu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("one.rs");
+        let f2 = dir.join("two.rs");
+        fs::write(&f1, "fn one() {}\n").unwrap();
+        fs::write(&f2, "fn two() {}\n").unwrap();
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut p = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        let _wrd = unsafe { OwnedFd::from_raw_fd(p[0]) };
+        let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(p[1]) });
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
+        let sz = TermSize { cols: 100, rows: 24, px_w: 800, px_h: 480 };
+        let t = app.theme.clone();
+
+        // Even with 1 tab open, the unified `◫ ▾` split menu pill is present on the status bar
+        app.open_file(&f1, None, None, Some("edit"), None);
+        app.hits.clear();
+        let mut srows = Vec::new();
+        app.draw_status_bar(&mut srows, 23, 100, &t);
+        assert!(
+            app.hits.iter().any(|h| h.action == TabHit::ToggleSplitMenu),
+            "expected always-visible ToggleSplitMenu pill at 1 tab"
+        );
+
+        // Clicking ToggleSplitMenu opens the Row-0 split bar with Duplicate →, Duplicate ↓, New Split, × (no Move → at 1 tab)
+        app.run_hit(TabHit::ToggleSplitMenu, sz);
+        assert!(app.split_menu_open);
+        app.hits.clear();
+        let bar1 = app.draw_split_menu_bar(0, 100, &t);
+        assert!(bar1.contains("Duplicate"));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::DuplicateSplitRight));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::DuplicateSplitBelow));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::NewEmptySplit));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::SplitMenuCancel));
+        assert!(!app.hits.iter().any(|h| h.action == TabHit::PopOut));
+
+        // With 2 tabs open, Move → (`PopOut`) also appears inside the same unified split bar
+        app.open_file(&f2, None, None, Some("edit"), None);
+        app.hits.clear();
+        let _ = app.draw_split_menu_bar(0, 100, &t);
+        assert!(app.hits.iter().any(|h| h.action == TabHit::PopOut));
+
+        // Esc cleanly dismisses the split menu bar
+        app.handle_key(Key::Esc, Modifiers::default(), sz);
+        assert!(!app.split_menu_open);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reload_preserving_cache_minimal_diff_and_conflict_guard() {
+        let dir = std::env::temp_dir().join(format!("rexbench-syncsave-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("long.rs");
+        let mut content = String::new();
+        for i in 1..=40 {
+            content.push_str(&format!("let line_{i} = {i};\n"));
+        }
+        fs::write(&f, &content).unwrap();
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut p = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        let _wrd = unsafe { OwnedFd::from_raw_fd(p[0]) };
+        let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(p[1]) });
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
+        let t = app.theme.clone();
+        app.open_file(&f, Some(3), Some(1), Some("edit"), None);
+        let idx = app.active;
+        app.docs[idx].head_text = Some(content.clone());
+        app.docs[idx].diagnostics.push(Diagnostic {
+            line: 2,
+            is_error: false,
+            message: "unused".into(),
+        });
+        app.docs[idx].scroll_y = 0;
+
+        // Render initial 10-line viewport (lines 1..=10) into ScreenDiff
+        let mut rows_before = Vec::new();
+        app.draw_edit_body_at(idx, 1, &mut rows_before, 80, 10, &t);
+        let mut diff = ScreenDiff::default();
+        let _ = diff.diff(80, rows_before);
+
+        // Simulate sibling pane saving an edit FAR BELOW this viewport (line 35)
+        let updated = content.replace("let line_35 = 35;", "let line_35 = 999;");
+        fs::write(&f, &updated).unwrap();
+        assert!(app.docs[idx].reload_preserving_cache(&dir));
+
+        // Cached HEAD, diagnostics, cursor, scroll, and synchronous gutter marks are all preserved!
+        assert!(app.docs[idx].head_text.is_some());
+        assert_eq!(app.docs[idx].diagnostics.len(), 1);
+        assert_eq!(app.docs[idx].scroll_y, 0);
+        assert_eq!(app.docs[idx].row, 2);
+        assert!(app.docs[idx].gutter_marks.contains_key(&34));
+        assert!(!app.docs[idx].disk_conflict);
+
+        // Because the edit was outside lines 1..=10, ScreenDiff emits ZERO bytes for the editor body!
+        let mut rows_after = Vec::new();
+        app.draw_edit_body_at(idx, 1, &mut rows_after, 80, 10, &t);
+        let wire = diff.diff(80, rows_after);
+        assert!(wire.is_empty(), "expected 0 body bytes for off-viewport save, got {} bytes", wire.len());
+
+        // If this pane has unsaved edits, sibling save must flag disk_conflict and NOT clobber local buffer
+        app.docs[idx].insert_str("// local unsaved ");
+        assert!(app.docs[idx].dirty);
+        let updated2 = updated.replace("let line_36 = 36;", "let line_36 = 777;");
+        fs::write(&f, &updated2).unwrap();
+        assert!(app.docs[idx].reload_preserving_cache(&dir));
+        assert!(app.docs[idx].disk_conflict);
+        assert!(app.docs[idx].rope.to_string().contains("// local unsaved "));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_markdown_anchor_in_edit_mode_and_cross_pane_back_fallback() {
+        let dir = std::env::temp_dir().join(format!("rexbench-mdedit-anchor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc_a = dir.join("a.md");
+        let doc_b = dir.join("b.md");
+        fs::write(&doc_a, "# Intro\n\nSee [details](b.md#deep-dive)\n").unwrap();
+        fs::write(&doc_b, "# Top\n\nline 3\nline 4\nline 5\n\n## Deep Dive\n\nTarget text.\n").unwrap();
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut p = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        let _wrd = unsafe { OwnedFd::from_raw_fd(p[0]) };
+        let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(p[1]) });
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
+        let sz = TermSize { cols: 80, rows: 20, px_w: 640, px_h: 320 };
+
+        // Open b.md in Edit mode and scroll to `#deep-dive`
+        app.open_file(&doc_b, None, None, Some("edit"), None);
+        let idx = app.active;
+        assert!(app.scroll_to_md_anchor(idx, "deep-dive", sz));
+        assert_eq!(app.docs[idx].row, 6); // 0-indexed line of `## Deep Dive`
+
+        // Cross-pane BackSpot pointing at a closed/unreachable pane gracefully falls back to opening locally
+        app.back_stack.push(BackSpot {
+            block_id: Some("block:dead-pane-99999".into()),
+            path: doc_a.clone(),
+            line: 3,
+            col: 5,
+        });
+        app.go_back();
+        let cur = app.cur().unwrap();
+        assert!(cur.path.ends_with("a.md"));
+        assert_eq!(cur.row, 2);
+
+        // Verify Option+Click / Middle-click / Right-click on a MarkdownLink routes to a live sibling pane!
+        let _state_guard = crate::ipc::TEST_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let test_state = dir.join("state");
+        fs::create_dir_all(&test_state).unwrap();
+        let prev_state = std::env::var("REXBENCH_STATE").ok();
+        unsafe { std::env::set_var("REXBENCH_STATE", &test_state) };
+
+        let sib_blk = format!("blk-side-test-{}", std::process::id());
+        let sib_sock = pane_socket(&sib_blk);
+        let (sib_tx, sib_rx) = std::sync::mpsc::channel();
+        spawn_socket_server_with_fds(sib_sock.clone(), sib_tx, None).unwrap();
+
+        app.rex_block = format!("blk-src-test-{}", std::process::id());
+        app.window_id = format!("win-side-test-{}", std::process::id());
+        app.sibling_editor_ids = vec![app.rex_block.clone(), sib_blk.clone()];
+        app.open_file(&doc_a, None, None, None, None);
+        let a_idx = app.active;
+        let mut md_rows = Vec::new();
+        let t = app.theme.clone();
+        app.hits.clear();
+        app.draw_markdown_body_at(a_idx, 1, &mut md_rows, 80, 20, &t);
+        let link_hit = app
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, TabHit::MarkdownLink { .. }))
+            .cloned()
+            .expect("expected MarkdownLink hitbox");
+
+        // Option+LeftClick on `[details](b.md#deep-dive)` opens b.md in sib_blk without leaving a.md!
+        app.handle_event(
+            Event::Mouse {
+                kind: MouseKind::Down(MouseBtn::Left),
+                col: link_hit.x0,
+                row: link_hit.row,
+                mods: Modifiers { alt: true, ..Default::default() },
+            },
+            sz,
+        );
+        let (msg, _) = sib_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        match msg {
+            IpcMsg::Open { path, anchor, back_spot, .. } => {
+                assert!(path.ends_with("b.md"));
+                assert_eq!(anchor.as_deref(), Some("deep-dive"));
+                assert_eq!(back_spot.as_ref().map(|b| b.block_id.as_str()), Some(app.rex_block.as_str()));
+            }
+            other => panic!("expected IpcMsg::Open, got {other:?}"),
+        }
+        // Current pane stayed untouched on a.md!
+        assert!(app.cur().unwrap().path.ends_with("a.md"));
+
+        // Right-click on the same MarkdownLink also opens in the sibling pane!
+        app.handle_event(
+            Event::Mouse {
+                kind: MouseKind::Down(MouseBtn::Right),
+                col: link_hit.x0,
+                row: link_hit.row,
+                mods: Modifiers::default(),
+            },
+            sz,
+        );
+        let (msg2, _) = sib_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(msg2, IpcMsg::Open { ref path, .. } if path.ends_with("b.md")));
+
+        // Middle-click on the same MarkdownLink also opens in the sibling pane!
+        app.handle_event(
+            Event::Mouse {
+                kind: MouseKind::Down(MouseBtn::Middle),
+                col: link_hit.x0,
+                row: link_hit.row,
+                mods: Modifiers::default(),
+            },
+            sz,
+        );
+        let (msg3, _) = sib_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(msg3, IpcMsg::Open { ref path, .. } if path.ends_with("b.md")));
+
+        let _ = fs::remove_file(&sib_sock);
+        clear_open_tabs(&app.rex_block);
+        unregister_window_editor(&app.window_id, &app.rex_block);
+        match prev_state {
+            Some(v) => unsafe { std::env::set_var("REXBENCH_STATE", v) },
+            None => unsafe { std::env::remove_var("REXBENCH_STATE") },
+        }
         drop(app);
         let _ = fs::remove_dir_all(&dir);
     }

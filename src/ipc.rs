@@ -61,6 +61,22 @@ pub struct ExternalTermInfo {
     pub layer_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackSpotPayload {
+    pub block_id: String,
+    pub path: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTabEntry {
+    pub path: String,
+    /// `"edit"` | `"preview"` | `"diff"` | `"image"` | `"binary"`
+    pub mode: String,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcMsg {
@@ -76,9 +92,13 @@ pub enum IpcMsg {
         #[serde(default)]
         diff_base: Option<String>,
         #[serde(default)]
+        anchor: Option<String>,
+        #[serde(default)]
+        back_spot: Option<BackSpotPayload>,
+        #[serde(default)]
         focus: bool,
     },
-    /// Reload a file from disk (e.g. after File History restore).
+    /// Reload a file from disk (e.g. after File History restore or sibling save).
     Reload { path: Option<String> },
     /// Go to definition under cursor in this editor pane.
     GoToDef,
@@ -86,6 +106,16 @@ pub enum IpcMsg {
     GoBack,
     /// Pop current tab out into a new side-by-side editor pane.
     PopOut,
+    /// Open a duplicate view of the active file in a new split pane (`"horizontal"` | `"vertical"`).
+    DuplicateSplit {
+        #[serde(default = "default_horizontal")]
+        direction: String,
+    },
+    /// Sync the tab's placed `rb-editor` block IDs from guard into each editor pane.
+    SyncEditors {
+        #[serde(default)]
+        editor_ids: Vec<String>,
+    },
     /// Reveal a file in the sidebar tree.
     Reveal { path: String },
     /// Refresh sidebar (git status / missing panes / focus).
@@ -187,6 +217,9 @@ pub enum IpcMsg {
     Ping,
 }
 
+#[cfg(test)]
+pub static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("REXBENCH_STATE") {
         if !dir.is_empty() {
@@ -222,13 +255,15 @@ fn is_safe_owned_private_dir(dir: &Path, uid: u32) -> bool {
 }
 
 fn socket_dir() -> PathBuf {
+    let uid = unsafe { libc::geteuid() };
     let preferred = state_dir().join("sock");
     // Keep Unix socket path safely under macOS 104-byte SUN_LEN limit.
     if preferred.to_string_lossy().len() <= 64 {
         ensure_private_dir(&preferred);
-        return preferred;
+        if is_safe_owned_private_dir(&preferred, uid) {
+            return preferred;
+        }
     }
-    let uid = unsafe { libc::geteuid() };
     let candidate = std::env::temp_dir().join(format!("rexbench-u{uid}"));
     ensure_private_dir(&candidate);
     if is_safe_owned_private_dir(&candidate, uid) {
@@ -304,6 +339,283 @@ pub fn save_current_file(block_id: &str, path: &Path) {
 
 pub fn load_current_file(block_id: &str) -> Option<PathBuf> {
     read_state_file("current", &window_key(block_id)).map(PathBuf::from)
+}
+
+pub fn save_open_tabs(block_id: &str, entries: &[OpenTabEntry]) {
+    save_open_tabs_in(&state_dir(), block_id, entries);
+}
+
+pub fn clear_open_tabs(block_id: &str) {
+    clear_open_tabs_in(&state_dir(), block_id);
+}
+
+fn save_open_tabs_in(base: &Path, block_id: &str, entries: &[OpenTabEntry]) {
+    if block_id.is_empty() {
+        return;
+    }
+    let dir = base.join("open_tabs");
+    ensure_private_dir(&dir);
+    let key = window_key(block_id);
+    let path = dir.join(&key);
+    let Ok(body) = serde_json::to_string(entries) else {
+        return;
+    };
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
+    if fs::write(&tmp, body).is_ok() {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let _ = fs::rename(&tmp, &path);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn clear_open_tabs_in(base: &Path, block_id: &str) {
+    if block_id.is_empty() {
+        return;
+    }
+    let _ = fs::remove_file(base.join("open_tabs").join(window_key(block_id)));
+}
+
+fn load_open_tabs_in(base: &Path, block_id: &str) -> Vec<OpenTabEntry> {
+    if block_id.is_empty() {
+        return Vec::new();
+    }
+    fs::read_to_string(base.join("open_tabs").join(window_key(block_id)))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<OpenTabEntry>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_window_editors(window_id: &str, editor_ids: &[String]) {
+    save_window_editors_in(&state_dir(), window_id, editor_ids);
+}
+
+pub fn load_window_editors(window_id: &str) -> Vec<String> {
+    load_window_editors_in(&state_dir(), window_id)
+}
+
+pub fn clear_window_editors(window_id: &str) {
+    clear_window_editors_in(&state_dir(), window_id);
+}
+
+pub fn register_window_editor(window_id: &str, block_id: &str) {
+    register_window_editor_in(&state_dir(), window_id, block_id);
+}
+
+pub fn unregister_window_editor(window_id: &str, block_id: &str) {
+    unregister_window_editor_in(&state_dir(), window_id, block_id);
+}
+
+fn save_window_editors_in(base: &Path, window_id: &str, editor_ids: &[String]) {
+    if window_id.is_empty() {
+        return;
+    }
+    let dir = base.join("editors");
+    ensure_private_dir(&dir);
+    let key = window_key(window_id);
+    let path = dir.join(&key);
+    let mut body = String::new();
+    for id in editor_ids {
+        if !id.is_empty() {
+            body.push_str(id);
+            body.push('\n');
+        }
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
+    if fs::write(&tmp, body).is_ok() {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let _ = fs::rename(&tmp, &path);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn load_window_editors_in(base: &Path, window_id: &str) -> Vec<String> {
+    if window_id.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Ok(raw) = fs::read_to_string(base.join("editors").join(window_key(window_id))) {
+        for line in raw.lines() {
+            let s = line.trim();
+            if !s.is_empty() && !out.iter().any(|e| e == s) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn clear_window_editors_in(base: &Path, window_id: &str) {
+    if window_id.is_empty() {
+        return;
+    }
+    let _ = fs::remove_file(base.join("editors").join(window_key(window_id)));
+}
+
+fn register_window_editor_in(base: &Path, window_id: &str, block_id: &str) {
+    if window_id.is_empty() || block_id.is_empty() {
+        return;
+    }
+    let mut ids = load_window_editors_in(base, window_id);
+    if !ids.iter().any(|id| id == block_id) {
+        ids.push(block_id.to_string());
+        ids.sort();
+        save_window_editors_in(base, window_id, &ids);
+    }
+}
+
+fn unregister_window_editor_in(base: &Path, window_id: &str, block_id: &str) {
+    if window_id.is_empty() || block_id.is_empty() {
+        return;
+    }
+    let mut ids = load_window_editors_in(base, window_id);
+    let before = ids.len();
+    ids.retain(|id| id != block_id);
+    if ids.len() != before {
+        if ids.is_empty() {
+            clear_window_editors_in(base, window_id);
+        } else {
+            save_window_editors_in(base, window_id, &ids);
+        }
+    }
+}
+
+/// Rank candidate editor panes that already have `canon_path` open, ordered best-first:
+/// mode match (+4) > active/visible tab (+2) > currently focused pane (+1).
+pub fn rank_panes_with_open_file(
+    editors: &[String],
+    exclude_block: Option<&str>,
+    canon_path: &Path,
+    preferred_mode: Option<&str>,
+    focused_block: Option<&str>,
+) -> Vec<String> {
+    rank_panes_with_open_file_in(
+        &state_dir(),
+        editors,
+        exclude_block,
+        canon_path,
+        preferred_mode,
+        focused_block,
+    )
+}
+
+fn rank_panes_with_open_file_in(
+    base: &Path,
+    editors: &[String],
+    exclude_block: Option<&str>,
+    canon_path: &Path,
+    preferred_mode: Option<&str>,
+    focused_block: Option<&str>,
+) -> Vec<String> {
+    let mut scored: Vec<(u8, usize, String)> = Vec::new();
+    for (idx, blk) in editors.iter().enumerate() {
+        if exclude_block == Some(blk.as_str()) {
+            continue;
+        }
+        let entries = load_open_tabs_in(base, blk);
+        let Some(entry) = entries.iter().find(|e| Path::new(&e.path) == canon_path) else {
+            continue;
+        };
+        let mut score: u8 = 0;
+        if preferred_mode.is_some_and(|m| entry.mode == m) {
+            score += 4;
+        }
+        if entry.active {
+            score += 2;
+        }
+        if focused_block == Some(blk.as_str()) {
+            score += 1;
+        }
+        scored.push((score, idx, blk.clone()));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, blk)| blk).collect()
+}
+
+/// Return all sibling editor panes (excluding `exclude_block`) that have `canon_path` open.
+pub fn find_sibling_panes_with_file(
+    editors: &[String],
+    exclude_block: &str,
+    canon_path: &Path,
+) -> Vec<String> {
+    rank_panes_with_open_file_in(
+        &state_dir(),
+        editors,
+        Some(exclude_block),
+        canon_path,
+        None,
+        None,
+    )
+}
+
+/// Preferred mode hint for routing an open of `canon_path` across panes.
+pub fn preferred_open_mode(canon_path: &Path, explicit_mode: Option<&str>) -> Option<&'static str> {
+    match explicit_mode {
+        Some("edit") => Some("edit"),
+        Some("diff") => Some("diff"),
+        Some("preview") => Some("preview"),
+        _ => {
+            let ext = canon_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "md" | "markdown" | "mdx" | "mmd" | "mermaid") {
+                Some("preview")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Return ordered candidate `rb-editor` block IDs for opening `canon_path` in `window_id`.
+/// When `reuse_open_tab` is enabled in `Settings`, panes that already hold `canon_path` come first.
+pub fn open_target_candidates(
+    window_id: &str,
+    canon_path: &Path,
+    explicit_mode: Option<&str>,
+    editors_override: Option<&[String]>,
+) -> Vec<String> {
+    let focused = load_focused_editor(window_id);
+    let mut editors: Vec<String> = match editors_override {
+        Some(list) => list.to_vec(),
+        None => load_window_editors(window_id),
+    };
+    if let Some(ref f) = focused {
+        if !editors.iter().any(|e| e == f) {
+            editors.push(f.clone());
+        }
+    }
+    let mut out = Vec::new();
+    if load_settings().reuse_open_tab && !editors.is_empty() {
+        let pref = preferred_open_mode(canon_path, explicit_mode);
+        for blk in rank_panes_with_open_file(
+            &editors,
+            None,
+            canon_path,
+            pref,
+            focused.as_deref(),
+        ) {
+            if !out.contains(&blk) {
+                out.push(blk);
+            }
+        }
+    }
+    if let Some(f) = focused {
+        if editors.contains(&f) && !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    for blk in editors {
+        if !out.contains(&blk) {
+            out.push(blk);
+        }
+    }
+    out
 }
 
 pub fn set_sidebar_collapsed(window_id: &str, collapsed: bool) {
@@ -502,6 +814,8 @@ pub struct Settings {
     pub subword_navigation: bool,
     #[serde(default = "default_true")]
     pub macos_readline_keys: bool,
+    #[serde(default = "default_true")]
+    pub reuse_open_tab: bool,
     #[serde(default)]
     pub trusted_workspaces: Vec<String>,
     /// Optional custom LSP server commands keyed by file extension (e.g. `{"zig": ["zls"]}`).
@@ -522,6 +836,7 @@ impl Default for Settings {
             align_multiline_comments: true,
             subword_navigation: false,
             macos_readline_keys: true,
+            reuse_open_tab: true,
             trusted_workspaces: Vec::new(),
             lsp_servers: HashMap::new(),
         }
@@ -565,6 +880,10 @@ pub fn settings_path() -> PathBuf {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_horizontal() -> String {
+    "horizontal".to_string()
 }
 
 pub fn load_settings() -> Settings {
@@ -874,6 +1193,7 @@ mod tests {
         assert!(s.align_multiline_comments);
         assert!(!s.subword_navigation);
         assert!(s.macos_readline_keys);
+        assert!(s.reuse_open_tab);
 
         // Older settings.json without the new editor preference fields deserializes with defaults
         let old: Settings = serde_json::from_str(r#"{"soft_wrap": true}"#).unwrap();
@@ -882,6 +1202,7 @@ mod tests {
         assert!(old.continue_comments);
         assert!(old.align_multiline_comments);
         assert!(!old.subword_navigation);
+        assert!(old.reuse_open_tab);
 
         // Workspace trust / untrust roundtrip
         let tmp = std::env::temp_dir().join(format!("rexbench-trust-{}", std::process::id()));
@@ -909,6 +1230,13 @@ mod tests {
                 col: Some(3),
                 mode: None,
                 diff_base: None,
+                anchor: Some("intro".into()),
+                back_spot: Some(BackSpotPayload {
+                    block_id: "blk-src".into(),
+                    path: "/tmp/origin.md".into(),
+                    line: 10,
+                    col: 2,
+                }),
                 focus: true,
             },
             Duration::from_secs(2),
@@ -916,14 +1244,107 @@ mod tests {
         assert!(ok);
         let got = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         match got {
-            IpcMsg::Open { path, line, col, .. } => {
+            IpcMsg::Open {
+                path,
+                line,
+                col,
+                anchor,
+                back_spot,
+                ..
+            } => {
                 assert_eq!(path, "/tmp/demo.rs");
                 assert_eq!(line, Some(42));
                 assert_eq!(col, Some(3));
+                assert_eq!(anchor.as_deref(), Some("intro"));
+                assert_eq!(back_spot.as_ref().map(|b| b.block_id.as_str()), Some("blk-src"));
             }
             other => panic!("unexpected: {other:?}"),
         }
         let _ = fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn test_open_tabs_manifest_and_pane_ranking() {
+        let base = std::env::temp_dir().join(format!("rexbench-opentabs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let win = "win-1";
+        register_window_editor_in(&base, win, "blk-a");
+        register_window_editor_in(&base, win, "blk-b");
+        register_window_editor_in(&base, win, "blk-c");
+        assert_eq!(
+            load_window_editors_in(&base, win),
+            vec!["blk-a".to_string(), "blk-b".to_string(), "blk-c".to_string()]
+        );
+
+        let md = Path::new("/repo/docs/guide.md");
+        let rs = Path::new("/repo/src/lib.rs");
+        save_open_tabs_in(
+            &base,
+            "blk-a",
+            &[
+                OpenTabEntry {
+                    path: md.display().to_string(),
+                    mode: "edit".into(),
+                    active: true,
+                },
+                OpenTabEntry {
+                    path: rs.display().to_string(),
+                    mode: "edit".into(),
+                    active: false,
+                },
+            ],
+        );
+        save_open_tabs_in(
+            &base,
+            "blk-b",
+            &[OpenTabEntry {
+                path: md.display().to_string(),
+                mode: "preview".into(),
+                active: true,
+            }],
+        );
+        save_open_tabs_in(
+            &base,
+            "blk-c",
+            &[OpenTabEntry {
+                path: rs.display().to_string(),
+                mode: "edit".into(),
+                active: true,
+            }],
+        );
+
+        let editors = load_window_editors_in(&base, win);
+        // Markdown link prefers Preview pane (blk-b) over Edit pane (blk-a)
+        assert_eq!(
+            rank_panes_with_open_file_in(&base, &editors, None, md, Some("preview"), Some("blk-a")),
+            vec!["blk-b".to_string(), "blk-a".to_string()]
+        );
+        // Go-to-def / explicit Edit prefers Edit pane (blk-a) over Preview pane (blk-b)
+        assert_eq!(
+            rank_panes_with_open_file_in(&base, &editors, None, md, Some("edit"), Some("blk-b")),
+            vec!["blk-a".to_string(), "blk-b".to_string()]
+        );
+        // Active visible tab (blk-c) beats background tab in focused pane (blk-a)
+        assert_eq!(
+            rank_panes_with_open_file_in(&base, &editors, None, rs, None, Some("blk-a")),
+            vec!["blk-c".to_string(), "blk-a".to_string()]
+        );
+        // Excluding blk-a leaves only blk-c
+        assert_eq!(
+            rank_panes_with_open_file_in(&base, &editors, Some("blk-a"), rs, None, None),
+            vec!["blk-c".to_string()]
+        );
+
+        clear_open_tabs_in(&base, "blk-b");
+        unregister_window_editor_in(&base, win, "blk-b");
+        assert!(load_open_tabs_in(&base, "blk-b").is_empty());
+        assert_eq!(
+            load_window_editors_in(&base, win),
+            vec!["blk-a".to_string(), "blk-c".to_string()]
+        );
+        clear_window_editors_in(&base, win);
+        assert!(load_window_editors_in(&base, win).is_empty());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

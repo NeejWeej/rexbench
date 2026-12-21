@@ -161,10 +161,14 @@ mod tests {
 
     #[test]
     fn test_snapshot_and_restore() {
+        let _guard = crate::ipc::TEST_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("rexbench-hist-test-{}", std::process::id()));
         let state = dir.join("state");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&state).unwrap();
+        let prev_state = std::env::var("REXBENCH_STATE").ok();
         unsafe { std::env::set_var("REXBENCH_STATE", &state) };
         let file = dir.join("note.txt");
         fs::write(&file, "v1\n").unwrap();
@@ -175,6 +179,10 @@ mod tests {
         assert!(snaps[0].diff_lines > 0);
         restore_snapshot(&file, &snaps[0]).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "v1\n");
+        match prev_state {
+            Some(v) => unsafe { std::env::set_var("REXBENCH_STATE", v) },
+            None => unsafe { std::env::remove_var("REXBENCH_STATE") },
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

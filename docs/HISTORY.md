@@ -988,3 +988,72 @@ untested. No installation or deployment.
 - **Untested**: Live KaTeX rendering in a real browser against jsDelivr CDN
   (offline fallback and generated HTML/CSP were unit-tested) and macOS arm64
   client/server runtime (CI will validate macOS build on PR).
+
+## Cross-Pane Tab Reuse, Unified Split Menu & Sync-on-Save Duplicates (2026-12-21)
+
+- **What**:
+  - **Zero-subprocess cross-pane tab manifest & reuse (`src/ipc.rs`, `src/guard.rs`,
+    `src/editor.rs`, `src/sidebar.rs`, `src/modals/mod.rs`, `src/main.rs`)**:
+    - Each `rb-editor` pane publishes its open file tabs (canonical path,
+      active flag, `DocMode`) to `state_dir()/open_tabs/<block_id>` (cleaned up
+      on exit) while `guard.rs` keeps `state_dir()/editors/<window_id>` and
+      `IpcMsg::SyncEditors` in sync via Rex's event stream (zero polling, zero
+      `session.view` subprocesses on open/jump/save).
+    - Added `Settings::reuse_open_tab` (default ON, toggleable in `⚙ Settings`)
+      so Go-to-Definition, Markdown links, Sidebar clicks, Quick Open, Project
+      Search, and `rexbench open` focus an existing pane in the same tab that
+      already holds the file (ranking mode match > visible/active tab > focused
+      pane) instead of creating unintended duplicates.
+    - Extended `IpcMsg::Open` with optional Markdown `#anchor` (now scrolling
+      both Preview and Edit modes) and cross-pane `BackSpotPayload` so `◀ Back`
+      / `Ctrl+B` jumps focus right back to the origin pane (falling back locally
+      if the origin pane was closed). Fixed `cmd_editor_ipc` so `def`/`back`/
+      `popout`/`split --copy` do not steal focus back after cross-pane jumps.
+  - **Open links & definitions to the side (`src/editor.rs`, `src/keymap.rs`,
+    `src/modals/help.rs`)**:
+    - `Cmd+Click`, `Option+Click`, `Middle-click`, or `Right-click` on a
+      Markdown link (including same-document `#anchor` links) opens the target
+      in an adjacent sibling pane (preferring a sibling that already holds it,
+      otherwise any existing sibling pane, or spawning a right split if only one
+      editor pane exists) without moving the current pane.
+    - `Option+F12`, `Option+Cmd+Click`, and `Option+Ctrl+Click` invoke
+      Go-to-Definition to the side. Documented all gestures and `◫ ▾` split menu
+      shortcuts in `⚙ Settings → ⌨ Keyboard & Rex Notes` and the Help modal.
+  - **Always-visible unified `◫ ▾` split menu pill & Duplicate View
+    (`src/editor.rs`, `src/modals/palette.rs`, `src/main.rs`)**:
+    - Replaced the conditional `◫` button with an always-visible `◫ ▾` pill on
+      file status bars opening a lightweight Row-0 inline menu bar:
+      `⧉ Duplicate →`, `⧉ Duplicate ↓` (works even with 1 tab open),
+      `◫ Move →` (when >1 tab), and `+ New Split`.
+    - Also wired Duplicate View into right-click tab Move Mode (`⧉ Duplicate →`),
+      Quick Open `>` commands, and `rexbench split --copy` / `--copy-below`.
+  - **Bandwidth-friendly sync-on-save (`src/editor.rs`)**:
+    - Saves (manual `Cmd+S`, 1 s autosave, pane-close autosave, and `Focus(false)`
+      flush when Autosave is ON and a sibling holds the same file) broadcast
+      `IpcMsg::Reload` only to sibling panes holding that file.
+    - Added `Doc::reload_preserving_cache` to update the `Rope` in place while
+      preserving cached `head_text`, `diagnostics`, scroll/cursor, and `DocMode`
+      and recomputing `gutter_marks` synchronously — avoiding double-redraw
+      flicker so `ScreenDiff` transmits only changed screen rows (0 body bytes
+      for off-viewport edits or background tabs) and flagging `disk_conflict`
+      rather than clobbering unsaved edits in a sibling pane.
+- **Why**: Avoid scattering duplicate tabs across split panes when following
+  definitions/links or opening files, while making intentional side-by-side
+  views of the same file one click away and snappy over slow SSH links.
+- **Verified**:
+  - `cargo test --offline`: 80 unit tests + 10 CLI integration tests passing, 0
+    warnings (including `test_open_tabs_manifest_and_pane_ranking`,
+    `test_unified_split_menu_pill_and_actions`,
+    `test_reload_preserving_cache_minimal_diff_and_conflict_guard`, and
+    `test_markdown_anchor_in_edit_mode_and_cross_pane_back_fallback`).
+  - `cargo build --release --offline`: 2.9 MB release binary, 0 warnings;
+    `sh -n install.sh uninstall.sh` clean.
+  - Live headless Linux Rex E2E in an isolated temporary tab
+    (`REXBENCH_STATE=/tmp/...`): verified always-visible `◫ ▾` at 1 tab,
+    `rexbench split --copy`, `open_tabs` manifests, `rexbench open` pane reuse,
+    cross-pane Go-to-Definition + `◀ Back` focus return, synthetic SGR click on
+    Markdown link jumping across panes + scrolling to `#anchor`, FocusOut
+    flush sync-on-save across duplicate views, and 5.3–5.4 MB live `rb-editor`
+    RSS.
+- **Untested**: Physical macOS client clicks/Cmd keypresses, macOS arm64
+  runtime, and real high-latency SSH links.
