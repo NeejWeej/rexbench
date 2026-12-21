@@ -156,6 +156,7 @@ enum TabHit {
     LiveStartOrOpen,
     LiveStop,
     OpenDiffBrowser,
+    DismissExtLink,
     // Unified Row 0 Tabs (files + embedded terminals) & General Bottom Split Panel
     ToggleSidebar,
     TabScrollLeft,
@@ -1996,8 +1997,9 @@ struct EditorApp {
     live_server: Option<LiveServer>,
     live_url: Option<String>,
     live_remote_control_off: bool,
-    live_open_tx: Sender<(String, Result<(), String>)>,
-    live_open_rx: Receiver<(String, Result<(), String>)>,
+    ext_link_banner: Option<(String, Option<String>)>,
+    live_open_tx: Sender<(String, bool, Result<(), String>)>,
+    live_open_rx: Receiver<(String, bool, Result<(), String>)>,
     // Unified tabs (files + real embedded PTY terminals) & general top/bottom split
     next_doc_id: u64,
     tab_order: Vec<UnifiedTab>,
@@ -2115,7 +2117,7 @@ impl EditorApp {
         });
 
         let (lsp_tx, lsp_rx) = mpsc::channel::<(String, Option<LspClient>)>();
-        let (live_open_tx, live_open_rx) = mpsc::channel::<(String, Result<(), String>)>();
+        let (live_open_tx, live_open_rx) = mpsc::channel::<(String, bool, Result<(), String>)>();
         let (term_out_tx, term_out_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(64);
         let (ext_terms_tx, ext_terms_rx) = mpsc::channel::<Vec<ExternalTermInfo>>();
 
@@ -2192,6 +2194,7 @@ impl EditorApp {
             live_server: None,
             live_url: None,
             live_remote_control_off: false,
+            ext_link_banner: None,
             live_open_tx,
             live_open_rx,
             next_doc_id: 1,
@@ -2884,23 +2887,13 @@ impl EditorApp {
         if target.is_empty() {
             return;
         }
-        // External URLs open in the client's browser via `rex open`
+        // External URLs open in the client's browser via `rex open`, falling back cleanly
+        // to clipboard + clickable OSC 8 link if Remote Control is off (never silently dropped).
         if target.starts_with("http://")
             || target.starts_with("https://")
             || target.starts_with("mailto:")
         {
-            let url = target.to_string();
-            let sid = self.session_id.clone();
-            let wid = self.window_id.clone();
-            let blk = self.rex_block.clone();
-            thread::spawn(move || {
-                let _ = open_url(
-                    &url,
-                    (!sid.is_empty()).then_some(sid.as_str()),
-                    (!wid.is_empty()).then_some(wid.as_str()),
-                    (!blk.is_empty()).then_some(blk.as_str()),
-                );
-            });
+            self.spawn_external_url_open(target.to_string());
             self.set_msg(format!("Opening {target}"));
             return;
         }
@@ -5260,7 +5253,7 @@ impl EditorApp {
         let open_target = url;
         thread::spawn(move || {
             let res = open_url(&open_target, Some(&sid), Some(&wid), Some(&blk));
-            let _ = tx.send((open_target, res));
+            let _ = tx.send((open_target, true, res));
             unsafe {
                 let b = 1u8;
                 libc::write(wake_fd.as_raw_fd(), &b as *const u8 as *const libc::c_void, 1);
@@ -5268,6 +5261,27 @@ impl EditorApp {
         });
         // Keep the status-bar link pill steady in place (zero toast swap jitter).
         self.status_msg = None;
+    }
+
+    fn spawn_external_url_open(&mut self, url: String) {
+        let sid = self.session_id.clone();
+        let wid = self.window_id.clone();
+        let blk = self.rex_block.clone();
+        let tx = self.live_open_tx.clone();
+        let wake_fd = Arc::clone(&self.wake_fd);
+        thread::spawn(move || {
+            let res = open_url(
+                &url,
+                (!sid.is_empty()).then_some(sid.as_str()),
+                (!wid.is_empty()).then_some(wid.as_str()),
+                (!blk.is_empty()).then_some(blk.as_str()),
+            );
+            let _ = tx.send((url, false, res));
+            unsafe {
+                let b = 1u8;
+                libc::write(wake_fd.as_raw_fd(), &b as *const u8 as *const libc::c_void, 1);
+            }
+        });
     }
 
     fn start_or_open_live_server(&mut self, override_path: Option<&Path>) {
@@ -8467,7 +8481,18 @@ impl EditorApp {
                                 hr == screen_row && hc >= x0 && hc < x0 + seg_w
                             });
                         let st = if is_hov { seg.style.bold() } else { seg.style };
-                        rb.push(&seg.text, st);
+                        if let Some(ref target) = seg.link {
+                            let is_ext = target.starts_with("http://")
+                                || target.starts_with("https://")
+                                || target.starts_with("mailto:");
+                            if is_ext {
+                                rb.push_link(&seg.text, target, st);
+                            } else {
+                                rb.push(&seg.text, st);
+                            }
+                        } else {
+                            rb.push(&seg.text, st);
+                        }
                         let x1 = rb.used;
                         if let Some(ref target) = seg.link {
                             if x1 > x0 {
@@ -9063,6 +9088,46 @@ impl EditorApp {
                 rows_out.push(rb.finish(t.bar_bg));
                 return;
             }
+        }
+
+        if let Some((ref url, ref err_opt)) = self.ext_link_banner.clone() {
+            rb.push(" ", Style::new().bg(t.bar_bg));
+            let close_lbl = " × ";
+            let close_w = str_width(close_lbl) + 1;
+            let hint = match err_opt {
+                Some(err) => format!(" · {err} (copied)"),
+                None => " · Cmd+Click to open (copied)".to_string(),
+            };
+            let max_url_w = cols.saturating_sub(close_w + 10).clamp(16, 72);
+            let url_lbl = format!(" ↗ {} ", truncate(url, max_url_w));
+            rb.push_link(
+                &url_lbl,
+                url,
+                Style::new().fg(t.link).bg(t.pill_bg).underline(),
+            );
+            let rem = cols.saturating_sub(rb.used + close_w + 1);
+            if rem > 4 {
+                rb.push(
+                    &truncate(&hint, rem),
+                    Style::new().fg(t.dim_fg).bg(t.bar_bg),
+                );
+            }
+            if cols > rb.used + close_w {
+                rb.push_spaces(cols - rb.used - close_w, t.bar_bg);
+            }
+            if rb.used + str_width(close_lbl) <= cols {
+                let cx0 = rb.used;
+                rb.push(close_lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+                self.hits.push(HitBox {
+                    row: row_idx,
+                    x0: cx0,
+                    x1: rb.used,
+                    action: TabHit::DismissExtLink,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
+            }
+            rows_out.push(rb.finish(t.bar_bg));
+            return;
         }
 
         let Some(doc) = self.top_doc_idx().and_then(|i| self.docs.get(i)) else {
@@ -9857,17 +9922,7 @@ impl EditorApp {
                                 None
                             };
                             if let Some(url) = link_url {
-                                let sid = self.session_id.clone();
-                                let wid = self.window_id.clone();
-                                let blk = self.rex_block.clone();
-                                thread::spawn(move || {
-                                    let _ = open_url(
-                                        &url,
-                                        (!sid.is_empty()).then_some(sid.as_str()),
-                                        (!wid.is_empty()).then_some(wid.as_str()),
-                                        (!blk.is_empty()).then_some(blk.as_str()),
-                                    );
-                                });
+                                self.spawn_external_url_open(url);
                                 return (true, true);
                             }
                             if let Some(tm) = self.term_by_id_mut(tid) {
@@ -10568,6 +10623,7 @@ impl EditorApp {
             TabHit::LiveStartOrOpen => self.start_or_open_live_server(None),
             TabHit::LiveStop => self.stop_live_server(),
             TabHit::OpenDiffBrowser => self.open_diff_in_browser(None, None, true),
+            TabHit::DismissExtLink => self.ext_link_banner = None,
             TabHit::TermSelect(id) => self.select_term_tab(id),
             TabHit::TermClose(id) => self.close_term_tab(id),
             TabHit::ToggleSidebar => self.spawn_cli(&["sidebar"]),
@@ -10899,14 +10955,16 @@ impl EditorApp {
             self.jump_diagnostic(!mods.shift);
             return true;
         }
-        // Esc dismisses inline Split Menu, Agent Action Bar, Hunk Peek, or Info Peek if open
+        // Esc dismisses inline Split Menu, External Link Banner, Agent Action Bar, Hunk Peek, or Info Peek if open
         if key == Key::Esc
             && (self.split_menu_open
+                || self.ext_link_banner.is_some()
                 || self.agent_menu_block.is_some()
                 || self.hunk_peek.is_some()
                 || self.info_peek.is_some())
         {
             self.split_menu_open = false;
+            self.ext_link_banner = None;
             self.agent_menu_block = None;
             self.hunk_peek = None;
             self.info_peek = None;
@@ -11482,23 +11540,38 @@ pub fn run_editor_with_opts(
                 dirty = true;
             }
         }
-        while let Ok((url, res)) = app.live_open_rx.try_recv() {
+        while let Ok((url, is_live, res)) = app.live_open_rx.try_recv() {
             match res {
                 Ok(()) => {
-                    if app.live_remote_control_off {
-                        app.live_remote_control_off = false;
+                    if is_live {
+                        if app.live_remote_control_off {
+                            app.live_remote_control_off = false;
+                            dirty = true;
+                        }
+                    } else if app.ext_link_banner.is_some() {
+                        app.ext_link_banner = None;
                         dirty = true;
                     }
                 }
                 Err(err) => {
-                    if err.contains("not accepting actions") || err.contains("Remote Control") {
-                        // Steady, non-jittering status-bar hint instead of a flashing toast!
-                        if !app.live_remote_control_off {
-                            app.live_remote_control_off = true;
+                    let rc_off = err.contains("not accepting actions")
+                        || err.contains("Remote Control");
+                    if is_live {
+                        if rc_off {
+                            // Steady, non-jittering status-bar hint instead of a flashing toast!
+                            if !app.live_remote_control_off {
+                                app.live_remote_control_off = true;
+                                dirty = true;
+                            }
+                        } else {
+                            app.set_msg(format!("Live Server {url} · {err}"));
                             dirty = true;
                         }
                     } else {
-                        app.set_msg(format!("Live Server {url} · {err}"));
+                        // Never silently drop external URL open failures: copy URL & show clickable OSC 8 link!
+                        clipboard_set(&url);
+                        app.status_msg = None;
+                        app.ext_link_banner = Some((url, (!rc_off).then_some(err)));
                         dirty = true;
                     }
                 }
@@ -13530,6 +13603,52 @@ mod tests {
             Some(v) => unsafe { std::env::set_var("REXBENCH_STATE", v) },
             None => unsafe { std::env::remove_var("REXBENCH_STATE") },
         }
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_external_markdown_link_osc8_and_fallback_banner() {
+        let dir = std::env::temp_dir().join(format!("rexbench-extlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("paper.md");
+        fs::write(&md, "See [arXiv paper](https://arxiv.org/abs/2601.00001) and [local](paper.md).\n").unwrap();
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut p = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        let _wrd = unsafe { OwnedFd::from_raw_fd(p[0]) };
+        let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(p[1]) });
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
+        let sz = TermSize { cols: 100, rows: 20, px_w: 800, px_h: 400 };
+        let t = app.theme.clone();
+
+        app.open_file(&md, None, None, None, None);
+        let mut rows = Vec::new();
+        app.draw_markdown_body_at(0, 1, &mut rows, 100, 16, &t);
+        let joined = rows.join("\n");
+        // External HTTPS link emits native OSC 8 hyperlink for Cmd+Click without Remote Control!
+        assert!(
+            joined.contains("\x1b]8;;https://arxiv.org/abs/2601.00001\x1b\\"),
+            "expected OSC 8 hyperlink on external markdown link"
+        );
+        // Relative local link does NOT emit OSC 8
+        assert!(!joined.contains("\x1b]8;;paper.md\x1b\\"));
+
+        // External link fallback banner renders clickable OSC 8 URL + Cmd+Click hint + dismiss pill
+        app.ext_link_banner = Some(("https://arxiv.org/abs/2601.00001".into(), None));
+        let mut srows = Vec::new();
+        app.hits.clear();
+        app.draw_status_bar(&mut srows, 19, 100, &t);
+        assert!(srows[0].contains("\x1b]8;;https://arxiv.org/abs/2601.00001\x1b\\"));
+        assert!(srows[0].contains("Cmd+Click"));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::DismissExtLink));
+
+        // Esc dismisses the banner cleanly
+        app.handle_key(Key::Esc, Modifiers::default(), sz);
+        assert!(app.ext_link_banner.is_none());
+
         drop(app);
         let _ = fs::remove_dir_all(&dir);
     }

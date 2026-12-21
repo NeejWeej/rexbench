@@ -1057,3 +1057,30 @@ untested. No installation or deployment.
     RSS.
 - **Untested**: Physical macOS client clicks/Cmd keypresses, macOS arm64
   runtime, and real high-latency SSH links.
+
+## External Links: Native OSC 8 Hyperlinks & Remote-Control-Free Fallback (2026-12-21)
+
+- **What**:
+  - **Native OSC 8 on external Markdown links (`src/editor.rs`, `src/theme.rs`,
+    `src/rex.rs`)**:
+    - Wrapped external `http://`, `https://`, and `mailto:` links in
+      `draw_markdown_body_at` with `RowBuf::push_link` (OSC 8 hyperlinks), so
+      `Cmd+Click` directly on any external link in Markdown Preview opens it
+      natively via Rex without needing Remote Control enabled.
+    - Enabled `mailto:` in `RowBuf::push_link` and `rex::open_url`.
+  - **Honest error reporting + clickable status-bar fallback (`src/editor.rs`)**:
+    - Routed external `open_url` calls (Markdown links & embedded terminal
+      OSC 8 clicks) through `live_open_tx`/`live_open_rx` instead of silently
+      discarding errors.
+    - When `rex open` fails (e.g., Remote Control is off), Rexbench
+      automatically copies the URL to clipboard (OSC 52) and renders a steady
+      clickable OSC 8 link banner on the status bar (`↗ <url> · Cmd+Click to
+      open (copied) ×`, dismissible via `×` or `Esc`).
+- **Why**: Previously, clicking external URLs in Markdown Preview displayed
+  `"Opening <url>"` and silently failed whenever Rex Remote Control was off.
+- **Verified**:
+  - `cargo test --offline`: 81 unit tests + 10 CLI integration tests passing, 0
+    warnings (including `test_external_markdown_link_osc8_and_fallback_banner`).
+  - `cargo build --release --offline`: 2.9 MB release binary, 0 warnings;
+    `sh -n install.sh uninstall.sh` clean.
+- **Untested**: Physical macOS Rex client `Cmd+Click` on rendered OSC 8 links.
