@@ -1072,10 +1072,10 @@ untested. No installation or deployment.
     - Routed external `open_url` calls (Markdown links & embedded terminal
       OSC 8 clicks) through `live_open_tx`/`live_open_rx` instead of silently
       discarding errors.
-    - When `rex open` fails (e.g., Remote Control is off), Rexbench
-      automatically copies the URL to clipboard (OSC 52) and renders a steady
-      clickable OSC 8 link banner on the status bar (`↗ <url> · Cmd+Click to
-      open (copied) ×`, dismissible via `×` or `Esc`).
+    - When `rex open` fails (e.g., Remote Control is off), Rexbench leaves the
+      clipboard untouched and renders a steady clickable OSC 8 link banner on
+      the status bar (`↗ <url> · Cmd+Click to open  [ Copy ]  [ × ]`,
+      dismissible via `×` or `Esc`).
 - **Why**: Previously, clicking external URLs in Markdown Preview displayed
   `"Opening <url>"` and silently failed whenever Rex Remote Control was off.
 - **Verified**:

@@ -156,6 +156,7 @@ enum TabHit {
     LiveStartOrOpen,
     LiveStop,
     OpenDiffBrowser,
+    CopyExtLink,
     DismissExtLink,
     // Unified Row 0 Tabs (files + embedded terminals) & General Bottom Split Panel
     ToggleSidebar,
@@ -9092,28 +9093,40 @@ impl EditorApp {
 
         if let Some((ref url, ref err_opt)) = self.ext_link_banner.clone() {
             rb.push(" ", Style::new().bg(t.bar_bg));
+            let copy_lbl = " Copy ";
             let close_lbl = " × ";
-            let close_w = str_width(close_lbl) + 1;
+            let right_w = str_width(copy_lbl) + 1 + str_width(close_lbl) + 1;
             let hint = match err_opt {
-                Some(err) => format!(" · {err} (copied)"),
-                None => " · Cmd+Click to open (copied)".to_string(),
+                Some(err) => format!(" · {err}"),
+                None => " · Cmd+Click to open".to_string(),
             };
-            let max_url_w = cols.saturating_sub(close_w + 10).clamp(16, 72);
+            let max_url_w = cols.saturating_sub(right_w + 10).clamp(16, 72);
             let url_lbl = format!(" ↗ {} ", truncate(url, max_url_w));
             rb.push_link(
                 &url_lbl,
                 url,
                 Style::new().fg(t.link).bg(t.pill_bg).underline(),
             );
-            let rem = cols.saturating_sub(rb.used + close_w + 1);
+            let rem = cols.saturating_sub(rb.used + right_w + 1);
             if rem > 4 {
                 rb.push(
                     &truncate(&hint, rem),
                     Style::new().fg(t.dim_fg).bg(t.bar_bg),
                 );
             }
-            if cols > rb.used + close_w {
-                rb.push_spaces(cols - rb.used - close_w, t.bar_bg);
+            if cols > rb.used + right_w {
+                rb.push_spaces(cols - rb.used - right_w, t.bar_bg);
+            }
+            if rb.used + str_width(copy_lbl) + str_width(close_lbl) + 1 <= cols {
+                let cpx0 = rb.used;
+                rb.push(copy_lbl, Style::new().fg(t.fg).bg(t.pill_bg));
+                self.hits.push(HitBox {
+                    row: row_idx,
+                    x0: cpx0,
+                    x1: rb.used,
+                    action: TabHit::CopyExtLink,
+                });
+                rb.push(" ", Style::new().bg(t.bar_bg));
             }
             if rb.used + str_width(close_lbl) <= cols {
                 let cx0 = rb.used;
@@ -10623,6 +10636,12 @@ impl EditorApp {
             TabHit::LiveStartOrOpen => self.start_or_open_live_server(None),
             TabHit::LiveStop => self.stop_live_server(),
             TabHit::OpenDiffBrowser => self.open_diff_in_browser(None, None, true),
+            TabHit::CopyExtLink => {
+                if let Some((url, _)) = self.ext_link_banner.take() {
+                    clipboard_set(&url);
+                    self.set_msg("Copied link to clipboard");
+                }
+            }
             TabHit::DismissExtLink => self.ext_link_banner = None,
             TabHit::TermSelect(id) => self.select_term_tab(id),
             TabHit::TermClose(id) => self.close_term_tab(id),
@@ -11568,8 +11587,8 @@ pub fn run_editor_with_opts(
                             dirty = true;
                         }
                     } else {
-                        // Never silently drop external URL open failures: copy URL & show clickable OSC 8 link!
-                        clipboard_set(&url);
+                        // Never silently drop external URL open failures or clobber clipboard:
+                        // show clickable OSC 8 URL + explicit [ Copy ] button on the status bar.
                         app.status_msg = None;
                         app.ext_link_banner = Some((url, (!rc_off).then_some(err)));
                         dirty = true;
@@ -13636,13 +13655,14 @@ mod tests {
         // Relative local link does NOT emit OSC 8
         assert!(!joined.contains("\x1b]8;;paper.md\x1b\\"));
 
-        // External link fallback banner renders clickable OSC 8 URL + Cmd+Click hint + dismiss pill
+        // External link fallback banner renders clickable OSC 8 URL + Cmd+Click hint + explicit Copy & dismiss pills
         app.ext_link_banner = Some(("https://arxiv.org/abs/2601.00001".into(), None));
         let mut srows = Vec::new();
         app.hits.clear();
         app.draw_status_bar(&mut srows, 19, 100, &t);
         assert!(srows[0].contains("\x1b]8;;https://arxiv.org/abs/2601.00001\x1b\\"));
         assert!(srows[0].contains("Cmd+Click"));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::CopyExtLink));
         assert!(app.hits.iter().any(|h| h.action == TabHit::DismissExtLink));
 
         // Esc dismisses the banner cleanly
