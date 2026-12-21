@@ -177,6 +177,10 @@ pub enum IpcMsg {
     },
     /// Ask this `rb-editor` pane to exit cleanly after all its tabs have been safely transferred.
     ClosePane,
+    /// Open or focus the interactive `⚙ Settings` tab inside this editor pane.
+    OpenSettings,
+    /// Notify sibling editor/sidebar panes that `settings.json` was updated.
+    SettingsChanged,
     /// Refresh integrated terminal tabs (legacy no-op for compatibility).
     RefreshTerms,
     /// Lightweight liveness check.
@@ -486,6 +490,18 @@ pub struct Settings {
     pub autosave: bool,
     #[serde(default)]
     pub soft_wrap: bool,
+    #[serde(default = "default_true")]
+    pub scroll_beyond_last_line: bool,
+    #[serde(default = "default_true")]
+    pub auto_close_pairs: bool,
+    #[serde(default = "default_true")]
+    pub continue_comments: bool,
+    #[serde(default = "default_true")]
+    pub align_multiline_comments: bool,
+    #[serde(default)]
+    pub subword_navigation: bool,
+    #[serde(default = "default_true")]
+    pub macos_readline_keys: bool,
     #[serde(default)]
     pub trusted_workspaces: Vec<String>,
     /// Optional custom LSP server commands keyed by file extension (e.g. `{"zig": ["zls"]}`).
@@ -500,6 +516,12 @@ impl Default for Settings {
             follow_file: true,
             autosave: true,
             soft_wrap: false,
+            scroll_beyond_last_line: true,
+            auto_close_pairs: true,
+            continue_comments: true,
+            align_multiline_comments: true,
+            subword_navigation: false,
+            macos_readline_keys: true,
             trusted_workspaces: Vec::new(),
             lsp_servers: HashMap::new(),
         }
@@ -523,6 +545,22 @@ impl Settings {
             save_settings(self);
         }
     }
+
+    pub fn untrust_workspace(&mut self, root: &Path) {
+        let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let before = self.trusted_workspaces.len();
+        self.trusted_workspaces.retain(|t| {
+            let tp = Path::new(t);
+            canon != tp && !canon.starts_with(tp)
+        });
+        if self.trusted_workspaces.len() != before {
+            save_settings(self);
+        }
+    }
+}
+
+pub fn settings_path() -> PathBuf {
+    state_dir().join("settings.json")
 }
 
 fn default_true() -> bool {
@@ -830,6 +868,32 @@ mod tests {
         assert!(s.follow_file);
         assert!(s.show_ignored);
         assert!(!s.soft_wrap);
+        assert!(s.scroll_beyond_last_line);
+        assert!(s.auto_close_pairs);
+        assert!(s.continue_comments);
+        assert!(s.align_multiline_comments);
+        assert!(!s.subword_navigation);
+        assert!(s.macos_readline_keys);
+
+        // Older settings.json without the new editor preference fields deserializes with defaults
+        let old: Settings = serde_json::from_str(r#"{"soft_wrap": true}"#).unwrap();
+        assert!(old.soft_wrap);
+        assert!(old.auto_close_pairs);
+        assert!(old.continue_comments);
+        assert!(old.align_multiline_comments);
+        assert!(!old.subword_navigation);
+
+        // Workspace trust / untrust roundtrip
+        let tmp = std::env::temp_dir().join(format!("rexbench-trust-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let mut s2 = Settings::default();
+        assert!(!s2.is_workspace_trusted(&tmp));
+        s2.trusted_workspaces
+            .push(fs::canonicalize(&tmp).unwrap().display().to_string());
+        assert!(s2.is_workspace_trusted(&tmp));
+        s2.untrust_workspace(&tmp);
+        assert!(!s2.is_workspace_trusted(&tmp));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -31,13 +31,17 @@ use crate::ipc::{
     DropZone, ExternalTermInfo, IpcMsg, Settings, TransferDocPayload, TransferTermPayload,
     is_inplace_editor, is_sidebar_collapsed, load_settings, pane_socket, save_current_file,
     save_focused_editor, save_settings, send_msg, send_msg_with_fds, send_msg_with_fds_wait,
-    spawn_socket_server_with_fds,
+    settings_path, spawn_socket_server_with_fds,
+};
+use crate::keymap::{
+    CompatAction, KEYBOARD_REFERENCE_SECTIONS, is_extend_selection_click, is_goto_def_click,
+    resolve_editor_compat,
 };
 use crate::liveserver::LiveServer;
 use crate::lsp::{
     Diagnostic, LspClient, find_symbol_definition, lint_python_file, server_label_for, word_at_col,
 };
-use crate::markdown::{RenderedLine, render_markdown};
+use crate::markdown::{RenderedLine, render_markdown, slugify_heading};
 use crate::rex::{
     LABEL_EDITOR, LABEL_SIDEBAR, are_direct_siblings, close_block, focus_block, move_block,
     new_split, open_url, query_external_terms, session_view, sibling_editors, swap_blocks, whoami,
@@ -47,17 +51,20 @@ use crate::syntax::{
     Lang, LexState, Span, advance_lex_state, highlight_line, highlight_line_with_state,
 };
 use crate::term::{
-    Event, Key, Modifiers, MouseBtn, MouseKind, RawTerminal, TermSize, clipboard_get,
+    Event, Key, ModKey, Modifiers, MouseBtn, MouseKind, RawTerminal, TermSize, clipboard_get,
     clipboard_set, drain_stdin, parse_events_opts, take_resized,
 };
 use crate::theme::{
     CursorState, LineInput, Rgb, RowBuf, ScreenDiff, Style, Theme, icon_for, str_width, truncate,
+    word_left_col, word_right_col,
 };
 use crate::vterm::{EmbeddedTerm, TransferredTerm, encode_key, encode_mouse_sgr};
 
 const MAX_EDIT_BYTES: u64 = 4 * 1024 * 1024;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(1000);
 const HISTORY_THROTTLE: Duration = Duration::from_secs(120);
+const SETTINGS_ITEM_COUNT: usize = 11;
+const SETTINGS_TOTAL_LINES: usize = 56;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocMode {
@@ -66,6 +73,7 @@ pub enum DocMode {
     Diff,
     Image,
     Binary,
+    Settings,
 }
 
 #[derive(Debug, Clone)]
@@ -107,7 +115,13 @@ enum TabHit {
     WelcomeFind,
     WelcomeSearch,
     WelcomeGit,
+    WelcomeSettings,
     WelcomeHelp,
+    OpenSettings,
+    SettingsSubTab(u8),
+    SettingsToggle(usize),
+    SettingsOpenJson,
+    MarkdownLink { doc_idx: usize, target: String },
     // Inline Find & Replace bar pills
     FindBox,
     ReplaceBox,
@@ -433,6 +447,49 @@ impl Doc {
         }
     }
 
+    pub fn new_settings() -> Self {
+        Self {
+            id: 0,
+            path: PathBuf::from("Settings"),
+            rope: Rope::new(),
+            lang: Lang::Plain,
+            mode: DocMode::Settings,
+            diff_base: None,
+            diff_lines: Vec::new(),
+            gutter_marks: HashMap::new(),
+            head_text: None,
+            gutter_dirty: false,
+            row: 0,
+            col: 0,
+            anchor: None,
+            scroll_y: 0,
+            scroll_x: 0,
+            max_line_w: 0,
+            follow_cursor: false,
+            dirty: false,
+            external: false,
+            read_only: true,
+            crlf: false,
+            final_nl: false,
+            indent_unit: "    ".to_string(),
+            last_edit: None,
+            disk_mtime: None,
+            last_saved_at: None,
+            disk_conflict: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            md_cache: None,
+            syn_cache: HashMap::new(),
+            syn_states: Vec::new(),
+            syn_theme_key: (Rgb(0, 0, 0), Rgb(0, 0, 0)),
+            image: None,
+            diagnostics: Vec::new(),
+            last_disk_check: Instant::now(),
+            last_history_snap: None,
+            edit_rev: 0,
+        }
+    }
+
     pub fn to_transfer_payload(&self) -> TransferDocPayload {
         let mode = match self.mode {
             DocMode::Edit => "edit",
@@ -440,10 +497,11 @@ impl Doc {
             DocMode::Diff => "diff",
             DocMode::Image => "image",
             DocMode::Binary => "binary",
+            DocMode::Settings => "settings",
         };
         TransferDocPayload {
             path: self.path.display().to_string(),
-            text: if self.mode == DocMode::Image || self.mode == DocMode::Binary {
+            text: if matches!(self.mode, DocMode::Image | DocMode::Binary | DocMode::Settings) {
                 String::new()
             } else {
                 self.rope.to_string()
@@ -462,13 +520,17 @@ impl Doc {
     }
 
     pub fn from_transfer_payload(p: TransferDocPayload, root: &Path) -> Self {
+        if p.mode == "settings" {
+            let mut doc = Self::new_settings();
+            doc.scroll_y = p.scroll_y;
+            return doc;
+        }
         let req_mode = match p.mode.as_str() {
             "edit" | "diff" | "preview" => Some(p.mode.as_str()),
             _ => None,
         };
         let mut doc = Self::open(PathBuf::from(&p.path), root, req_mode, p.diff_base.clone());
-        if doc.mode != DocMode::Image
-            && doc.mode != DocMode::Binary
+        if !matches!(doc.mode, DocMode::Image | DocMode::Binary | DocMode::Settings)
             && (p.dirty || !p.text.is_empty())
         {
             doc.rope = Rope::from_str(&p.text);
@@ -722,7 +784,99 @@ impl Doc {
         true
     }
 
-    pub fn insert_char(&mut self, ch: char) {
+    pub fn insert_char_smart(&mut self, ch: char, auto_close_pairs: bool) {
+        let pair_close = |c: char| -> Option<char> {
+            match c {
+                '(' => Some(')'),
+                '[' => Some(']'),
+                '{' => Some('}'),
+                '"' => Some('"'),
+                '\'' => Some('\''),
+                '`' => Some('`'),
+                _ => None,
+            }
+        };
+        let is_quote = matches!(ch, '"' | '\'' | '`');
+        let is_closing_bracket = matches!(ch, ')' | ']' | '}');
+
+        if auto_close_pairs {
+            // 1. Typing an opener or quote with text selected wraps the selection!
+            if let Some(close) = pair_close(ch) {
+                if let Some((a, b)) = self.selection_ordered() {
+                    let i0 = self.pos_to_char_idx(a.0, a.1);
+                    let i1 = self.pos_to_char_idx(b.0, b.1);
+                    let sel_text: String = self.rope.slice(i0..i1).chars().collect();
+                    let sel_len = sel_text.chars().count();
+                    self.before_mutate(false);
+                    self.rope.remove(i0..i1);
+                    let wrapped = format!("{ch}{sel_text}{close}");
+                    self.rope.insert(i0, &wrapped);
+                    // Keep the inner wrapped text selected (VS Code convention)
+                    let (ar, ac) = self.char_idx_to_pos(i0 + 1);
+                    let (er, ec) = self.char_idx_to_pos(i0 + 1 + sel_len);
+                    self.anchor = Some((ar, ac));
+                    self.row = er;
+                    self.col = ec;
+                    self.after_mutate();
+                    return;
+                }
+            }
+
+            // 2. Skip over an existing matching closing char right under the cursor
+            let line = self.line_str(self.row);
+            let chars: Vec<char> = line.chars().collect();
+            let col = self.col.min(chars.len());
+            let prev = if col > 0 { Some(chars[col - 1]) } else { None };
+            let next = chars.get(col).copied();
+            let escaped = {
+                let mut bs = 0usize;
+                let mut k = col;
+                while k > 0 && chars[k - 1] == '\\' {
+                    bs += 1;
+                    k -= 1;
+                }
+                bs % 2 == 1
+            };
+
+            if (is_closing_bracket || (is_quote && !escaped)) && next == Some(ch) {
+                self.col = col + 1;
+                self.anchor = None;
+                self.follow_cursor = true;
+                return;
+            }
+
+            // 3. Auto-insert matching closer when context is clean
+            if let Some(close) = pair_close(ch) {
+                let should_close = if is_quote {
+                    let prev_ok = !escaped
+                        && !prev.is_some_and(|p| p.is_alphanumeric() || p == '_' || p == ch)
+                        && !(ch == '\''
+                            && self.lang == Lang::Rust
+                            && matches!(prev, Some('&' | '<')));
+                    let next_ok = !next.is_some_and(|n| n.is_alphanumeric() || n == '_' || n == ch);
+                    prev_ok && next_ok
+                } else {
+                    match next {
+                        None => true,
+                        Some(n) => {
+                            n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':' | '.')
+                        }
+                    }
+                };
+                if should_close {
+                    self.before_mutate(false);
+                    let idx = self.pos_to_char_idx(self.row, self.col);
+                    let pair = format!("{ch}{close}");
+                    self.rope.insert(idx, &pair);
+                    let (r, c) = self.char_idx_to_pos(idx + 1);
+                    self.row = r;
+                    self.col = c;
+                    self.after_mutate();
+                    return;
+                }
+            }
+        }
+
         self.before_mutate(!ch.is_whitespace());
         self.delete_selection_raw();
         let idx = self.pos_to_char_idx(self.row, self.col);
@@ -747,7 +901,12 @@ impl Doc {
         self.after_mutate();
     }
 
+    #[cfg(test)]
     pub fn newline_smart(&mut self) {
+        self.newline_smart_opts(true);
+    }
+
+    pub fn newline_smart_opts(&mut self, continue_comments: bool) {
         self.before_mutate(false);
         self.delete_selection_raw();
         let line = self.line_str(self.row);
@@ -758,6 +917,39 @@ impl Doc {
         let after: String = chars[col..].iter().collect();
         let btrim = before.trim_end();
         let atrim = after.trim_start();
+
+        // Comment continuation on Enter (with clean exit on empty comment line)
+        if continue_comments {
+            if let Some(marker) = self.lang.line_comment() {
+                let trimmed_before = before.trim_start();
+                if trimmed_before.starts_with(marker) {
+                    let effective = if marker == "//" && trimmed_before.starts_with("///") {
+                        "///"
+                    } else if marker == "//" && trimmed_before.starts_with("//!") {
+                        "//!"
+                    } else {
+                        marker
+                    };
+                    if trimmed_before.trim() == effective && atrim.is_empty() {
+                        // Pressing Enter on an empty `// ` / `# ` line cleanly exits the comment
+                        let line_start = self.rope.line_to_char(self.row);
+                        let line_end = line_start + chars.len();
+                        let lead_chars = leading.chars().count();
+                        self.rope.remove(line_start + lead_chars..line_end);
+                        self.col = lead_chars;
+                        self.after_mutate();
+                        return;
+                    }
+                    let cont = format!("{leading}{effective} ");
+                    let idx = self.pos_to_char_idx(self.row, self.col);
+                    self.rope.insert(idx, &format!("\n{cont}"));
+                    self.row += 1;
+                    self.col = cont.chars().count();
+                    self.after_mutate();
+                    return;
+                }
+            }
+        }
 
         let opens_block = btrim.ends_with('{')
             || btrim.ends_with('[')
@@ -788,7 +980,7 @@ impl Doc {
         self.after_mutate();
     }
 
-    pub fn backspace(&mut self) {
+    pub fn backspace_opts(&mut self, auto_close_pairs: bool) {
         if self.selection_ordered().is_some() {
             self.before_mutate(false);
             self.delete_selection_raw();
@@ -799,9 +991,25 @@ impl Doc {
             return;
         }
         self.before_mutate(false);
-        // Smart dedent if cursor is in leading spaces
         let line = self.line_str(self.row);
-        let before: String = line.chars().take(self.col).collect();
+        let chars: Vec<char> = line.chars().collect();
+        let col = self.col.min(chars.len());
+        // Delete both sides of an empty auto-closed pair: `(|)`, `[|]`, `{|}`, `"|"`, `'|'`, `` `|` ``
+        if auto_close_pairs && col > 0 && col < chars.len() {
+            let is_pair = matches!(
+                (chars[col - 1], chars[col]),
+                ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'') | ('`', '`')
+            );
+            if is_pair {
+                let idx = self.pos_to_char_idx(self.row, col);
+                self.rope.remove(idx - 1..idx + 1);
+                self.col = col - 1;
+                self.after_mutate();
+                return;
+            }
+        }
+        // Smart dedent if cursor is in leading spaces
+        let before: String = chars[..col].iter().collect();
         let step = self.indent_unit.chars().count();
         if !before.is_empty()
             && self.indent_unit != "\t"
@@ -813,16 +1021,219 @@ impl Doc {
             } else {
                 before.len() % step
             };
-            let idx = self.pos_to_char_idx(self.row, self.col);
+            let idx = self.pos_to_char_idx(self.row, col);
             self.rope.remove(idx - del..idx);
-            self.col -= del;
+            self.col = col - del;
         } else {
-            let idx = self.pos_to_char_idx(self.row, self.col);
+            let idx = self.pos_to_char_idx(self.row, col);
             if idx > 0 {
                 self.rope.remove(idx - 1..idx);
                 let (r, c) = self.char_idx_to_pos(idx - 1);
                 self.row = r;
                 self.col = c;
+            }
+        }
+        self.after_mutate();
+    }
+
+    pub fn delete_word_left(&mut self, subword: bool) {
+        if self.selection_ordered().is_some() {
+            self.before_mutate(false);
+            self.delete_selection_raw();
+            self.after_mutate();
+            return;
+        }
+        if self.row == 0 && self.col == 0 {
+            return;
+        }
+        self.before_mutate(false);
+        let idx1 = self.pos_to_char_idx(self.row, self.col);
+        if self.col == 0 {
+            // Join with previous line (delete the newline)
+            self.rope.remove(idx1 - 1..idx1);
+            let (r, c) = self.char_idx_to_pos(idx1 - 1);
+            self.row = r;
+            self.col = c;
+        } else {
+            let chars: Vec<char> = self.line_str(self.row).chars().collect();
+            let target = word_left_col(&chars, self.col, subword);
+            let idx0 = self.pos_to_char_idx(self.row, target);
+            self.rope.remove(idx0..idx1);
+            self.col = target;
+        }
+        self.after_mutate();
+    }
+
+    pub fn delete_word_right(&mut self, subword: bool) {
+        if self.selection_ordered().is_some() {
+            self.before_mutate(false);
+            self.delete_selection_raw();
+            self.after_mutate();
+            return;
+        }
+        let idx0 = self.pos_to_char_idx(self.row, self.col);
+        if idx0 >= self.rope.len_chars() {
+            return;
+        }
+        self.before_mutate(false);
+        let chars: Vec<char> = self.line_str(self.row).chars().collect();
+        if self.col >= chars.len() {
+            // Join with next line (delete the newline)
+            self.rope.remove(idx0..idx0 + 1);
+        } else {
+            let target = word_right_col(&chars, self.col, subword);
+            let idx1 = self.pos_to_char_idx(self.row, target);
+            self.rope.remove(idx0..idx1);
+        }
+        self.after_mutate();
+    }
+
+    pub fn delete_to_line_start(&mut self) {
+        if self.selection_ordered().is_some() {
+            self.before_mutate(false);
+            self.delete_selection_raw();
+            self.after_mutate();
+            return;
+        }
+        if self.col == 0 {
+            self.backspace_opts(false);
+            return;
+        }
+        self.before_mutate(false);
+        let idx0 = self.pos_to_char_idx(self.row, 0);
+        let idx1 = self.pos_to_char_idx(self.row, self.col);
+        self.rope.remove(idx0..idx1);
+        self.col = 0;
+        self.after_mutate();
+    }
+
+    pub fn delete_to_line_end(&mut self) {
+        if self.selection_ordered().is_some() {
+            self.before_mutate(false);
+            self.delete_selection_raw();
+            self.after_mutate();
+            return;
+        }
+        let len = self.line_len_chars(self.row);
+        if self.col >= len {
+            self.delete_fwd();
+            return;
+        }
+        self.before_mutate(false);
+        let idx0 = self.pos_to_char_idx(self.row, self.col);
+        let idx1 = self.pos_to_char_idx(self.row, len);
+        self.rope.remove(idx0..idx1);
+        self.after_mutate();
+    }
+
+    fn active_line_range(&self) -> (usize, usize) {
+        match self.selection_ordered() {
+            Some((a, b)) => {
+                let end_r = if b.0 > a.0 && b.1 == 0 { b.0 - 1 } else { b.0 };
+                (a.0, end_r)
+            }
+            None => (self.row, self.row),
+        }
+    }
+
+    pub fn delete_lines(&mut self) {
+        let (r0, r1) = self.active_line_range();
+        self.before_mutate(false);
+        if r1 + 1 < self.line_count() {
+            let start = self.rope.line_to_char(r0);
+            let end = self.rope.line_to_char(r1 + 1);
+            self.rope.remove(start..end);
+            self.row = r0;
+        } else if r0 > 0 {
+            let start = self.pos_to_char_idx(r0 - 1, self.line_len_chars(r0 - 1));
+            self.rope.remove(start..self.rope.len_chars());
+            self.row = r0 - 1;
+        } else {
+            self.rope.remove(0..self.rope.len_chars());
+            self.row = 0;
+        }
+        self.anchor = None;
+        self.col = self.col.min(self.line_len_chars(self.row));
+        self.after_mutate();
+    }
+
+    pub fn insert_line_below(&mut self) {
+        self.before_mutate(false);
+        self.anchor = None;
+        let line = self.line_str(self.row);
+        let lead: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let eol = self.pos_to_char_idx(self.row, self.line_len_chars(self.row));
+        self.rope.insert(eol, &format!("\n{lead}"));
+        self.row += 1;
+        self.col = lead.chars().count();
+        self.after_mutate();
+    }
+
+    pub fn insert_line_above(&mut self) {
+        self.before_mutate(false);
+        self.anchor = None;
+        let line = self.line_str(self.row);
+        let lead: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let bol = self.rope.line_to_char(self.row);
+        self.rope.insert(bol, &format!("{lead}\n"));
+        self.col = lead.chars().count();
+        self.after_mutate();
+    }
+
+    pub fn move_lines(&mut self, dir: isize) {
+        let (r0, r1) = self.active_line_range();
+        let total = self.line_count();
+        if dir < 0 {
+            if r0 == 0 {
+                return;
+            }
+            self.before_mutate(false);
+            let mut lines: Vec<String> = (r0 - 1..=r1).map(|r| self.line_str(r)).collect();
+            let first = lines.remove(0);
+            lines.push(first);
+            let start = self.rope.line_to_char(r0 - 1);
+            let end = self.pos_to_char_idx(r1, self.line_len_chars(r1));
+            self.rope.remove(start..end);
+            self.rope.insert(start, &lines.join("\n"));
+            self.row = self.row.saturating_sub(1);
+            if let Some((ar, ac)) = self.anchor {
+                self.anchor = Some((ar.saturating_sub(1), ac));
+            }
+            self.after_mutate();
+        } else if dir > 0 {
+            if r1 + 1 >= total {
+                return;
+            }
+            self.before_mutate(false);
+            let mut lines: Vec<String> = (r0..=r1 + 1).map(|r| self.line_str(r)).collect();
+            let last = lines.pop().unwrap();
+            lines.insert(0, last);
+            let start = self.rope.line_to_char(r0);
+            let end = self.pos_to_char_idx(r1 + 1, self.line_len_chars(r1 + 1));
+            self.rope.remove(start..end);
+            self.rope.insert(start, &lines.join("\n"));
+            self.row += 1;
+            if let Some((ar, ac)) = self.anchor {
+                self.anchor = Some((ar + 1, ac));
+            }
+            self.after_mutate();
+        }
+    }
+
+    pub fn copy_lines(&mut self, dir: isize) {
+        let (r0, r1) = self.active_line_range();
+        let count = r1 - r0 + 1;
+        let block = (r0..=r1)
+            .map(|r| self.line_str(r))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.before_mutate(false);
+        let eol = self.pos_to_char_idx(r1, self.line_len_chars(r1));
+        self.rope.insert(eol, &format!("\n{block}"));
+        if dir > 0 {
+            self.row += count;
+            if let Some((ar, ac)) = self.anchor {
+                self.anchor = Some((ar + count, ac));
             }
         }
         self.after_mutate();
@@ -904,17 +1315,74 @@ impl Doc {
         self.after_mutate();
     }
 
+    #[cfg(test)]
     pub fn toggle_comment(&mut self) {
-        let prefix = self.lang.comment_prefix();
+        self.toggle_comment_opts(true);
+    }
+
+    pub fn toggle_comment_opts(&mut self, align_multiline: bool) {
+        let (prefix, suffix) = self.lang.comment_delimiters();
         let trimmed_prefix = prefix.trim_end();
-        let (r0, r1) = match self.selection_ordered() {
-            Some((a, b)) => (a.0, b.0),
-            None => (self.row, self.row),
-        };
+        let trimmed_suffix = suffix.trim_start();
+        let plen = prefix.chars().count();
+        let (r0, r1) = self.active_line_range();
+
+        let any_non_empty = (r0..=r1).any(|r| !self.line_str(r).trim().is_empty());
+
+        // Single empty/whitespace-only line (or selection of only empty lines):
+        // always insert comment at existing indentation and place cursor right after prefix!
+        if !any_non_empty {
+            self.before_mutate(false);
+            for r in (r0..=r1).rev() {
+                let l = self.line_str(r);
+                let lead = l.chars().take_while(|c| c.is_whitespace()).count();
+                let start = self.rope.line_to_char(r) + lead;
+                let ins = if suffix.is_empty() {
+                    prefix.to_string()
+                } else {
+                    format!("{prefix}{suffix}")
+                };
+                self.rope.insert(start, &ins);
+                if r == self.row {
+                    self.col = lead + plen;
+                }
+                if let Some((ar, ac)) = self.anchor {
+                    if r == ar && ac >= lead {
+                        self.anchor = Some((ar, ac + plen));
+                    }
+                }
+            }
+            self.after_mutate();
+            return;
+        }
+
         let all_commented = (r0..=r1).all(|r| {
             let l = self.line_str(r);
-            l.trim().is_empty() || l.trim_start().starts_with(trimmed_prefix)
+            let t = l.trim();
+            if t.is_empty() {
+                true
+            } else if suffix.is_empty() {
+                t.starts_with(trimmed_prefix)
+            } else {
+                t.starts_with(trimmed_prefix) && t.ends_with(trimmed_suffix)
+            }
         });
+
+        let aligned_lead = if !all_commented && align_multiline && r1 > r0 {
+            (r0..=r1)
+                .filter_map(|r| {
+                    let l = self.line_str(r);
+                    if l.trim().is_empty() {
+                        None
+                    } else {
+                        Some(l.chars().take_while(|c| c.is_whitespace()).count())
+                    }
+                })
+                .min()
+        } else {
+            None
+        };
+
         self.before_mutate(false);
         for r in (r0..=r1).rev() {
             let l = self.line_str(r);
@@ -922,21 +1390,70 @@ impl Doc {
                 continue;
             }
             let lead = l.chars().take_while(|c| c.is_whitespace()).count();
-            let start = self.rope.line_to_char(r) + lead;
+            let line_start = self.rope.line_to_char(r);
             if all_commented {
+                // Remove trailing block suffix first (if any) so indices stay valid
+                if !suffix.is_empty() {
+                    let line_chars = l.chars().count();
+                    let rtrim_len = l.trim_end().chars().count();
+                    let head_part: String = l.chars().take(rtrim_len).collect();
+                    let suf_rem = if head_part.ends_with(suffix) {
+                        suffix.chars().count()
+                    } else if head_part.ends_with(trimmed_suffix) {
+                        trimmed_suffix.chars().count()
+                    } else {
+                        0
+                    };
+                    if suf_rem > 0 && rtrim_len >= lead + suf_rem {
+                        let s0 = line_start + rtrim_len - suf_rem;
+                        self.rope.remove(s0..line_start + rtrim_len);
+                        let new_len = line_chars - suf_rem;
+                        if r == self.row {
+                            self.col = self.col.min(new_len);
+                        }
+                        if let Some((ar, ac)) = self.anchor {
+                            if r == ar {
+                                self.anchor = Some((ar, ac.min(new_len)));
+                            }
+                        }
+                    }
+                }
                 let rest: String = l.chars().skip(lead).collect();
                 let rem = if rest.starts_with(prefix) {
-                    prefix.chars().count()
+                    plen
                 } else if rest.starts_with(trimmed_prefix) {
                     trimmed_prefix.chars().count()
                 } else {
                     0
                 };
                 if rem > 0 {
+                    let start = line_start + lead;
                     self.rope.remove(start..start + rem);
+                    if r == self.row && self.col > lead {
+                        self.col = self.col.saturating_sub(rem).max(lead);
+                    }
+                    if let Some((ar, ac)) = self.anchor {
+                        if r == ar && ac > lead {
+                            self.anchor = Some((ar, ac.saturating_sub(rem).max(lead)));
+                        }
+                    }
                 }
             } else {
+                let ins_col = aligned_lead.unwrap_or(lead);
+                if !suffix.is_empty() {
+                    let eol = line_start + l.chars().count();
+                    self.rope.insert(eol, suffix);
+                }
+                let start = line_start + ins_col;
                 self.rope.insert(start, prefix);
+                if r == self.row && self.col >= ins_col {
+                    self.col += plen;
+                }
+                if let Some((ar, ac)) = self.anchor {
+                    if r == ar && ac >= ins_col {
+                        self.anchor = Some((ar, ac + plen));
+                    }
+                }
             }
         }
         self.after_mutate();
@@ -1024,18 +1541,59 @@ impl Doc {
         }
     }
 
-    pub fn scroll_by(&mut self, dy: isize, dx: isize, body_h: usize, max_x: usize) {
-        self.follow_cursor = false;
-        let max_y = match self.mode {
-            DocMode::Edit => self.line_count().saturating_sub(body_h.min(self.line_count()).saturating_sub(3).max(1)),
-            DocMode::Diff => self.diff_lines.len().saturating_sub(body_h),
-            DocMode::MarkdownPreview => self
-                .md_cache
-                .as_ref()
-                .map(|c| c.3.len().saturating_sub(body_h))
-                .unwrap_or(usize::MAX),
+    pub fn max_scroll_y(&self, body_h: usize, scroll_beyond: bool) -> usize {
+        let bh = body_h.max(1);
+        match self.mode {
+            DocMode::Edit => {
+                let total = self.line_count();
+                if scroll_beyond {
+                    // Keep the last real line comfortably visible at top with virtual `~` space below
+                    total.saturating_sub(2.min(total))
+                } else {
+                    total.saturating_sub(bh)
+                }
+            }
+            DocMode::Diff => {
+                let total = self.diff_lines.len();
+                if scroll_beyond {
+                    total.saturating_sub(3.min(total))
+                } else {
+                    total.saturating_sub(bh)
+                }
+            }
+            DocMode::MarkdownPreview => {
+                // +1 for the top breathing-room row above the document
+                let total = self
+                    .md_cache
+                    .as_ref()
+                    .map(|c| c.3.len() + 1)
+                    .unwrap_or(0);
+                if scroll_beyond {
+                    total.saturating_sub(3.min(total))
+                } else {
+                    total.saturating_sub(bh)
+                }
+            }
+            DocMode::Settings => SETTINGS_TOTAL_LINES.saturating_sub(bh),
             _ => 0,
-        };
+        }
+    }
+
+    #[cfg(test)]
+    pub fn scroll_by(&mut self, dy: isize, dx: isize, body_h: usize, max_x: usize) {
+        self.scroll_by_opts(dy, dx, body_h, max_x, true);
+    }
+
+    pub fn scroll_by_opts(
+        &mut self,
+        dy: isize,
+        dx: isize,
+        body_h: usize,
+        max_x: usize,
+        scroll_beyond: bool,
+    ) {
+        self.follow_cursor = false;
+        let max_y = self.max_scroll_y(body_h, scroll_beyond);
         if dy < 0 {
             self.scroll_y = self.scroll_y.saturating_sub((-dy) as usize);
         } else if dy > 0 {
@@ -1048,35 +1606,26 @@ impl Doc {
         }
     }
 
-    pub fn move_word(&mut self, dir: isize, select: bool) {
+    pub fn move_word_opts(&mut self, dir: isize, select: bool, subword: bool) {
         let line = self.line_str(self.row);
         let chars: Vec<char> = line.chars().collect();
-        let mut c = self.col.min(chars.len());
+        let c = self.col.min(chars.len());
         if dir > 0 {
             if c >= chars.len() && self.row + 1 < self.line_count() {
                 self.move_to(self.row + 1, 0, select);
                 return;
             }
-            while c < chars.len() && is_word(chars[c]) {
-                c += 1;
-            }
-            while c < chars.len() && !is_word(chars[c]) {
-                c += 1;
-            }
+            let next_c = word_right_col(&chars, c, subword);
+            self.move_to(self.row, next_c, select);
         } else {
             if c == 0 && self.row > 0 {
                 let prev_len = self.line_len_chars(self.row - 1);
                 self.move_to(self.row - 1, prev_len, select);
                 return;
             }
-            while c > 0 && !is_word(chars[c - 1]) {
-                c -= 1;
-            }
-            while c > 0 && is_word(chars[c - 1]) {
-                c -= 1;
-            }
+            let prev_c = word_left_col(&chars, c, subword);
+            self.move_to(self.row, prev_c, select);
         }
-        self.move_to(self.row, c, select);
     }
 
     pub fn select_word_at(&mut self, row: usize, col: usize) {
@@ -1101,7 +1650,7 @@ impl Doc {
     }
 
     pub fn save(&mut self, force: bool) -> Result<(), String> {
-        if self.mode == DocMode::Image || self.mode == DocMode::Binary {
+        if matches!(self.mode, DocMode::Image | DocMode::Binary | DocMode::Settings) {
             return Ok(());
         }
         if !force && self.disk_conflict {
@@ -1128,6 +1677,9 @@ impl Doc {
     }
 
     pub fn check_disk(&mut self, root: &Path) -> bool {
+        if self.mode == DocMode::Settings {
+            return false;
+        }
         if self.last_disk_check.elapsed() < Duration::from_secs(2) {
             return false;
         }
@@ -1146,6 +1698,9 @@ impl Doc {
     }
 
     pub fn reload(&mut self, root: &Path) {
+        if self.mode == DocMode::Settings {
+            return;
+        }
         let keep_row = self.row;
         let keep_col = self.col;
         let keep_scroll = self.scroll_y;
@@ -1330,6 +1885,8 @@ struct EditorApp {
     back_stack: Vec<BackSpot>,
     closed_tabs: Vec<ClosedTab>,
     settings: Settings,
+    settings_cursor: usize,
+    settings_tab: u8, // 0 = Preferences, 1 = Keyboard & Rex Notes
     theme: Theme,
     term_bg: Option<Rgb>,
     term_fg: Option<Rgb>,
@@ -1350,6 +1907,13 @@ struct EditorApp {
     dragging_scrollbar: bool,
     dragging_bot_scrollbar: bool,
     dragging_hscrollbar: bool,
+    // Track live held Shift / Cmd via Kitty keyboard standalone modifier events (`>31u`)
+    // so Shift+Click selection and Cmd+Click Go-to-Definition work even when SGR mouse
+    // omits Shift/Cmd bits!
+    shift_l: bool,
+    shift_r: bool,
+    cmd_l: bool,
+    cmd_r: bool,
     lsp_clients: HashMap<String, LspClient>,
     lsp_starting: HashSet<String>,
     lsp_failed: HashSet<String>,
@@ -1513,6 +2077,8 @@ impl EditorApp {
             back_stack: Vec::new(),
             closed_tabs: Vec::new(),
             settings: load_settings(),
+            settings_cursor: 0,
+            settings_tab: 0,
             theme: Theme::from_terminal(None, None, None),
             term_bg: None,
             term_fg: None,
@@ -1533,6 +2099,10 @@ impl EditorApp {
             dragging_scrollbar: false,
             dragging_bot_scrollbar: false,
             dragging_hscrollbar: false,
+            shift_l: false,
+            shift_r: false,
+            cmd_l: false,
+            cmd_r: false,
             lsp_clients: HashMap::new(),
             lsp_starting: HashSet::new(),
             lsp_failed: HashSet::new(),
@@ -1774,7 +2344,10 @@ impl EditorApp {
 
     fn publish_active(&self) {
         let rex_block = self.rex_block.clone();
-        let path = self.cur().map(|d| d.path.clone());
+        let path = self
+            .cur()
+            .filter(|d| d.mode != DocMode::Settings)
+            .map(|d| d.path.clone());
         let session_id = self.session_id.clone();
         let window_id = self.window_id.clone();
         // Run off the UI thread so switching/opening tabs has 0ms latency
@@ -1801,6 +2374,322 @@ impl EditorApp {
                 }
             }
         });
+    }
+
+    fn open_settings_tab(&mut self) {
+        self.settings = load_settings();
+        if let Some(idx) = self.docs.iter().position(|d| d.mode == DocMode::Settings) {
+            let item = UnifiedTab::Doc(self.docs[idx].id);
+            if self.bot_tabs.contains(&item) {
+                self.bot_active = Some(item);
+                self.split_term_open = true;
+                self.split_focus_term = true;
+            } else {
+                if !self.tab_order.contains(&item) {
+                    self.tab_order.push(item);
+                }
+                self.top_active = Some(item);
+                self.split_focus_term = false;
+            }
+            self.sync_active_doc();
+            self.tab_follow_active = true;
+            return;
+        }
+        let mut doc = Doc::new_settings();
+        doc.id = self.next_doc_id;
+        self.next_doc_id += 1;
+        let item = UnifiedTab::Doc(doc.id);
+        self.docs.push(doc);
+        self.tab_order.push(item);
+        self.top_active = Some(item);
+        self.split_focus_term = false;
+        self.sync_active_doc();
+        self.tab_follow_active = true;
+    }
+
+    fn broadcast_settings_changed(&self, trusted_changed: bool) {
+        if self.session_id.is_empty() || self.window_id.is_empty() {
+            return;
+        }
+        let session_id = self.session_id.clone();
+        let window_id = self.window_id.clone();
+        let my_block = self.rex_block.clone();
+        let root_str = self.root.display().to_string();
+        thread::spawn(move || {
+            if let Some(view) = session_view(&session_id) {
+                for b in window_blocks(&view, &window_id) {
+                    if b.block_id == my_block || b.placement != "placed" {
+                        continue;
+                    }
+                    if b.label == LABEL_SIDEBAR || b.label == LABEL_EDITOR {
+                        let _ = send_msg(&pane_socket(&b.block_id), &IpcMsg::SettingsChanged);
+                        if trusted_changed {
+                            let _ = send_msg(
+                                &pane_socket(&b.block_id),
+                                &IpcMsg::TrustWorkspace {
+                                    path: root_str.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn toggle_setting_idx(&mut self, idx: usize) {
+        self.settings_cursor = idx.min(SETTINGS_ITEM_COUNT - 1);
+        let mut trust_changed = false;
+        let label = match idx {
+            0 => {
+                self.settings.autosave = !self.settings.autosave;
+                if self.settings.autosave { "Autosave ON" } else { "Autosave OFF" }
+            }
+            1 => {
+                self.settings.soft_wrap = !self.settings.soft_wrap;
+                if self.settings.soft_wrap { "Soft Word Wrap ON" } else { "Soft Word Wrap OFF" }
+            }
+            2 => {
+                self.settings.scroll_beyond_last_line = !self.settings.scroll_beyond_last_line;
+                if self.settings.scroll_beyond_last_line {
+                    "Scroll Beyond Last Line ON"
+                } else {
+                    "Scroll Beyond Last Line OFF"
+                }
+            }
+            3 => {
+                self.settings.auto_close_pairs = !self.settings.auto_close_pairs;
+                if self.settings.auto_close_pairs {
+                    "Auto-Close Brackets & Quotes ON"
+                } else {
+                    "Auto-Close Brackets & Quotes OFF"
+                }
+            }
+            4 => {
+                self.settings.continue_comments = !self.settings.continue_comments;
+                if self.settings.continue_comments {
+                    "Continue Comments on Enter ON"
+                } else {
+                    "Continue Comments on Enter OFF"
+                }
+            }
+            5 => {
+                self.settings.align_multiline_comments = !self.settings.align_multiline_comments;
+                if self.settings.align_multiline_comments {
+                    "Align Multi-line Comments ON"
+                } else {
+                    "Align Multi-line Comments OFF"
+                }
+            }
+            6 => {
+                self.settings.subword_navigation = !self.settings.subword_navigation;
+                if self.settings.subword_navigation {
+                    "Subword (camelCase) Navigation ON"
+                } else {
+                    "Subword (camelCase) Navigation OFF"
+                }
+            }
+            7 => {
+                self.settings.macos_readline_keys = !self.settings.macos_readline_keys;
+                if self.settings.macos_readline_keys {
+                    "macOS / Rex Line Keys ON (Cmd+←/→ via Ctrl+A/E; Option+A selects all)"
+                } else {
+                    "macOS / Rex Line Keys OFF (Ctrl+A selects all)"
+                }
+            }
+            8 => {
+                self.settings.follow_file = !self.settings.follow_file;
+                if self.settings.follow_file {
+                    "Follow Active File in Tree ON"
+                } else {
+                    "Follow Active File in Tree OFF"
+                }
+            }
+            9 => {
+                self.settings.show_ignored = !self.settings.show_ignored;
+                if self.settings.show_ignored {
+                    "Show Gitignored Files ON"
+                } else {
+                    "Show Gitignored Files OFF"
+                }
+            }
+            10 => {
+                trust_changed = true;
+                if self.settings.is_workspace_trusted(&self.root) {
+                    self.settings.untrust_workspace(&self.root);
+                    "Workspace set to Restricted (LSP & Live Server paused)"
+                } else {
+                    self.settings.trust_workspace(&self.root);
+                    let warm: Vec<(PathBuf, Lang)> = self
+                        .docs
+                        .iter()
+                        .filter(|d| d.mode != DocMode::Settings)
+                        .map(|d| (d.path.clone(), d.lang))
+                        .collect();
+                    for (p, lang) in warm {
+                        self.queue_lint(&p, lang);
+                        self.warm_lsp_for(&p);
+                    }
+                    "Workspace trusted · LSP & Live Server enabled"
+                }
+            }
+            _ => return,
+        };
+        save_settings(&self.settings);
+        self.broadcast_settings_changed(trust_changed);
+        self.screen.invalidate();
+        self.set_msg(label);
+    }
+
+    fn open_settings_json(&mut self) {
+        let p = settings_path();
+        if !p.exists() {
+            save_settings(&self.settings);
+        }
+        self.open_file(&p, None, None, Some("edit"), None);
+        if let Some(d) = self.cur_mut() {
+            d.read_only = false;
+        }
+    }
+
+    fn open_markdown_link(&mut self, doc_idx: usize, raw_target: &str, sz: TermSize) {
+        let target = raw_target.trim();
+        if target.is_empty() {
+            return;
+        }
+        // External URLs open in the client's browser via `rex open`
+        if target.starts_with("http://")
+            || target.starts_with("https://")
+            || target.starts_with("mailto:")
+        {
+            let url = target.to_string();
+            let sid = self.session_id.clone();
+            let wid = self.window_id.clone();
+            let blk = self.rex_block.clone();
+            thread::spawn(move || {
+                let _ = open_url(
+                    &url,
+                    (!sid.is_empty()).then_some(sid.as_str()),
+                    (!wid.is_empty()).then_some(wid.as_str()),
+                    (!blk.is_empty()).then_some(blk.as_str()),
+                );
+            });
+            self.set_msg(format!("Opening {target}"));
+            return;
+        }
+
+        // Same-document `#anchor` link
+        if let Some(frag) = target.strip_prefix('#') {
+            if self.scroll_to_md_anchor(doc_idx, frag, sz) {
+                self.set_msg(format!("Jumped to #{frag}"));
+            } else {
+                self.set_msg(format!("Heading not found: #{frag}"));
+            }
+            return;
+        }
+
+        // Split `#fragment`, `?query`, and optional `:line[:col]`
+        let (before_frag, frag_opt) = match target.split_once('#') {
+            Some((a, b)) => (a, Some(b)),
+            None => (target, None),
+        };
+        let path_part = before_frag.split('?').next().unwrap_or(before_frag);
+        let decoded = percent_decode(path_part);
+        let (clean_path, jump_line, jump_col) = split_path_line_col(&decoded);
+
+        let cur_info = self
+            .docs
+            .get(doc_idx)
+            .map(|d| (d.path.clone(), d.row + 1, d.col + 1));
+        let base_dir = cur_info
+            .as_ref()
+            .and_then(|(p, _, _)| p.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.root.clone());
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(rel_root) = clean_path.strip_prefix('/') {
+            candidates.push(self.root.join(rel_root));
+            candidates.push(PathBuf::from(&clean_path));
+        } else {
+            candidates.push(base_dir.join(&clean_path));
+            candidates.push(self.root.join(&clean_path));
+        }
+        // Also try `.md` fallback for extensionless note/wiki links
+        let mut resolved: Option<PathBuf> = None;
+        for cand in candidates {
+            if cand.is_file() {
+                resolved = Some(cand);
+                break;
+            }
+            if cand.extension().is_none() {
+                let with_md = cand.with_extension("md");
+                if with_md.is_file() {
+                    resolved = Some(with_md);
+                    break;
+                }
+            }
+        }
+
+        let Some(dest) = resolved else {
+            self.set_msg(format!("Link target not found: {target}"));
+            return;
+        };
+
+        if let Some((cur_path, ln, cl)) = cur_info {
+            self.back_stack.push(BackSpot {
+                path: cur_path,
+                line: ln,
+                col: cl,
+            });
+            if self.back_stack.len() > 30 {
+                self.back_stack.remove(0);
+            }
+        }
+
+        self.open_file(&dest, jump_line, jump_col, None, None);
+        if let Some(frag) = frag_opt {
+            if !frag.is_empty() {
+                let new_idx = self.active;
+                let _ = self.scroll_to_md_anchor(new_idx, frag, sz);
+            }
+        }
+    }
+
+    fn scroll_to_md_anchor(&mut self, doc_idx: usize, anchor: &str, sz: TermSize) -> bool {
+        let want = slugify_heading(&percent_decode(anchor));
+        if want.is_empty() {
+            return false;
+        }
+        let Some(doc) = self.docs.get_mut(doc_idx) else {
+            return false;
+        };
+        let content_w = sz.cols.saturating_sub(8).clamp(28, 96);
+        let lines = doc.ensure_md(content_w, &self.theme);
+        // Find rendered line whose plain text matches the heading slug (best match: bold heading line)
+        let mut fallback = None;
+        for (idx, rl) in lines.iter().enumerate() {
+            let txt: String = rl.segs.iter().map(|s| s.text.as_str()).collect();
+            let slug = slugify_heading(&txt);
+            if slug == want {
+                let is_bold = rl.segs.iter().any(|s| s.style.bold);
+                if is_bold {
+                    // +1 accounts for the top breathing-room row in draw_markdown_body_at
+                    doc.scroll_y = idx + 1;
+                    doc.follow_cursor = false;
+                    return true;
+                }
+                if fallback.is_none() {
+                    fallback = Some(idx + 1);
+                }
+            }
+        }
+        if let Some(row) = fallback {
+            doc.scroll_y = row;
+            doc.follow_cursor = false;
+            return true;
+        }
+        false
     }
 
     fn notify_sidebar_refresh(&self) {
@@ -1960,7 +2849,7 @@ impl EditorApp {
         self.tab_order.retain(|t| *t != item);
         self.bot_tabs.retain(|t| *t != item);
         self.last_docked.retain(|t| *t != item);
-        if record_closed {
+        if record_closed && doc.mode != DocMode::Settings {
             let fname = doc
                 .path
                 .file_name()
@@ -3748,7 +4637,7 @@ impl EditorApp {
                     if !snippet.is_empty() {
                         lines.push(snippet);
                     }
-                    lines.push("Press F12 or Option/Ctrl+Click to jump to definition".to_string());
+                    lines.push("Press F12 or Cmd/Ctrl+Click to jump to definition".to_string());
                 }
             }
         } else if title.is_empty() {
@@ -4806,19 +5695,24 @@ impl EditorApp {
                         right_pills.push((lbl, TabHit::GoBack, Some(active_st)));
                     }
                     if let Some(d) = self.cur() {
-                        if d.read_only {
+                        if d.mode == DocMode::Settings {
+                            let lbl = if cols >= 64 { " Open JSON ↗ " } else { " JSON " };
+                            right_pills.push((lbl.into(), TabHit::SettingsOpenJson, None));
+                        } else if d.read_only {
                             let lbl = if cols >= 84 { " Unlock " } else { " \u{f09c} " };
                             right_pills.push((lbl.into(), TabHit::UnlockEdit, Some(active_st)));
                         } else if !self.is_trusted() {
                             let lbl = if cols >= 84 { " \u{f023} Trust " } else { " \u{f023} " };
                             right_pills.push((lbl.into(), TabHit::TrustWorkspace, Some(active_st)));
                         }
-                        if self.live_server.is_none() {
+                        if self.live_server.is_none() && d.mode != DocMode::Settings {
                             if d.mode == DocMode::Diff && !d.external {
                                 let lbl = if cols >= 86 { " ↗ Browser " } else { " ↗ Web " };
                                 right_pills.push((lbl.into(), TabHit::OpenDiffBrowser, None));
                             } else if !d.external && LiveServer::is_previewable(&d.path) {
-                                let lbl = if LiveServer::is_media(&d.path) {
+                                let lbl = if LiveServer::is_media(&d.path)
+                                    || LiveServer::is_markdown(&d.path)
+                                {
                                     if cols >= 86 { " ↗ Browser " } else { " ↗ Web " }
                                 } else {
                                     " Live ↗ "
@@ -4826,7 +5720,9 @@ impl EditorApp {
                                 right_pills.push((lbl.into(), TabHit::LiveStartOrOpen, None));
                             }
                         }
-                        if d.lang == Lang::Markdown || is_mermaid_path(&d.path) {
+                        if d.mode != DocMode::Settings
+                            && (d.lang == Lang::Markdown || is_mermaid_path(&d.path))
+                        {
                             let lbl = if d.mode == DocMode::MarkdownPreview {
                                 " Edit "
                             } else {
@@ -4879,6 +5775,14 @@ impl EditorApp {
                 }
                 if cols >= 30 {
                     right_pills.push((" ⇄ ".into(), TabHit::ToggleMoveMode, None));
+                }
+                if cols >= 44 {
+                    let on_settings = self.cur().is_some_and(|d| d.mode == DocMode::Settings);
+                    right_pills.push((
+                        " ⚙ ".into(),
+                        TabHit::OpenSettings,
+                        if on_settings { Some(active_st) } else { None },
+                    ));
                 }
                 right_pills.push((
                     " ⬓ ".into(),
@@ -4940,12 +5844,17 @@ impl EditorApp {
                                 continue;
                             };
                             let active = self.top_active == Some(item);
-                            let fname = d
-                                .path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("untitled");
-                            let (glyph, icon_rgb) = icon_for(fname, false, false, t.light);
+                            let (glyph, icon_rgb, fname) = if d.mode == DocMode::Settings {
+                                ("⚙", t.accent, "Settings")
+                            } else {
+                                let name = d
+                                    .path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("untitled");
+                                let (g, rgb) = icon_for(name, false, false, t.light);
+                                (g, rgb, name)
+                            };
                             let label = truncate(fname, max_lbl_w);
                             let w = 1
                                 + str_width(glyph)
@@ -5298,6 +6207,9 @@ impl EditorApp {
                             screen_rows.push(rb.finish(t.bg));
                         }
                     }
+                    DocMode::Settings => {
+                        self.draw_settings_body_at(d_idx, 1, &mut screen_rows, cols, body_h, &t);
+                    }
                 }
             } else {
                 self.draw_welcome(&mut screen_rows, cols, body_h, &t);
@@ -5336,8 +6248,7 @@ impl EditorApp {
                     && x0 == x1
                     && h0 == h1
                     && !self.settings.soft_wrap
-                    && *m1 != DocMode::Image
-                    && *m1 != DocMode::Binary
+                    && !matches!(*m1, DocMode::Image | DocMode::Binary | DocMode::Settings)
                     && y0 != y1
                     && body_h >= 4
                 {
@@ -5462,6 +6373,16 @@ impl EditorApp {
                             }
                             screen_rows.push(rb.finish(t.bg));
                         }
+                    }
+                    DocMode::Settings => {
+                        self.draw_settings_body_at(
+                            d_idx,
+                            bot_top,
+                            &mut screen_rows,
+                            cols,
+                            doc_body_h,
+                            &t,
+                        );
                     }
                 }
                 if has_status {
@@ -5872,6 +6793,7 @@ impl EditorApp {
                 pills.push((" Terminal ".into(), TabHit::TermNew, false));
                 pills.push((" Search text ".into(), TabHit::WelcomeSearch, false));
                 pills.push((" Git ".into(), TabHit::WelcomeGit, false));
+                pills.push((" ⚙ Settings ".into(), TabHit::WelcomeSettings, false));
                 pills.push((" Help ".into(), TabHit::WelcomeHelp, false));
                 let total_w: usize = pills.iter().map(|(s, _, _)| str_width(s) + 2).sum();
                 let pad = cols.saturating_sub(total_w) / 2;
@@ -5898,6 +6820,358 @@ impl EditorApp {
         }
     }
 
+    fn draw_settings_body_at(
+        &mut self,
+        doc_idx: usize,
+        start_row: usize,
+        rows_out: &mut Vec<String>,
+        cols: usize,
+        body_h: usize,
+        t: &Theme,
+    ) {
+        enum VisLine {
+            Blank,
+            Header,
+            SubTabs,
+            SubPath(String),
+            Section(&'static str),
+            ToggleTop {
+                idx: usize,
+                title: &'static str,
+                on: bool,
+            },
+            ToggleDesc {
+                idx: usize,
+                desc: String,
+            },
+            Shortcut(&'static str, &'static str),
+        }
+
+        let repo_name = self
+            .root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace");
+        let trusted = self.settings.is_workspace_trusted(&self.root);
+        let s = &self.settings;
+        let active_tab = self.settings_tab;
+
+        let mut vis: Vec<VisLine> = Vec::with_capacity(SETTINGS_TOTAL_LINES);
+        let mut toggle_vis_row: [usize; SETTINGS_ITEM_COUNT] = [0; SETTINGS_ITEM_COUNT];
+
+        vis.push(VisLine::Blank);
+        vis.push(VisLine::Header);
+        vis.push(VisLine::SubTabs);
+        vis.push(VisLine::Blank);
+
+        if active_tab == 0 {
+            vis.push(VisLine::SubPath(settings_path().display().to_string()));
+            vis.push(VisLine::Blank);
+
+            let push_toggle = |vis: &mut Vec<VisLine>,
+                               rows: &mut [usize; SETTINGS_ITEM_COUNT],
+                               idx: usize,
+                               title: &'static str,
+                               desc: String,
+                               on: bool| {
+                rows[idx] = vis.len();
+                vis.push(VisLine::ToggleTop { idx, title, on });
+                vis.push(VisLine::ToggleDesc { idx, desc });
+            };
+
+            vis.push(VisLine::Section("EDITOR"));
+            push_toggle(
+                &mut vis,
+                &mut toggle_vis_row,
+                0,
+                "Autosave",
+                "Save modified files automatically 1 second after typing".into(),
+                s.autosave,
+            );
+            push_toggle(
+                &mut vis,
+                &mut toggle_vis_row,
+                1,
+                "Soft Word Wrap",
+                "Wrap long lines inside the viewport (Alt+Z or Wrap pill)".into(),
+                s.soft_wrap,
+            );
+            push_toggle(
+                &mut vis,
+                &mut toggle_vis_row,
+                2,
+                "Scroll Beyond Last Line",
+                "Allow scrolling past the end of files & Markdown previews (with ~ / EOF marker)".into(),
+                s.scroll_beyond_last_line,
+            );
+            push_toggle(
+                &mut vis,
+                &mut toggle_vis_row,
+                3,
+                "Auto-Close Brackets & Quotes",
+                "Auto-insert () [] {} \"\" '' ``, wrap selections, and delete empty pairs".into(),
+                s.auto_close_pairs,
+            );
+            push_toggle(
+                &mut vis,
+                &mut toggle_vis_row,
+                4,
+                "Continue Comments on Enter",
+                "Continue //, #, -- comments on Enter (press Enter on empty comment to exit)".into(),
+                s.continue_comments,
+            );
+            push_toggle(
+                &mut vis,
+                &mut toggle_vis_row,
+                5,
+                "Align Multi-line Comments",
+                "Align Cmd+/ comments to the block's minimum indent (VS Code style)".into(),
+                s.align_multiline_comments,
+            );
+            push_toggle(
+                &mut vis,
+                &mut toggle_vis_row,
+                6,
+                "Subword (camelCase) Navigation",
+                "Stop Option+←/→ inside camelCase and snake_case identifiers".into(),
+                s.subword_navigation,
+            );
+            push_toggle(
+                &mut vis,
+                &mut toggle_vis_row,
+                7,
+                "macOS / Rex Line Keys (Cmd+←/→)",
+                "Map Ctrl+A/E/U to line start/end/kill for Rex Cmd+←/→ & Cmd+Backspace; Option+A selects all".into(),
+                s.macos_readline_keys,
+            );
+            vis.push(VisLine::Blank);
+
+            vis.push(VisLine::Section("SIDEBAR & WORKSPACE"));
+            push_toggle(
+                &mut vis,
+                &mut toggle_vis_row,
+                8,
+                "Follow Active File in Tree",
+                "Auto-expand and highlight the active editor file in the sidebar".into(),
+                s.follow_file,
+            );
+            push_toggle(
+                &mut vis,
+                &mut toggle_vis_row,
+                9,
+                "Show Gitignored Files",
+                "Display gitignored files and folders dimmed in the sidebar tree".into(),
+                s.show_ignored,
+            );
+            push_toggle(
+                &mut vis,
+                &mut toggle_vis_row,
+                10,
+                "Trust Current Workspace",
+                format!("Allow LSP servers, linters & Live Server in {repo_name}"),
+                trusted,
+            );
+            vis.push(VisLine::Blank);
+        } else {
+            vis.push(VisLine::SubPath(
+                "All macOS / Rex terminal shims are isolated in src/keymap.rs for easy updates".into(),
+            ));
+            vis.push(VisLine::Blank);
+            for &(sec_title, entries) in KEYBOARD_REFERENCE_SECTIONS {
+                vis.push(VisLine::Section(sec_title));
+                for &(keys, desc) in entries {
+                    vis.push(VisLine::Shortcut(keys, desc));
+                }
+                vis.push(VisLine::Blank);
+            }
+        }
+
+        let max_scroll = vis.len().saturating_sub(body_h);
+        let doc = &mut self.docs[doc_idx];
+        if doc.scroll_y > max_scroll {
+            doc.scroll_y = max_scroll;
+        }
+        if active_tab == 0 {
+            let cur_row = toggle_vis_row[self.settings_cursor.min(SETTINGS_ITEM_COUNT - 1)];
+            if cur_row < doc.scroll_y {
+                doc.scroll_y = cur_row.saturating_sub(1);
+            } else if cur_row + 2 > doc.scroll_y + body_h && body_h >= 4 {
+                doc.scroll_y = (cur_row + 3).saturating_sub(body_h).min(max_scroll);
+            }
+        }
+        let scroll = doc.scroll_y;
+        let selected_idx = self.settings_cursor;
+        let hover_pos = self.hover;
+        let virt_total = vis.len().max(body_h);
+        let thumb_h = if max_scroll == 0 || virt_total <= body_h {
+            0
+        } else {
+            ((body_h * body_h) / virt_total).clamp(1, body_h)
+        };
+        let thumb_y = if thumb_h == 0 || body_h <= thumb_h {
+            0
+        } else {
+            (scroll.min(max_scroll) * (body_h - thumb_h)) / max_scroll.max(1)
+        };
+
+        let margin = if cols >= 72 { 4 } else { 2 };
+        let inner_w = cols.saturating_sub(margin * 2 + 1).max(16);
+
+        for r in 0..body_h {
+            let screen_row = start_row + r;
+            let vi = scroll + r;
+            let on_thumb = thumb_h > 0 && r >= thumb_y && r < thumb_y + thumb_h;
+            let mut rb = RowBuf::new(screen_row + 1, cols, t.fg, t.bg);
+            if vi >= vis.len() {
+                rows_out.push(rb.finish_with_scrollbar(t.bg, t.bg, on_thumb, t.thumb_fg));
+                continue;
+            }
+            match &vis[vi] {
+                VisLine::Blank => {}
+                VisLine::Header => {
+                    rb.push(&" ".repeat(margin), Style::new().bg(t.bg));
+                    rb.push("⚙  Rexbench Settings", Style::new().fg(t.heading_fg).bg(t.bg).bold());
+                    let btn = if cols >= 54 { " Open settings.json ↗ " } else { " JSON ↗ " };
+                    let bw = str_width(btn);
+                    if rb.used + bw + 2 < cols.saturating_sub(margin) {
+                        let gap = cols.saturating_sub(margin + bw + rb.used);
+                        rb.push(&" ".repeat(gap), Style::new().bg(t.bg));
+                        let bx0 = rb.used;
+                        let is_hov = hover_pos.is_some_and(|(hr, hc)| hr == screen_row && hc >= bx0 && hc < bx0 + bw);
+                        let st = if is_hov {
+                            Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                        } else {
+                            Style::new().fg(t.accent).bg(t.pill_bg)
+                        };
+                        rb.push(btn, st);
+                        let bx1 = rb.used;
+                        self.hits.push(HitBox {
+                            row: screen_row,
+                            x0: bx0,
+                            x1: bx1,
+                            action: TabHit::SettingsOpenJson,
+                        });
+                    }
+                }
+                VisLine::SubTabs => {
+                    rb.push(&" ".repeat(margin), Style::new().bg(t.bg));
+                    let tabs: [(&str, u8); 2] = [
+                        (" ⚙ Preferences ", 0),
+                        (if cols >= 52 { " ⌨ Keyboard & Rex Notes " } else { " ⌨ Keyboard " }, 1),
+                    ];
+                    for (lbl, tid) in tabs {
+                        let x0 = rb.used;
+                        let st = if active_tab == tid {
+                            Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+                        } else {
+                            Style::new().fg(t.muted_fg).bg(t.pill_bg)
+                        };
+                        rb.push(lbl, st);
+                        let x1 = rb.used;
+                        self.hits.push(HitBox {
+                            row: screen_row,
+                            x0,
+                            x1,
+                            action: TabHit::SettingsSubTab(tid),
+                        });
+                        rb.push("  ", Style::new().bg(t.bg));
+                    }
+                    if cols >= 78 {
+                        rb.push("Tab to switch", Style::new().fg(t.dim_fg).bg(t.bg));
+                    }
+                }
+                VisLine::SubPath(p) => {
+                    rb.push(&" ".repeat(margin), Style::new().bg(t.bg));
+                    rb.push(
+                        &truncate(p, inner_w),
+                        Style::new().fg(t.dim_fg).bg(t.bg),
+                    );
+                }
+                VisLine::Section(title) => {
+                    rb.push(&" ".repeat(margin), Style::new().bg(t.bg));
+                    rb.push(title, Style::new().fg(t.accent).bg(t.bg).bold());
+                    let rem = inner_w.saturating_sub(str_width(title) + 1);
+                    if rem >= 4 {
+                        rb.push(" ", Style::new().bg(t.bg));
+                        rb.push(&"─".repeat(rem.min(56)), Style::new().fg(t.border).bg(t.bg));
+                    }
+                }
+                VisLine::ToggleTop { idx, title, on } => {
+                    let focused = *idx == selected_idx;
+                    let row_bg = if focused { t.row_sel_bg } else { t.bg };
+                    rb.push(&" ".repeat(margin), Style::new().bg(t.bg));
+                    let x0 = rb.used;
+                    if focused {
+                        rb.push("▎ ", Style::new().fg(t.accent).bg(row_bg));
+                    } else {
+                        rb.push("  ", Style::new().bg(row_bg));
+                    }
+                    let (pill, pill_st) = if *on {
+                        (" ● ON  ", Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold())
+                    } else {
+                        (" ○ OFF ", Style::new().fg(t.muted_fg).bg(t.pill_bg))
+                    };
+                    rb.push(pill, pill_st);
+                    rb.push("  ", Style::new().bg(row_bg));
+                    let title_cap = inner_w.saturating_sub(12);
+                    rb.push(
+                        &truncate(title, title_cap),
+                        Style::new().fg(t.heading_fg).bg(row_bg).bold(),
+                    );
+                    let fill_end = (margin + inner_w).min(cols.saturating_sub(1));
+                    if rb.used < fill_end && focused {
+                        rb.push(&" ".repeat(fill_end - rb.used), Style::new().bg(row_bg));
+                    }
+                    let x1 = rb.used.max(fill_end);
+                    self.hits.push(HitBox {
+                        row: screen_row,
+                        x0,
+                        x1,
+                        action: TabHit::SettingsToggle(*idx),
+                    });
+                }
+                VisLine::ToggleDesc { idx, desc } => {
+                    let focused = *idx == selected_idx;
+                    let row_bg = if focused { t.row_sel_bg } else { t.bg };
+                    rb.push(&" ".repeat(margin), Style::new().bg(t.bg));
+                    let x0 = rb.used;
+                    if focused {
+                        rb.push("▎          ", Style::new().fg(t.accent).bg(row_bg));
+                    } else {
+                        rb.push("           ", Style::new().bg(row_bg));
+                    }
+                    let desc_cap = inner_w.saturating_sub(12);
+                    rb.push(
+                        &truncate(desc, desc_cap),
+                        Style::new().fg(t.dim_fg).bg(row_bg),
+                    );
+                    let fill_end = (margin + inner_w).min(cols.saturating_sub(1));
+                    if rb.used < fill_end && focused {
+                        rb.push(&" ".repeat(fill_end - rb.used), Style::new().bg(row_bg));
+                    }
+                    let x1 = rb.used.max(fill_end);
+                    self.hits.push(HitBox {
+                        row: screen_row,
+                        x0,
+                        x1,
+                        action: TabHit::SettingsToggle(*idx),
+                    });
+                }
+                VisLine::Shortcut(keys, desc) => {
+                    rb.push(&" ".repeat(margin + 2), Style::new().bg(t.bg));
+                    let key_col = 32usize.min(inner_w / 2);
+                    let kstr = truncate(keys, key_col);
+                    rb.push(&kstr, Style::new().fg(t.fg).bg(t.bg).bold());
+                    let pad = key_col.saturating_sub(str_width(&kstr)) + 2;
+                    rb.push(&" ".repeat(pad), Style::new().bg(t.bg));
+                    let dcap = inner_w.saturating_sub(key_col + 4);
+                    rb.push(&truncate(desc, dcap), Style::new().fg(t.dim_fg).bg(t.bg));
+                }
+            }
+            rows_out.push(rb.finish_with_scrollbar(t.bg, t.bg, on_thumb, t.thumb_fg));
+        }
+    }
+
     fn draw_edit_body_at(
         &mut self,
         doc_idx: usize,
@@ -5907,11 +7181,12 @@ impl EditorApp {
         body_h: usize,
         t: &Theme,
     ) -> Option<(usize, usize)> {
+        let scroll_beyond = self.settings.scroll_beyond_last_line;
         let doc = &mut self.docs[doc_idx];
         let gw = Self::gutter_width(doc);
         let text_w = cols.saturating_sub(gw + 1).max(1);
         let total = doc.line_count();
-        let max_scroll_y = total.saturating_sub(body_h.min(total).saturating_sub(3).max(1));
+        let max_scroll_y = doc.max_scroll_y(body_h, scroll_beyond);
         let max_scroll_x = doc.max_line_w.saturating_sub(text_w.saturating_sub(4).max(1));
 
         if doc.follow_cursor {
@@ -5945,15 +7220,16 @@ impl EditorApp {
         });
         let mut cursor_pos = None;
 
-        let thumb_h = if total <= body_h {
+        let virt_total = max_scroll_y + body_h;
+        let thumb_h = if max_scroll_y == 0 || virt_total <= body_h {
             0
         } else {
-            ((body_h * body_h) / total).clamp(1, body_h)
+            ((body_h * body_h) / virt_total).clamp(1, body_h)
         };
-        let thumb_y = if total <= body_h || body_h <= thumb_h {
+        let thumb_y = if thumb_h == 0 || body_h <= thumb_h {
             0
         } else {
-            (doc.scroll_y * (body_h - thumb_h)) / (total - body_h).max(1)
+            (doc.scroll_y.min(max_scroll_y) * (body_h - thumb_h)) / max_scroll_y.max(1)
         };
 
         let num_w = gw.saturating_sub(3);
@@ -6112,7 +7388,11 @@ impl EditorApp {
                     cursor_pos = Some((screen_row, cursor_x));
                 }
             } else {
-                rb.push_spaces(gw, t.bg);
+                // Subtle dimmed `~` in the gutter marks virtual scroll-beyond-EOF space
+                rb.push(" ", Style::new().bg(t.bg));
+                let tilde = format!("{:>width$}", "~", width = num_w);
+                rb.push(&tilde, Style::new().fg(t.guide_fg).bg(t.bg));
+                rb.push_spaces(gw.saturating_sub(1 + num_w), t.bg);
             }
 
             let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
@@ -6133,11 +7413,12 @@ impl EditorApp {
         body_h: usize,
         t: &Theme,
     ) -> Option<(usize, usize)> {
+        let scroll_beyond = self.settings.scroll_beyond_last_line;
         let doc = &mut self.docs[doc_idx];
         let gw = Self::gutter_width(doc);
         let text_w = cols.saturating_sub(gw + 1).max(1);
         let total = doc.line_count();
-        let max_scroll_y = total.saturating_sub(body_h.min(total).saturating_sub(3).max(1));
+        let max_scroll_y = doc.max_scroll_y(body_h, scroll_beyond);
         doc.scroll_x = 0;
 
         if doc.follow_cursor {
@@ -6164,15 +7445,16 @@ impl EditorApp {
                 (needle, fb.case_sensitive)
             });
 
-        let thumb_h = if total <= body_h {
+        let virt_total = max_scroll_y + body_h;
+        let thumb_h = if max_scroll_y == 0 || virt_total <= body_h {
             0
         } else {
-            ((body_h * body_h) / total).clamp(1, body_h)
+            ((body_h * body_h) / virt_total).clamp(1, body_h)
         };
-        let thumb_y = if total <= body_h || body_h <= thumb_h {
+        let thumb_y = if thumb_h == 0 || body_h <= thumb_h {
             0
         } else {
-            (doc.scroll_y * (body_h - thumb_h)) / (total - body_h).max(1)
+            (doc.scroll_y.min(max_scroll_y) * (body_h - thumb_h)) / max_scroll_y.max(1)
         };
 
         let num_w = gw.saturating_sub(3);
@@ -6191,7 +7473,10 @@ impl EditorApp {
 
         while screen_i < body_h {
             if line_idx >= total {
-                let rb = RowBuf::new(start_row + screen_i + 1, cols, t.fg, t.bg);
+                let mut rb = RowBuf::new(start_row + screen_i + 1, cols, t.fg, t.bg);
+                rb.push(" ", Style::new().bg(t.bg));
+                let tilde = format!("{:>width$}", "~", width = num_w);
+                rb.push(&tilde, Style::new().fg(t.guide_fg).bg(t.bg));
                 let on_thumb = thumb_h > 0 && screen_i >= thumb_y && screen_i < thumb_y + thumb_h;
                 rows_out.push(rb.finish_with_scrollbar(t.bg, t.bg, on_thumb, t.thumb_fg));
                 if is_bottom {
@@ -6504,32 +7789,91 @@ impl EditorApp {
         body_h: usize,
         t: &Theme,
     ) {
+        let scroll_beyond = self.settings.scroll_beyond_last_line;
+        let hover_pos = self.hover;
+        let content_w = cols.saturating_sub(8).clamp(28, 96);
+        let pad_left = cols.saturating_sub(content_w) / 2;
+
         let doc = &mut self.docs[doc_idx];
-        let content_w = cols.saturating_sub(6).clamp(28, 96);
-        let pad_left = (cols.saturating_sub(content_w) / 2).min(4);
-        let total = doc.ensure_md(content_w, t).len();
-        let max_scroll = total.saturating_sub(body_h);
+        let content_lines = doc.ensure_md(content_w, t).len();
+        // Row 0 is 1 blank line of top breathing room; content sits on rows 1..=content_lines
+        let total = content_lines + 1;
+        let max_scroll = doc.max_scroll_y(body_h, scroll_beyond);
         if doc.scroll_y > max_scroll {
             doc.scroll_y = max_scroll;
         }
         let scroll = doc.scroll_y;
-        let lines = doc.ensure_md(content_w, t);
+        let virt_total = max_scroll + body_h;
+        let thumb_h = if max_scroll == 0 || virt_total <= body_h {
+            0
+        } else {
+            ((body_h * body_h) / virt_total).clamp(1, body_h)
+        };
+        let thumb_y = if thumb_h == 0 || body_h <= thumb_h {
+            0
+        } else {
+            (scroll.min(max_scroll) * (body_h - thumb_h)) / max_scroll.max(1)
+        };
 
-        for i in 0..body_h {
-            let mut rb = RowBuf::new(start_row + i + 1, cols, t.fg, t.bg);
-            if let Some(rl) = lines.get(scroll + i) {
-                let row_bg = rl.bg.unwrap_or(t.bg);
-                if pad_left > 0 {
-                    rb.push(&" ".repeat(pad_left), Style::new().bg(t.bg));
+        let mut link_hits: Vec<HitBox> = Vec::new();
+        {
+            let lines = self.docs[doc_idx].ensure_md(content_w, t);
+            for i in 0..body_h {
+                let screen_row = start_row + i;
+                let vrow = scroll + i;
+                let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
+                let mut rb = RowBuf::new(screen_row + 1, cols, t.fg, t.bg);
+                if vrow == 0 {
+                    // Top breathing room above heading
+                    rows_out.push(rb.finish_with_scrollbar(t.bg, t.bg, on_thumb, t.thumb_fg));
+                } else if let Some(rl) = lines.get(vrow - 1) {
+                    let row_bg = rl.bg.unwrap_or(t.bg);
+                    if pad_left > 0 {
+                        rb.push(&" ".repeat(pad_left), Style::new().bg(t.bg));
+                    }
+                    for seg in &rl.segs {
+                        let x0 = rb.used;
+                        let seg_w = str_width(&seg.text);
+                        let is_hov = seg.link.is_some()
+                            && hover_pos.is_some_and(|(hr, hc)| {
+                                hr == screen_row && hc >= x0 && hc < x0 + seg_w
+                            });
+                        let st = if is_hov { seg.style.bold() } else { seg.style };
+                        rb.push(&seg.text, st);
+                        let x1 = rb.used;
+                        if let Some(ref target) = seg.link {
+                            if x1 > x0 {
+                                link_hits.push(HitBox {
+                                    row: screen_row,
+                                    x0,
+                                    x1,
+                                    action: TabHit::MarkdownLink {
+                                        doc_idx,
+                                        target: target.clone(),
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    rows_out.push(rb.finish_with_scrollbar(row_bg, t.bg, on_thumb, t.thumb_fg));
+                } else if vrow == total && content_lines > 0 {
+                    // Subtle end-of-document marker separating real content from scroll-beyond space
+                    let label = "  end of document  ";
+                    let side = content_w.saturating_sub(str_width(label)) / 2;
+                    let side = side.min(18);
+                    let rule_w = side * 2 + str_width(label);
+                    let rule_pad = pad_left + content_w.saturating_sub(rule_w) / 2;
+                    rb.push(&" ".repeat(rule_pad), Style::new().bg(t.bg));
+                    rb.push(&"─".repeat(side), Style::new().fg(t.guide_fg).bg(t.bg));
+                    rb.push(label, Style::new().fg(t.gutter_fg).bg(t.bg));
+                    rb.push(&"─".repeat(side), Style::new().fg(t.guide_fg).bg(t.bg));
+                    rows_out.push(rb.finish_with_scrollbar(t.bg, t.bg, on_thumb, t.thumb_fg));
+                } else {
+                    rows_out.push(rb.finish_with_scrollbar(t.bg, t.bg, on_thumb, t.thumb_fg));
                 }
-                for seg in &rl.segs {
-                    rb.push(&seg.text, seg.style);
-                }
-                rows_out.push(rb.finish(row_bg));
-            } else {
-                rows_out.push(rb.finish(t.bg));
             }
         }
+        self.hits.extend(link_hits);
     }
 
     fn draw_diff_body_at(
@@ -6640,7 +7984,11 @@ impl EditorApp {
         let total = parsed.len();
         let gutter_w = if cols >= 54 { 12usize } else { 7usize };
         let text_w = cols.saturating_sub(gutter_w + 1).max(1);
-        let max_scroll = total.saturating_sub(body_h);
+        let max_scroll = if self.settings.scroll_beyond_last_line {
+            total.saturating_sub(3.min(total))
+        } else {
+            total.saturating_sub(body_h)
+        };
         if doc.scroll_y > max_scroll {
             doc.scroll_y = max_scroll;
         }
@@ -6650,15 +7998,16 @@ impl EditorApp {
         if doc.scroll_x > max_x {
             doc.scroll_x = max_x;
         }
-        let thumb_h = if total <= body_h {
+        let virt_total = max_scroll + body_h;
+        let thumb_h = if max_scroll == 0 || virt_total <= body_h {
             0
         } else {
-            ((body_h * body_h) / total).clamp(1, body_h)
+            ((body_h * body_h) / virt_total).clamp(1, body_h)
         };
-        let thumb_y = if total <= body_h || body_h <= thumb_h {
+        let thumb_y = if thumb_h == 0 || body_h <= thumb_h {
             0
         } else {
-            (doc.scroll_y * (body_h - thumb_h)) / (total - body_h).max(1)
+            (doc.scroll_y.min(max_scroll) * (body_h - thumb_h)) / max_scroll.max(1)
         };
 
         for i in 0..body_h {
@@ -6793,6 +8142,8 @@ impl EditorApp {
                         }
                     }
                 }
+            } else {
+                rb.push("  ~", Style::new().fg(t.guide_fg).bg(t.bg));
             }
             let on_thumb = thumb_h > 0 && i >= thumb_y && i < thumb_y + thumb_h;
             rows_out.push(rb.finish_with_scrollbar(row_bg, t.bg, on_thumb, t.thumb_fg));
@@ -7095,6 +8446,17 @@ impl EditorApp {
             return;
         };
 
+        if doc.mode == DocMode::Settings {
+            rb.push(" ⚙ Settings ", Style::new().fg(t.accent).bg(t.bar_bg).bold());
+            let hint = "· Saves live to settings.json · Click or Space to toggle · Esc/Ctrl+W to close";
+            let budget = cols.saturating_sub(rb.used + 1);
+            if budget > 4 {
+                rb.push(&truncate(hint, budget), Style::new().fg(t.dim_fg).bg(t.bar_bg));
+            }
+            rows_out.push(rb.finish(t.bar_bg));
+            return;
+        }
+
         rb.push(" ", Style::new().bg(t.bar_bg));
         if doc.read_only {
             rb.push(
@@ -7189,7 +8551,10 @@ impl EditorApp {
         if doc.mode == DocMode::Edit {
             bar_pills.push((" Wrap ", TabHit::ToggleWrap, self.settings.soft_wrap));
         }
-        if doc.mode == DocMode::Image && !doc.external && LiveServer::is_previewable(&doc.path) {
+        if (doc.mode == DocMode::Image || doc.mode == DocMode::MarkdownPreview)
+            && !doc.external
+            && LiveServer::is_previewable(&doc.path)
+        {
             let lbl = if cols >= 78 { " ↗ Browser " } else { " ↗ Web " };
             bar_pills.push((lbl, TabHit::LiveStartOrOpen, false));
         }
@@ -7257,7 +8622,17 @@ impl EditorApp {
         let rw = str_width(&right);
         let right_total = pills_w + rw;
         let left_budget = cols.saturating_sub(rb.used + right_total + 3);
-        if let Some(d) = cur_diag {
+        let hovered_md_link = match self.hovered_hit(self.hover) {
+            Some(TabHit::MarkdownLink { target, .. }) => Some(target),
+            _ => None,
+        };
+        if let Some(target) = hovered_md_link {
+            rb.push("↗ ", Style::new().fg(t.link).bg(t.bar_bg).bold());
+            rb.push(
+                &truncate(&target, left_budget),
+                Style::new().fg(t.link).bg(t.bar_bg),
+            );
+        } else if let Some(d) = cur_diag {
             rb.push("· ", Style::new().fg(t.dim_fg).bg(t.bar_bg));
             rb.push(
                 &truncate(&d.message, left_budget),
@@ -7322,8 +8697,37 @@ impl EditorApp {
             .map(|h| h.action.clone())
     }
 
+    fn shift_held(&self) -> bool {
+        self.shift_l || self.shift_r
+    }
+
+    fn cmd_held(&self) -> bool {
+        self.cmd_l || self.cmd_r
+    }
+
+    fn clear_held_mods(&mut self) {
+        self.shift_l = false;
+        self.shift_r = false;
+        self.cmd_l = false;
+        self.cmd_r = false;
+    }
+
     fn handle_event(&mut self, ev: Event, sz: TermSize) -> (bool, bool) {
         match ev {
+            Event::ModifierKey { key, pressed } => {
+                match key {
+                    ModKey::LeftShift => self.shift_l = pressed,
+                    ModKey::RightShift => self.shift_r = pressed,
+                    ModKey::LeftCmd => self.cmd_l = pressed,
+                    ModKey::RightCmd => self.cmd_r = pressed,
+                    _ => {}
+                }
+                return (true, false);
+            }
+            Event::Focus(_) => {
+                self.clear_held_mods();
+                return (true, false);
+            }
             Event::ThemeColor { is_bg, rgb } => {
                 let prev = (self.term_bg, self.term_fg);
                 if is_bg {
@@ -7371,7 +8775,9 @@ impl EditorApp {
                     }
                 }
             }
-            Event::Mouse { kind, col, row, mods } => {
+            Event::Mouse { kind, col, row, mut mods } => {
+                mods.shift |= self.shift_held();
+                mods.cmd |= self.cmd_held();
                 if matches!(kind, MouseKind::Move) {
                     let prev_hit = self.hovered_hit(self.hover);
                     self.hover = Some((row, col));
@@ -7450,24 +8856,26 @@ impl EditorApp {
                         }
                         if let Some((d_idx, _, doc_h)) = bot_doc_region(row) {
                             let max_x = self.doc_max_scroll_x(d_idx, sz.cols);
+                            let sb = self.settings.scroll_beyond_last_line;
                             if let Some(doc) = self.docs.get_mut(d_idx) {
                                 if mods.shift {
-                                    doc.scroll_by(0, -4, doc_h, max_x);
+                                    doc.scroll_by_opts(0, -4, doc_h, max_x, sb);
                                 } else {
-                                    doc.scroll_by(-1, 0, doc_h, max_x);
+                                    doc.scroll_by_opts(-1, 0, doc_h, max_x, sb);
                                 }
                             }
                             return (true, true);
                         }
                         let body_h = self.body_height(ed_sz);
                         let max_x = self.max_scroll_x(ed_sz);
+                        let sb = self.settings.scroll_beyond_last_line;
                         let on_hbar = self.hscroll_layout(ed_sz).is_some_and(|(hr, ..)| row == hr);
                         if let Some(d_idx) = self.top_doc_idx() {
                             if let Some(doc) = self.docs.get_mut(d_idx) {
                                 if mods.shift || on_hbar {
-                                    doc.scroll_by(0, -4, body_h, max_x);
+                                    doc.scroll_by_opts(0, -4, body_h, max_x, sb);
                                 } else {
-                                    doc.scroll_by(-1, 0, body_h, max_x);
+                                    doc.scroll_by_opts(-1, 0, body_h, max_x, sb);
                                 }
                             }
                         }
@@ -7505,24 +8913,26 @@ impl EditorApp {
                         }
                         if let Some((d_idx, _, doc_h)) = bot_doc_region(row) {
                             let max_x = self.doc_max_scroll_x(d_idx, sz.cols);
+                            let sb = self.settings.scroll_beyond_last_line;
                             if let Some(doc) = self.docs.get_mut(d_idx) {
                                 if mods.shift {
-                                    doc.scroll_by(0, 4, doc_h, max_x);
+                                    doc.scroll_by_opts(0, 4, doc_h, max_x, sb);
                                 } else {
-                                    doc.scroll_by(1, 0, doc_h, max_x);
+                                    doc.scroll_by_opts(1, 0, doc_h, max_x, sb);
                                 }
                             }
                             return (true, true);
                         }
                         let body_h = self.body_height(ed_sz);
                         let max_x = self.max_scroll_x(ed_sz);
+                        let sb = self.settings.scroll_beyond_last_line;
                         let on_hbar = self.hscroll_layout(ed_sz).is_some_and(|(hr, ..)| row == hr);
                         if let Some(d_idx) = self.top_doc_idx() {
                             if let Some(doc) = self.docs.get_mut(d_idx) {
                                 if mods.shift || on_hbar {
-                                    doc.scroll_by(0, 4, body_h, max_x);
+                                    doc.scroll_by_opts(0, 4, body_h, max_x, sb);
                                 } else {
-                                    doc.scroll_by(1, 0, body_h, max_x);
+                                    doc.scroll_by_opts(1, 0, body_h, max_x, sb);
                                 }
                             }
                         }
@@ -7535,16 +8945,18 @@ impl EditorApp {
                         }
                         if let Some((d_idx, _, doc_h)) = bot_doc_region(row) {
                             let max_x = self.doc_max_scroll_x(d_idx, sz.cols);
+                            let sb = self.settings.scroll_beyond_last_line;
                             if let Some(doc) = self.docs.get_mut(d_idx) {
-                                doc.scroll_by(0, -4, doc_h, max_x);
+                                doc.scroll_by_opts(0, -4, doc_h, max_x, sb);
                             }
                             return (true, true);
                         }
                         let body_h = self.body_height(ed_sz);
                         let max_x = self.max_scroll_x(ed_sz);
+                        let sb = self.settings.scroll_beyond_last_line;
                         if let Some(d_idx) = self.top_doc_idx() {
                             if let Some(doc) = self.docs.get_mut(d_idx) {
-                                doc.scroll_by(0, -4, body_h, max_x);
+                                doc.scroll_by_opts(0, -4, body_h, max_x, sb);
                             }
                         }
                     }
@@ -7558,16 +8970,18 @@ impl EditorApp {
                         }
                         if let Some((d_idx, _, doc_h)) = bot_doc_region(row) {
                             let max_x = self.doc_max_scroll_x(d_idx, sz.cols);
+                            let sb = self.settings.scroll_beyond_last_line;
                             if let Some(doc) = self.docs.get_mut(d_idx) {
-                                doc.scroll_by(0, 4, doc_h, max_x);
+                                doc.scroll_by_opts(0, 4, doc_h, max_x, sb);
                             }
                             return (true, true);
                         }
                         let body_h = self.body_height(ed_sz);
                         let max_x = self.max_scroll_x(ed_sz);
+                        let sb = self.settings.scroll_beyond_last_line;
                         if let Some(d_idx) = self.top_doc_idx() {
                             if let Some(doc) = self.docs.get_mut(d_idx) {
-                                doc.scroll_by(0, 4, body_h, max_x);
+                                doc.scroll_by_opts(0, 4, body_h, max_x, sb);
                             }
                         }
                     }
@@ -7654,7 +9068,7 @@ impl EditorApp {
                         if let Some((d_idx, btop, _)) = bot_doc_region(row) {
                             self.split_focus_term = true;
                             self.sync_active_doc();
-                            self.click_body_pos_in(d_idx, btop, true, row, col);
+                            self.click_body_pos_in(d_idx, btop, true, row, col, false);
                             self.goto_definition();
                             return (true, true);
                         }
@@ -7662,7 +9076,7 @@ impl EditorApp {
                         if !top_term && row >= 1 && row < body_end {
                             self.split_focus_term = false;
                             self.sync_active_doc();
-                            self.click_body_pos(row, col);
+                            self.click_body_pos(row, col, false);
                             self.goto_definition();
                         }
                     }
@@ -7695,7 +9109,7 @@ impl EditorApp {
                                     let inp = if is_repl { &mut fb.replace } else { &mut fb.query };
                                     match clicks {
                                         1 => {
-                                            inp.click(rel, mods.shift);
+                                            inp.click(rel, is_extend_selection_click(mods));
                                             fb.dragging = true;
                                         }
                                         2 => {
@@ -7804,7 +9218,17 @@ impl EditorApp {
                                 return (true, true);
                             }
                             if self.docs[d_idx].mode == DocMode::MarkdownPreview {
-                                self.docs[d_idx].mode = DocMode::Edit;
+                                // Single click focuses preview without yanking into Edit mode;
+                                // double-click (or the `Edit` pill / `e`) switches to Edit!
+                                let now = Instant::now();
+                                let is_double = self.last_click.0 == row
+                                    && self.last_click.1 == col
+                                    && now.duration_since(self.last_click.2) < Duration::from_millis(400);
+                                self.last_click = (row, col, now, if is_double { 2 } else { 1 });
+                                if is_double {
+                                    self.docs[d_idx].mode = DocMode::Edit;
+                                }
+                                return (true, true);
                             }
                             if self.docs[d_idx].mode == DocMode::Edit {
                                 let now = Instant::now();
@@ -7816,15 +9240,16 @@ impl EditorApp {
                                 } else {
                                     1
                                 };
+                                let extend = is_extend_selection_click(mods);
                                 self.last_click = (row, col, now, clicks);
-                                self.click_body_pos_in(d_idx, btop, true, row, col);
-                                if mods.ctrl || mods.cmd || mods.alt {
+                                self.click_body_pos_in(d_idx, btop, true, row, col, extend);
+                                if is_goto_def_click(mods) {
                                     self.goto_definition();
-                                } else if clicks == 2 {
+                                } else if !extend && clicks == 2 {
                                     let r = self.docs[d_idx].row;
                                     let c = self.docs[d_idx].col;
                                     self.docs[d_idx].select_word_at(r, c);
-                                } else if clicks == 3 {
+                                } else if !extend && clicks == 3 {
                                     let r = self.docs[d_idx].row;
                                     let len = self.docs[d_idx].line_len_chars(r);
                                     self.docs[d_idx].anchor = Some((r, 0));
@@ -7883,12 +9308,24 @@ impl EditorApp {
                                     return (true, true);
                                 }
                                 if self.docs[d_idx].mode == DocMode::MarkdownPreview {
-                                    self.docs[d_idx].mode = DocMode::Edit;
+                                    // Single click focuses preview without yanking into Edit mode;
+                                    // double-click (or the `Edit` pill / `e`) switches to Edit!
+                                    let now = Instant::now();
+                                    let is_double = self.last_click.0 == row
+                                        && self.last_click.1 == col
+                                        && now.duration_since(self.last_click.2) < Duration::from_millis(400);
+                                    self.last_click = (row, col, now, if is_double { 2 } else { 1 });
+                                    if is_double {
+                                        self.docs[d_idx].mode = DocMode::Edit;
+                                    }
+                                    return (true, true);
                                 }
                                 if self.docs[d_idx].mode == DocMode::Edit {
-                                    // Clicking a git gutter mark (`▎` / `▁`) opens inline Hunk Peek + Revert!
+                                    // Clicking a git gutter mark (`▎` / `▁`) opens inline Hunk Peek + Revert
+                                    // (skip when Shift or Option is held so Option/Shift+Click extends selection cleanly).
+                                    let extend = is_extend_selection_click(mods);
                                     let gw = Self::gutter_width(&self.docs[d_idx]);
-                                    if col < gw {
+                                    if col < gw && !extend {
                                         let clicked_line = if self.settings.soft_wrap {
                                             self.wrap_rows
                                                 .get(row.saturating_sub(1))
@@ -7928,14 +9365,14 @@ impl EditorApp {
                                         1
                                     };
                                     self.last_click = (row, col, now, clicks);
-                                    self.click_body_pos(row, col);
-                                    if mods.ctrl || mods.cmd || mods.alt {
+                                    self.click_body_pos(row, col, extend);
+                                    if is_goto_def_click(mods) {
                                         self.goto_definition();
-                                    } else if clicks == 2 {
+                                    } else if !extend && clicks == 2 {
                                         let r = self.docs[d_idx].row;
                                         let c = self.docs[d_idx].col;
                                         self.docs[d_idx].select_word_at(r, c);
-                                    } else if clicks == 3 {
+                                    } else if !extend && clicks == 3 {
                                         let r = self.docs[d_idx].row;
                                         let len = self.docs[d_idx].line_len_chars(r);
                                         self.docs[d_idx].anchor = Some((r, 0));
@@ -8075,14 +9512,37 @@ impl EditorApp {
                             return (true, true);
                         }
                         let body_end = 1 + self.body_height(ed_sz);
-                        if self.dragging && !self.dragging_in_bottom && !top_term && row >= 1 && row < body_end {
+                        if self.dragging && !self.dragging_in_bottom && !top_term {
                             if let Some(d_idx) = self.top_doc_idx() {
-                                if let Some((target_r, target_c)) =
-                                    self.screen_to_doc_pos_in(d_idx, 1, false, row, col)
-                                {
-                                    let doc = &mut self.docs[d_idx];
-                                    if doc.mode == DocMode::Edit {
-                                        doc.move_to(target_r, target_c, true);
+                                if self.docs[d_idx].mode == DocMode::Edit {
+                                    if row == 0 {
+                                        // Dragging above top edge auto-scrolls upward while extending selection
+                                        self.docs[d_idx].scroll_y =
+                                            self.docs[d_idx].scroll_y.saturating_sub(1);
+                                        if let Some((tr, tc)) =
+                                            self.screen_to_doc_pos_in(d_idx, 1, false, 1, col)
+                                        {
+                                            self.docs[d_idx].move_to(tr, tc, true);
+                                            self.docs[d_idx].follow_cursor = false;
+                                        }
+                                    } else if row >= body_end {
+                                        // Dragging below bottom edge auto-scrolls downward while extending selection
+                                        let body_h = self.body_height(ed_sz);
+                                        let max_y = self.docs[d_idx]
+                                            .max_scroll_y(body_h, self.settings.scroll_beyond_last_line);
+                                        self.docs[d_idx].scroll_y =
+                                            (self.docs[d_idx].scroll_y + 1).min(max_y);
+                                        let clamped_r = body_end.saturating_sub(1).max(1);
+                                        if let Some((tr, tc)) =
+                                            self.screen_to_doc_pos_in(d_idx, 1, false, clamped_r, col)
+                                        {
+                                            self.docs[d_idx].move_to(tr, tc, true);
+                                            self.docs[d_idx].follow_cursor = false;
+                                        }
+                                    } else if let Some((target_r, target_c)) =
+                                        self.screen_to_doc_pos_in(d_idx, 1, false, row, col)
+                                    {
+                                        self.docs[d_idx].move_to(target_r, target_c, true);
                                     }
                                 }
                             }
@@ -8203,20 +9663,10 @@ impl EditorApp {
             .saturating_sub(start_row)
             .min(body_h.saturating_sub(1)) as f64
             / body_h.saturating_sub(1).max(1) as f64;
+        let scroll_beyond = self.settings.scroll_beyond_last_line;
         if let Some(doc) = self.docs.get_mut(doc_idx) {
             doc.follow_cursor = false;
-            let max_y = match doc.mode {
-                DocMode::Edit => doc
-                    .line_count()
-                    .saturating_sub(body_h.min(doc.line_count()).saturating_sub(3).max(1)),
-                DocMode::Diff => doc.diff_lines.len().saturating_sub(body_h),
-                DocMode::MarkdownPreview => doc
-                    .md_cache
-                    .as_ref()
-                    .map(|c| c.3.len().saturating_sub(body_h))
-                    .unwrap_or(0),
-                _ => 0,
-            };
+            let max_y = doc.max_scroll_y(body_h, scroll_beyond);
             doc.scroll_y = (frac * max_y as f64).round() as usize;
         }
     }
@@ -8281,19 +9731,20 @@ impl EditorApp {
         is_bottom: bool,
         row: usize,
         col: usize,
+        select: bool,
     ) {
         if let Some((target_r, target_c)) =
             self.screen_to_doc_pos_in(doc_idx, start_row, is_bottom, row, col)
         {
             if let Some(doc) = self.docs.get_mut(doc_idx) {
-                doc.move_to(target_r, target_c, false);
+                doc.move_to(target_r, target_c, select);
             }
         }
     }
 
-    fn click_body_pos(&mut self, row: usize, col: usize) {
+    fn click_body_pos(&mut self, row: usize, col: usize, select: bool) {
         if let Some(d_idx) = self.top_doc_idx() {
-            self.click_body_pos_in(d_idx, 1, false, row, col);
+            self.click_body_pos_in(d_idx, 1, false, row, col, select);
         }
     }
 
@@ -8315,7 +9766,8 @@ impl EditorApp {
             TabHit::GoBack => self.go_back(),
             TabHit::ToggleWrap => {
                 self.settings.soft_wrap = !self.settings.soft_wrap;
-                let _ = save_settings(&self.settings);
+                save_settings(&self.settings);
+                self.broadcast_settings_changed(false);
                 self.screen.invalidate();
                 self.set_msg(if self.settings.soft_wrap {
                     "Word wrap ON (Alt+Z to toggle)"
@@ -8361,6 +9813,19 @@ impl EditorApp {
             TabHit::WelcomeFind => self.spawn_cli(&["palette"]),
             TabHit::WelcomeSearch => self.spawn_cli(&["grep"]),
             TabHit::WelcomeGit => self.spawn_cli(&["git"]),
+            TabHit::WelcomeSettings | TabHit::OpenSettings => self.open_settings_tab(),
+            TabHit::SettingsSubTab(tab) => {
+                self.settings_tab = tab.min(1);
+                if let Some(d) = self.cur_mut() {
+                    if d.mode == DocMode::Settings {
+                        d.scroll_y = 0;
+                    }
+                }
+                self.screen.invalidate();
+            }
+            TabHit::SettingsToggle(idx) => self.toggle_setting_idx(idx),
+            TabHit::SettingsOpenJson => self.open_settings_json(),
+            TabHit::MarkdownLink { doc_idx, target } => self.open_markdown_link(doc_idx, &target, sz),
             TabHit::WelcomeHelp => self.spawn_cli(&["help"]),
             TabHit::FindBox => {
                 if let Some(ref mut fb) = self.find_bar {
@@ -8557,6 +10022,17 @@ impl EditorApp {
     }
 
     fn handle_key(&mut self, key: Key, mods: Modifiers, sz: TermSize) -> bool {
+        // Self-heal held Shift/Cmd tracking on non-character keys in case a release was ever missed
+        if !matches!(key, Key::Char(_)) {
+            if !mods.shift {
+                self.shift_l = false;
+                self.shift_r = false;
+            }
+            if !mods.cmd {
+                self.cmd_l = false;
+                self.cmd_r = false;
+            }
+        }
         if key == Key::Esc && (self.outgoing_move.is_some() || self.incoming_offer.is_some()) {
             self.cancel_move_mode(true);
             return true;
@@ -8867,19 +10343,11 @@ impl EditorApp {
                     }
                     return true;
                 }
-                Key::Char('a') => {
-                    if let Some(doc) = self.cur_mut() {
-                        if doc.mode == DocMode::Edit {
-                            let last_r = doc.line_count().saturating_sub(1);
-                            let last_c = doc.line_len_chars(last_r);
-                            doc.anchor = Some((0, 0));
-                            doc.row = last_r;
-                            doc.col = last_c;
-                        }
-                    }
-                    return true;
-                }
                 Key::Char('d') => {
+                    if self.cur().is_some_and(|d| d.mode == DocMode::Edit && d.read_only) {
+                        self.set_msg("External file is read-only · click [ Unlock Edit ] to edit");
+                        return true;
+                    }
                     if let Some(doc) = self.cur_mut() {
                         if doc.mode == DocMode::Edit {
                             doc.duplicate();
@@ -8888,9 +10356,26 @@ impl EditorApp {
                     return true;
                 }
                 Key::Char('/') => {
+                    if self.cur().is_some_and(|d| d.mode == DocMode::Edit && d.read_only) {
+                        self.set_msg("External file is read-only · click [ Unlock Edit ] to edit");
+                        return true;
+                    }
+                    let align = self.settings.align_multiline_comments;
                     if let Some(doc) = self.cur_mut() {
                         if doc.mode == DocMode::Edit {
-                            doc.toggle_comment();
+                            doc.toggle_comment_opts(align);
+                        }
+                    }
+                    return true;
+                }
+                Key::Char('k' | 'K') if mods.shift => {
+                    if self.cur().is_some_and(|d| d.mode == DocMode::Edit && d.read_only) {
+                        self.set_msg("External file is read-only · click [ Unlock Edit ] to edit");
+                        return true;
+                    }
+                    if let Some(doc) = self.cur_mut() {
+                        if doc.mode == DocMode::Edit {
+                            doc.delete_lines();
                         }
                     }
                     return true;
@@ -8919,6 +10404,54 @@ impl EditorApp {
         let Some(mode) = self.cur().map(|d| d.mode) else {
             return true;
         };
+
+        // Interactive Settings tab navigation & toggles
+        if mode == DocMode::Settings {
+            match key {
+                Key::Tab | Key::Left | Key::Right => {
+                    self.settings_tab = if self.settings_tab == 0 { 1 } else { 0 };
+                    if let Some(d) = self.cur_mut() {
+                        d.scroll_y = 0;
+                    }
+                    self.screen.invalidate();
+                }
+                Key::Down | Key::Char('j') => {
+                    if self.settings_tab == 0 {
+                        self.settings_cursor = (self.settings_cursor + 1).min(SETTINGS_ITEM_COUNT - 1);
+                    } else if let Some(d) = self.cur_mut() {
+                        d.scroll_y = (d.scroll_y + 1).min(SETTINGS_TOTAL_LINES);
+                    }
+                }
+                Key::Up | Key::Char('k') => {
+                    if self.settings_tab == 0 {
+                        self.settings_cursor = self.settings_cursor.saturating_sub(1);
+                    } else if let Some(d) = self.cur_mut() {
+                        d.scroll_y = d.scroll_y.saturating_sub(1);
+                    }
+                }
+                Key::Char(' ') | Key::Enter if self.settings_tab == 0 => {
+                    let idx = self.settings_cursor;
+                    self.toggle_setting_idx(idx);
+                }
+                Key::Char('o') => self.open_settings_json(),
+                Key::PageDown => {
+                    if let Some(d) = self.cur_mut() {
+                        d.scroll_y = (d.scroll_y + 6).min(SETTINGS_TOTAL_LINES);
+                    }
+                }
+                Key::PageUp => {
+                    if let Some(d) = self.cur_mut() {
+                        d.scroll_y = d.scroll_y.saturating_sub(6);
+                    }
+                }
+                Key::Esc => {
+                    let idx = self.active;
+                    self.close_tab_inner(idx, false);
+                }
+                _ => {}
+            }
+            return true;
+        }
 
         // Preview / Diff / Image navigation keys
         if mode != DocMode::Edit {
@@ -8963,9 +10496,60 @@ impl EditorApp {
             return true;
         }
 
+        // Isolated Rex / macOS terminal compatibility shims (src/keymap.rs):
+        // - Option+←/→ (`Alt+b` / `Alt+f`), Alt+d forward word delete
+        // - Cmd+←/→ (`Ctrl+A` / `Ctrl+E`), Cmd+Backspace (`Ctrl+U`), Ctrl+K
+        // - Select All (`Option+A` / `Cmd+A`, or `Ctrl+A` when `macos_readline_keys == false`)
+        if let Some(compat) = resolve_editor_compat(&key, mods, self.settings.macos_readline_keys) {
+            let subword = self.settings.subword_navigation;
+            let mutates = matches!(
+                compat,
+                CompatAction::DeleteWordRight
+                    | CompatAction::DeleteToLineStart
+                    | CompatAction::DeleteToLineEnd
+            );
+            if mutates && self.cur().is_some_and(|d| d.read_only) {
+                self.set_msg("External file is read-only · click [ Unlock Edit ] to edit");
+                return true;
+            }
+            let doc = &mut self.docs[self.active];
+            match compat {
+                CompatAction::SelectAll => {
+                    let last_r = doc.line_count().saturating_sub(1);
+                    let last_c = doc.line_len_chars(last_r);
+                    doc.anchor = Some((0, 0));
+                    doc.row = last_r;
+                    doc.col = last_c;
+                }
+                CompatAction::LineStart { select } => {
+                    let first_non_ws = doc
+                        .line_str(doc.row)
+                        .chars()
+                        .take_while(|c| c.is_whitespace())
+                        .count();
+                    let target = if doc.col == first_non_ws { 0 } else { first_non_ws };
+                    doc.move_to(doc.row, target, select);
+                }
+                CompatAction::LineEnd { select } => {
+                    let len = doc.line_len_chars(doc.row);
+                    doc.move_to(doc.row, len, select);
+                }
+                CompatAction::WordLeft { select } => doc.move_word_opts(-1, select, subword),
+                CompatAction::WordRight { select } => doc.move_word_opts(1, select, subword),
+                CompatAction::DeleteWordRight => doc.delete_word_right(subword),
+                CompatAction::DeleteToLineStart => doc.delete_to_line_start(),
+                CompatAction::DeleteToLineEnd => doc.delete_to_line_end(),
+            }
+            return true;
+        }
+
         if self.cur().is_some_and(|d| d.read_only) {
             if matches!(key, Key::Enter | Key::Tab | Key::Backspace | Key::Delete)
                 || matches!(key, Key::Char(_) if !mods.ctrl && !mods.cmd && !mods.alt)
+                || (mods.alt
+                    && !mods.ctrl
+                    && !mods.cmd
+                    && matches!(key, Key::Up | Key::Down | Key::Char('d' | 'D')))
             {
                 self.set_msg("External file is read-only · click [ Unlock Edit ] to edit");
                 return true;
@@ -8973,24 +10557,56 @@ impl EditorApp {
         }
         // Edit mode keys
         let page = sz.rows.saturating_sub(4).max(1);
+        let subword = self.settings.subword_navigation;
+        let auto_close = self.settings.auto_close_pairs;
+        let cont_comments = self.settings.continue_comments;
         let doc = &mut self.docs[self.active];
         match key {
             Key::Esc => {
                 doc.anchor = None;
             }
             Key::Up => {
-                if doc.row > 0 {
+                if mods.cmd {
+                    doc.move_to(0, 0, mods.shift);
+                } else if mods.alt && !mods.ctrl {
+                    if mods.shift {
+                        doc.copy_lines(-1);
+                    } else {
+                        doc.move_lines(-1);
+                    }
+                } else if doc.row > 0 {
                     doc.move_to(doc.row - 1, doc.col, mods.shift);
                 }
             }
             Key::Down => {
-                if doc.row + 1 < doc.line_count() {
+                if mods.cmd {
+                    let last_r = doc.line_count().saturating_sub(1);
+                    let last_c = doc.line_len_chars(last_r);
+                    doc.move_to(last_r, last_c, mods.shift);
+                } else if mods.alt && !mods.ctrl {
+                    if mods.shift {
+                        doc.copy_lines(1);
+                    } else {
+                        doc.move_lines(1);
+                    }
+                } else if doc.row + 1 < doc.line_count() {
                     doc.move_to(doc.row + 1, doc.col, mods.shift);
                 }
             }
             Key::Left => {
-                if mods.alt {
-                    doc.move_word(-1, mods.shift);
+                if mods.cmd {
+                    let first_non_ws = doc
+                        .line_str(doc.row)
+                        .chars()
+                        .take_while(|c| c.is_whitespace())
+                        .count();
+                    let target = if doc.col == first_non_ws { 0 } else { first_non_ws };
+                    doc.move_to(doc.row, target, mods.shift);
+                } else if mods.alt || mods.ctrl {
+                    doc.move_word_opts(-1, mods.shift, subword);
+                } else if !mods.shift && doc.selection_ordered().is_some() {
+                    let (a, _) = doc.selection_ordered().unwrap();
+                    doc.move_to(a.0, a.1, false);
                 } else if doc.col > 0 {
                     doc.move_to(doc.row, doc.col - 1, mods.shift);
                 } else if doc.row > 0 {
@@ -8999,8 +10615,14 @@ impl EditorApp {
                 }
             }
             Key::Right => {
-                if mods.alt {
-                    doc.move_word(1, mods.shift);
+                if mods.cmd {
+                    let len = doc.line_len_chars(doc.row);
+                    doc.move_to(doc.row, len, mods.shift);
+                } else if mods.alt || mods.ctrl {
+                    doc.move_word_opts(1, mods.shift, subword);
+                } else if !mods.shift && doc.selection_ordered().is_some() {
+                    let (_, b) = doc.selection_ordered().unwrap();
+                    doc.move_to(b.0, b.1, false);
                 } else if doc.col < doc.line_len_chars(doc.row) {
                     doc.move_to(doc.row, doc.col + 1, mods.shift);
                 } else if doc.row + 1 < doc.line_count() {
@@ -9008,17 +10630,27 @@ impl EditorApp {
                 }
             }
             Key::Home => {
-                let first_non_ws = doc
-                    .line_str(doc.row)
-                    .chars()
-                    .take_while(|c| c.is_whitespace())
-                    .count();
-                let target = if doc.col == first_non_ws { 0 } else { first_non_ws };
-                doc.move_to(doc.row, target, mods.shift);
+                if mods.ctrl {
+                    doc.move_to(0, 0, mods.shift);
+                } else {
+                    let first_non_ws = doc
+                        .line_str(doc.row)
+                        .chars()
+                        .take_while(|c| c.is_whitespace())
+                        .count();
+                    let target = if doc.col == first_non_ws { 0 } else { first_non_ws };
+                    doc.move_to(doc.row, target, mods.shift);
+                }
             }
             Key::End => {
-                let len = doc.line_len_chars(doc.row);
-                doc.move_to(doc.row, len, mods.shift);
+                if mods.ctrl {
+                    let last_r = doc.line_count().saturating_sub(1);
+                    let last_c = doc.line_len_chars(last_r);
+                    doc.move_to(last_r, last_c, mods.shift);
+                } else {
+                    let len = doc.line_len_chars(doc.row);
+                    doc.move_to(doc.row, len, mods.shift);
+                }
             }
             Key::PageUp => {
                 doc.move_to(doc.row.saturating_sub(page), doc.col, mods.shift);
@@ -9030,12 +10662,36 @@ impl EditorApp {
                     mods.shift,
                 );
             }
-            Key::Enter => doc.newline_smart(),
+            Key::Enter => {
+                if primary && mods.shift {
+                    doc.insert_line_above();
+                } else if primary {
+                    doc.insert_line_below();
+                } else {
+                    doc.newline_smart_opts(cont_comments);
+                }
+            }
             Key::Tab => doc.indent(mods.shift),
-            Key::Backspace => doc.backspace(),
-            Key::Delete => doc.delete_fwd(),
+            Key::Backspace => {
+                if mods.cmd {
+                    doc.delete_to_line_start();
+                } else if mods.alt || mods.ctrl {
+                    doc.delete_word_left(subword);
+                } else {
+                    doc.backspace_opts(auto_close);
+                }
+            }
+            Key::Delete => {
+                if mods.cmd {
+                    doc.delete_to_line_end();
+                } else if mods.alt || mods.ctrl {
+                    doc.delete_word_right(subword);
+                } else {
+                    doc.delete_fwd();
+                }
+            }
             Key::Char(ch) if !mods.ctrl && !mods.cmd && !mods.alt => {
-                doc.insert_char(ch);
+                doc.insert_char_smart(ch, auto_close);
             }
             _ => {}
         }
@@ -9100,7 +10756,7 @@ pub fn run_editor_with_opts(
 
     // Disable 1003h any-event mouse tracking in editor: eliminates 120Hz mouse-move network spam
     // over remote Rex while keeping click, drag (1002h), double/triple-click, right-click & wheel!
-    let term = RawTerminal::enter(true, false)?;
+    let term = RawTerminal::enter_editor(false)?;
     let mut app = EditorApp::new(root, initial_files, ipc_rx, Arc::clone(&wake_wr));
     app.inplace = opts.inplace;
     let mut sz = TermSize::query(libc::STDIN_FILENO);
@@ -9422,6 +11078,15 @@ pub fn run_editor_with_opts(
                 IpcMsg::ClosePane => {
                     app.should_quit = true;
                 }
+                IpcMsg::OpenSettings => {
+                    app.open_settings_tab();
+                    dirty = true;
+                }
+                IpcMsg::SettingsChanged => {
+                    app.settings = load_settings();
+                    app.screen.invalidate();
+                    dirty = true;
+                }
                 IpcMsg::RefreshTerms => {}
                 _ => {}
             }
@@ -9668,6 +11333,7 @@ pub fn run_editor_with_opts(
                 if scroll_v != 0 || scroll_h != 0 {
                     let body_h = app.body_height(ed_sz).max(1);
                     let max_x = app.max_scroll_x(ed_sz);
+                    let sb = app.settings.scroll_beyond_last_line;
                     let mag = if scroll_v.abs() == 1 {
                         2
                     } else {
@@ -9678,7 +11344,7 @@ pub fn run_editor_with_opts(
                     if let Some(d_idx) = app.top_doc_idx() {
                         if let Some(doc) = app.docs.get_mut(d_idx) {
                             let prev = (doc.scroll_y, doc.scroll_x);
-                            doc.scroll_by(dy, dx, body_h, max_x);
+                            doc.scroll_by_opts(dy, dx, body_h, max_x, sb);
                             if (doc.scroll_y, doc.scroll_x) != prev {
                                 dirty = true;
                             }
@@ -10456,4 +12122,431 @@ mod tests {
         drop(app);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_word_nav_line_ops_shift_click_and_rex_alt_bf() {
+        let dir = std::env::temp_dir().join(format!("rexbench-navops-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("demo.rs");
+        fs::write(&f, "    foo.bar(baz);\nline_two\nline_three\n").unwrap();
+
+        let mut pfd = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        let _wrd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
+        let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(pfd[1]) });
+        let (_tx, rx) = mpsc::channel::<(IpcMsg, Vec<OwnedFd>)>();
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
+        let sz = TermSize { cols: 80, rows: 24, px_w: 640, px_h: 384 };
+        app.open_file(&f, None, None, Some("edit"), None);
+
+        // Rex Mac App sends `\x1b[102;3u` (Alt+f) for Option+Right and `\x1b[98;3u` (Alt+b) for Option+Left
+        let mut wire = b"\x1b[102;3u".to_vec();
+        let evs = crate::term::parse_events(&mut wire);
+        app.handle_event(evs[0].clone(), sz);
+        assert_eq!((app.docs[0].row, app.docs[0].col), (0, 7)); // "    foo|"
+        app.handle_key(Key::Char('f'), Modifiers { alt: true, ..Default::default() }, sz);
+        assert_eq!(app.docs[0].col, 8); // "    foo.|"
+        app.handle_key(Key::Char('f'), Modifiers { alt: true, ..Default::default() }, sz);
+        assert_eq!(app.docs[0].col, 11); // "    foo.bar|"
+
+        // Alt+Shift+b selects backward word, plain Left collapses selection to its left edge
+        app.handle_key(
+            Key::Char('b'),
+            Modifiers { alt: true, shift: true, ..Default::default() },
+            sz,
+        );
+        assert_eq!(app.docs[0].selected_text().as_deref(), Some("bar"));
+        app.handle_key(Key::Left, Modifiers::default(), sz);
+        assert!(app.docs[0].anchor.is_none());
+        assert_eq!(app.docs[0].col, 8);
+
+        // Cmd+Left (and Rex Mac App's Ctrl+A) toggles smart Home (indent -> col 0);
+        // Cmd+Right (and Rex Mac App's Ctrl+E) jumps to EOL; Option+A (Alt+A) selects all!
+        app.handle_key(Key::Char('a'), Modifiers { ctrl: true, ..Default::default() }, sz);
+        assert_eq!(app.docs[0].col, 4);
+        app.handle_key(Key::Char('a'), Modifiers { ctrl: true, ..Default::default() }, sz);
+        assert_eq!(app.docs[0].col, 0);
+        app.handle_key(Key::Char('e'), Modifiers { ctrl: true, ..Default::default() }, sz);
+        assert_eq!(app.docs[0].col, 17);
+        app.handle_key(Key::Char('a'), Modifiers { alt: true, ..Default::default() }, sz);
+        assert!(app.docs[0].selected_text().unwrap().contains("line_three"));
+        app.handle_key(Key::Right, Modifiers::default(), sz); // collapse selection
+        app.docs[0].move_to(0, 17, false);
+
+        // Option+Backspace deletes punctuation run ");" then word "baz" cleanly
+        app.handle_key(Key::Backspace, Modifiers { alt: true, ..Default::default() }, sz);
+        assert_eq!(app.docs[0].line_str(0), "    foo.bar(baz");
+        app.handle_key(Key::Backspace, Modifiers { alt: true, ..Default::default() }, sz);
+        assert_eq!(app.docs[0].line_str(0), "    foo.bar(");
+
+        // Option+Down moves line 0 below line 1; Option+Shift+Down duplicates it
+        app.handle_key(Key::Down, Modifiers { alt: true, ..Default::default() }, sz);
+        assert_eq!(app.docs[0].line_str(0), "line_two");
+        assert_eq!(app.docs[0].line_str(1), "    foo.bar(");
+        assert_eq!(app.docs[0].row, 1);
+        app.handle_key(
+            Key::Down,
+            Modifiers { alt: true, shift: true, ..Default::default() },
+            sz,
+        );
+        assert_eq!(app.docs[0].line_str(1), "    foo.bar(");
+        assert_eq!(app.docs[0].line_str(2), "    foo.bar(");
+        assert_eq!(app.docs[0].row, 2);
+
+        // Option+Click (SGR btn=8, which Rex Mac App forwards even though it reserves Shift+Click
+        // for native terminal selection bypass) extends selection from bottom (row 3) up to line 0!
+        app.docs[0].move_to(3, 5, false); // "line_|three"
+        app.docs[0].scroll_y = 0;
+        let gw = EditorApp::gutter_width(&app.docs[0]);
+        let opt_click = format!("\x1b[<8;{};2M\x1b[<8;{};2m", gw + 1, gw + 1);
+        let mut opt_bytes = opt_click.into_bytes();
+        for ev in crate::term::parse_events(&mut opt_bytes) {
+            app.handle_event(ev, sz);
+        }
+        assert_eq!(app.docs[0].selection_ordered(), Some(((0, 0), (3, 5))));
+
+        // Shift+Click via Kitty Left Shift press (`\x1b[57441;2u`) + SGR click also works when forwarded
+        app.docs[0].move_to(3, 5, false);
+        let click_seq = format!("\x1b[57441;2u\x1b[<0;{};2M\x1b[<0;{};2m\x1b[57441;1:3u", gw + 1, gw + 1);
+        let mut click_bytes = click_seq.into_bytes();
+        for ev in crate::term::parse_events(&mut click_bytes) {
+            app.handle_event(ev, sz);
+        }
+        assert!(!app.shift_held());
+        assert_eq!(app.docs[0].selection_ordered(), Some(((0, 0), (3, 5))));
+
+        // And Cmd+/ comments the entire Shift+Clicked range at once!
+        app.handle_key(Key::Char('/'), Modifiers { cmd: true, ..Default::default() }, sz);
+        assert!(app.docs[0].line_str(0).starts_with("// "));
+        assert!(app.docs[0].line_str(1).starts_with("// "));
+        assert!(app.docs[0].line_str(2).starts_with("// "));
+        assert!(app.docs[0].line_str(3).starts_with("// "));
+
+        // Find/Replace bar ALSO handles Alt+b (`\x1b[98;3u`) cleanly
+        app.open_find_bar(false);
+        if let Some(ref mut fb) = app.find_bar {
+            fb.query = LineInput::new("one two");
+        }
+        let mut wire2 = b"\x1b[98;3u".to_vec();
+        let evs2 = crate::term::parse_events(&mut wire2);
+        app.handle_event(evs2[0].clone(), sz);
+        assert_eq!(app.find_bar.as_ref().unwrap().query.cursor, 4);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_smart_comments_auto_close_and_comment_continuation() {
+        let dir = std::env::temp_dir().join(format!("rexbench-smartedit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rs = dir.join("code.rs");
+        fs::write(&rs, "    \n").unwrap();
+
+        // 1. Blank / indented blank line Cmd+/ inserts comment at indent & moves cursor right after!
+        let mut doc = Doc::open(rs.clone(), &dir, Some("edit"), None);
+        doc.move_to(0, 4, false);
+        doc.toggle_comment_opts(true);
+        assert_eq!(doc.line_str(0), "    // ");
+        assert_eq!(doc.col, 7);
+        // Pressing Cmd+/ again removes it cleanly back to original indent!
+        doc.toggle_comment_opts(true);
+        assert_eq!(doc.line_str(0), "    ");
+        assert_eq!(doc.col, 4);
+
+        // 2. Aligned multi-line comment skips blank lines and excludes trailing col-0 line
+        let rs2 = dir.join("block.rs");
+        fs::write(&rs2, "    if x {\n        work();\n\n    }\nafter();\n").unwrap();
+        let mut doc2 = Doc::open(rs2.clone(), &dir, Some("edit"), None);
+        doc2.anchor = Some((0, 0));
+        doc2.row = 4;
+        doc2.col = 0; // trailing col-0 line ("after();") must NOT be commented!
+        doc2.toggle_comment_opts(true);
+        assert_eq!(doc2.line_str(0), "    // if x {");
+        assert_eq!(doc2.line_str(1), "    //     work();");
+        assert_eq!(doc2.line_str(2), "");
+        assert_eq!(doc2.line_str(3), "    // }");
+        assert_eq!(doc2.line_str(4), "after();");
+        // Uncommenting restores exact original text
+        doc2.toggle_comment_opts(true);
+        assert_eq!(doc2.line_str(0), "    if x {");
+        assert_eq!(doc2.line_str(1), "        work();");
+        assert_eq!(doc2.line_str(3), "    }");
+
+        // 3. HTML block-comment wrapping & unwrapping (including empty line)
+        let html = dir.join("page.html");
+        fs::write(&html, "<div>hi</div>\n\n").unwrap();
+        let mut hdoc = Doc::open(html.clone(), &dir, Some("edit"), None);
+        hdoc.move_to(0, 5, false);
+        hdoc.toggle_comment_opts(true);
+        assert_eq!(hdoc.line_str(0), "<!-- <div>hi</div> -->");
+        hdoc.toggle_comment_opts(true);
+        assert_eq!(hdoc.line_str(0), "<div>hi</div>");
+        hdoc.move_to(1, 0, false);
+        hdoc.toggle_comment_opts(true);
+        assert_eq!(hdoc.line_str(1), "<!--  -->");
+        assert_eq!(hdoc.col, 5);
+
+        // 4. Auto-close pairs: insert, skip-over, backspace empty pair, wrap selection, & Rust lifetime safety
+        let ac = dir.join("pairs.rs");
+        fs::write(&ac, "").unwrap();
+        let mut pdoc = Doc::open(ac.clone(), &dir, Some("edit"), None);
+        pdoc.insert_char_smart('(', true);
+        assert_eq!(pdoc.line_str(0), "()");
+        assert_eq!(pdoc.col, 1);
+        pdoc.insert_char_smart(')', true); // skips over ')'
+        assert_eq!(pdoc.line_str(0), "()");
+        assert_eq!(pdoc.col, 2);
+        pdoc.move_to(0, 1, false);
+        pdoc.backspace_opts(true); // deletes empty pair ()
+        assert_eq!(pdoc.line_str(0), "");
+        assert_eq!(pdoc.col, 0);
+
+        // Wrap selection with quotes
+        pdoc.insert_str("hello");
+        pdoc.anchor = Some((0, 0));
+        pdoc.col = 5;
+        pdoc.insert_char_smart('"', true);
+        assert_eq!(pdoc.line_str(0), "\"hello\"");
+        assert_eq!(pdoc.selected_text().as_deref(), Some("hello"));
+
+        // Apostrophe inside word & Rust lifetime &'a must NOT auto-close
+        pdoc.move_to(0, 7, false);
+        pdoc.insert_str(" don");
+        pdoc.insert_char_smart('\'', true);
+        assert_eq!(pdoc.line_str(0), "\"hello\" don'");
+        pdoc.insert_str(" &");
+        pdoc.insert_char_smart('\'', true);
+        assert_eq!(pdoc.line_str(0), "\"hello\" don' &'");
+
+        // 5. Comment continuation on Enter + clean exit on empty comment line
+        let cc = dir.join("cont.rs");
+        fs::write(&cc, "    // first line\n").unwrap();
+        let mut cdoc = Doc::open(cc.clone(), &dir, Some("edit"), None);
+        cdoc.move_to(0, 17, false);
+        cdoc.newline_smart_opts(true);
+        assert_eq!(cdoc.line_str(1), "    // ");
+        assert_eq!((cdoc.row, cdoc.col), (1, 7));
+        // Pressing Enter again on the empty `    // ` cleanly exits the comment!
+        cdoc.newline_smart_opts(true);
+        assert_eq!(cdoc.line_str(1), "    ");
+        assert_eq!((cdoc.row, cdoc.col), (1, 4));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_settings_tab_toggle_persist_and_open_json() {
+        let dir = std::env::temp_dir().join(format!("rexbench-settingstab-{}", std::process::id()));
+        let state = dir.join("state");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&state).unwrap();
+        let prev_state = std::env::var("REXBENCH_STATE").ok();
+        unsafe {
+            std::env::set_var("REXBENCH_STATE", &state);
+        }
+
+        let mut pfd = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        let _wrd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
+        let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(pfd[1]) });
+        let (_tx, rx) = mpsc::channel::<(IpcMsg, Vec<OwnedFd>)>();
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
+        let sz = TermSize { cols: 90, rows: 30, px_w: 720, px_h: 480 };
+
+        // Opening Settings twice reuses the single Settings tab
+        app.run_hit(TabHit::OpenSettings, sz);
+        app.run_hit(TabHit::OpenSettings, sz);
+        assert_eq!(app.docs.len(), 1);
+        assert_eq!(app.docs[0].mode, DocMode::Settings);
+
+        // Render Settings body and verify subtabs, toggle hitboxes, and JSON button exist
+        let mut out = Vec::new();
+        let t = app.theme.clone();
+        app.hits.clear();
+        app.draw_settings_body_at(0, 1, &mut out, 90, 26, &t);
+        assert!(app.hits.iter().any(|h| h.action == TabHit::SettingsOpenJson));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::SettingsSubTab(0)));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::SettingsSubTab(1)));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::SettingsToggle(3)));
+
+        // Switch to `⌨ Keyboard & Rex Notes` subtab and verify Rex quirks documentation renders
+        app.run_hit(TabHit::SettingsSubTab(1), sz);
+        let mut kbd_out = Vec::new();
+        app.draw_settings_body_at(0, 1, &mut kbd_out, 96, 40, &t);
+        let kbd_text = kbd_out.join("\n");
+        assert!(kbd_text.contains("src/keymap.rs"));
+        assert!(kbd_text.contains("Option+A"));
+        assert!(kbd_text.contains("WHY SOME KEYS DIFFER IN REX"));
+        app.run_hit(TabHit::SettingsSubTab(0), sz);
+
+        // Toggle Auto-Close Pairs (#3) via hit and Subword Nav (#6) via keyboard
+        assert!(app.settings.auto_close_pairs);
+        app.run_hit(TabHit::SettingsToggle(3), sz);
+        assert!(!app.settings.auto_close_pairs);
+        app.settings_cursor = 6;
+        app.handle_key(Key::Char(' '), Modifiers::default(), sz);
+        assert!(app.settings.subword_navigation);
+
+        // Persisted immediately to isolated settings.json
+        let reloaded = load_settings();
+        assert!(!reloaded.auto_close_pairs);
+        assert!(reloaded.subword_navigation);
+
+        // Open settings.json button opens an editable JSON tab
+        app.run_hit(TabHit::SettingsOpenJson, sz);
+        assert_eq!(app.docs.len(), 2);
+        let json_doc = app.cur().unwrap();
+        assert_eq!(json_doc.mode, DocMode::Edit);
+        assert!(!json_doc.read_only);
+        assert!(json_doc.path.ends_with("settings.json"));
+
+        // Closing Settings tab does NOT pollute closed_tabs reopen history
+        let s_idx = app.docs.iter().position(|d| d.mode == DocMode::Settings).unwrap();
+        app.close_tab(s_idx);
+        assert!(app.closed_tabs.is_empty());
+
+        drop(app);
+        match prev_state {
+            Some(v) => unsafe { std::env::set_var("REXBENCH_STATE", v) },
+            None => unsafe { std::env::remove_var("REXBENCH_STATE") },
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_markdown_clickable_relative_links_and_scroll_beyond_eof() {
+        let dir = std::env::temp_dir().join(format!("rexbench-mdlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("notes")).unwrap();
+        let a = dir.join("notes/index.md");
+        let b = dir.join("notes/target.md");
+        fs::write(
+            &a,
+            "# Overview\n\nSee [the target note](./target.md#second-section) for details.\n",
+        )
+        .unwrap();
+        fs::write(
+            &b,
+            "# Target Note\n\nIntro line 1.\n\nIntro line 2.\n\n## Second Section\n\nReached!\n",
+        )
+        .unwrap();
+
+        let mut pfd = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        let _wrd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
+        let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(pfd[1]) });
+        let (_tx, rx) = mpsc::channel::<(IpcMsg, Vec<OwnedFd>)>();
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
+        let sz = TermSize { cols: 120, rows: 24, px_w: 960, px_h: 384 };
+
+        app.open_file(&a, None, None, None, None);
+        assert_eq!(app.docs[0].mode, DocMode::MarkdownPreview);
+
+        // Render preview: must register a clickable MarkdownLink hit AND center content on wide screens
+        let mut rows_out = Vec::new();
+        let t = app.theme.clone();
+        app.hits.clear();
+        app.draw_markdown_body_at(0, 1, &mut rows_out, 120, 20, &t);
+        let link_hit = app
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, TabHit::MarkdownLink { .. }))
+            .cloned()
+            .expect("expected MarkdownLink hitbox");
+        // Centered on 120-col screen (content_w=96 -> pad_left=12, not clamped to 4!)
+        assert!(link_hit.x0 >= 12, "expected centered markdown link, got x0={}", link_hit.x0);
+        // End-of-document indicator rendered below content
+        assert!(rows_out.iter().any(|r| r.contains("end of document")));
+
+        // Single-clicking plain non-link preview text stays in MarkdownPreview (never yanks to Edit!)
+        app.handle_event(
+            Event::Mouse {
+                kind: MouseKind::Down(MouseBtn::Left),
+                col: 1,
+                row: 2,
+                mods: Modifiers::default(),
+            },
+            sz,
+        );
+        assert_eq!(app.docs[0].mode, DocMode::MarkdownPreview);
+
+        // Clicking the relative link opens target.md in Preview, scrolls to #second-section, & pushes Back!
+        app.handle_event(
+            Event::Mouse {
+                kind: MouseKind::Down(MouseBtn::Left),
+                col: link_hit.x0,
+                row: link_hit.row,
+                mods: Modifiers::default(),
+            },
+            sz,
+        );
+        assert_eq!(app.docs.len(), 2);
+        let cur = app.cur().unwrap();
+        assert!(cur.path.ends_with("target.md"));
+        assert_eq!(cur.mode, DocMode::MarkdownPreview);
+        assert!(cur.scroll_y > 0, "expected anchor scroll to #second-section");
+        assert_eq!(app.back_stack.len(), 1);
+
+        // Clicking `◀ Back` returns to index.md!
+        app.go_back();
+        assert!(app.cur().unwrap().path.ends_with("index.md"));
+
+        // Scroll Beyond Last Line in Edit mode renders `~` past EOF and respects the setting toggle
+        let code = dir.join("short.rs");
+        fs::write(&code, "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        app.open_file(&code, None, None, Some("edit"), None);
+        let ed_idx = app.active;
+        app.settings.scroll_beyond_last_line = true;
+        app.docs[ed_idx].scroll_by_opts(10, 0, 20, 0, true);
+        assert_eq!(app.docs[ed_idx].scroll_y, 2); // scrolled all the way to last line (row 2)!
+        let mut edit_rows = Vec::new();
+        app.draw_edit_body_at(ed_idx, 1, &mut edit_rows, 80, 10, &t);
+        assert!(edit_rows[2].contains("~"), "expected ~ EOF indicator on virtual row past EOF");
+
+        // Turning scroll_beyond_last_line OFF clamps scroll_y back to 0 for a 3-line file
+        app.docs[ed_idx].scroll_by_opts(10, 0, 20, 0, false);
+        assert_eq!(app.docs[ed_idx].scroll_y, 0);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn split_path_line_col(s: &str) -> (String, Option<usize>, Option<usize>) {
+    let parts: Vec<&str> = s.rsplitn(3, ':').collect();
+    if parts.len() == 3 {
+        if let (Ok(col), Ok(line)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+            return (parts[2].to_string(), Some(line), Some(col));
+        }
+    }
+    if parts.len() >= 2 {
+        if let Ok(line) = parts[0].parse::<usize>() {
+            let prefix = s.strip_suffix(&format!(":{}", parts[0])).unwrap_or(s);
+            return (prefix.to_string(), Some(line), None);
+        }
+    }
+    (s.to_string(), None, None)
 }

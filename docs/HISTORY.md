@@ -839,3 +839,152 @@ untested. No installation or deployment.
   `target/release/rexbench --version` prints `rexbench 2.5.0`.
 - **Untested**: Tag-triggered Release workflow artifacts and macOS builds
   (validated by GitHub Actions CI on PR and tag).
+
+## VS Code-grade editor navigation, smart comments, auto-close, Shift+Click & `⚙ Settings` tab (2026-12-21)
+
+- **What**:
+  - **Isolated Rex / macOS keymap shims (`src/keymap.rs`, `src/theme.rs`, `src/editor.rs`, `src/ipc.rs`)**:
+    - Consolidated all macOS / Rex terminal input shims into a single dedicated
+      module `src/keymap.rs` (toggleable via `macos_readline_keys` in Settings):
+      Rex's `Option+←/→` (`Alt+b`/`Alt+f`), `Cmd+←/→` (`Ctrl+A`/`Ctrl+E`),
+      `Cmd+Backspace` (`Ctrl+U`) + `Ctrl+K`, `Alt+d`, **`Option+A` (`Alt+A`) /
+      `Cmd+A` Select All**, and `Option+Click` (`SGR btn=8`) / `Shift+Click`
+      selection extension vs `Cmd+Click` / `Ctrl+Click` Go-to-Definition.
+    - Added a dedicated **`⌨ Keyboard & Rex Notes`** subtab inside `⚙ Settings`
+      (alongside `⚙ Preferences` and `Open settings.json ↗`) documenting all
+      editor/workbench shortcuts and every Rex terminal translation quirk in
+      plain English.
+  - **Word & line navigation/editing (`src/theme.rs`, `src/editor.rs`)**:
+    - Handled Rex Mac App's Kitty-encoded `Option+←/→` (`\x1b[98;3u` `Alt+b` /
+      `\x1b[102;3u` `Alt+f`, plus `Shift` variants) alongside standard
+      `Alt/Ctrl+←/→` in both `rb-editor` and `LineInput` (Find/Replace bar,
+      Quick Open, Project Search, Git commit).
+    - Replaced naive word skipping with shared VS Code-style 3-class word
+      boundaries (`word_left_col` / `word_right_col` stopping cleanly on word
+      tokens and punctuation runs, plus optional `camelCase`/`snake_case`
+      subword mode).
+    - Added `Option/Ctrl+Backspace` and `Option/Ctrl+Delete` (`Alt+d`) word
+      deletion, `Cmd+Backspace`/`Delete` line-part deletion, `Cmd+←/→` (smart
+      Home/End), `Cmd+↑/↓` (top/bottom of file), `Option+↑/↓` (move lines),
+      `Option+Shift+↑/↓` (duplicate lines), `Cmd+Enter` / `Cmd+Shift+Enter`
+      (insert line below/above), `Cmd+Shift+K` (delete lines), plain `←/→`
+      selection collapse, top/bottom drag-edge auto-scroll, and **`Option+Click`
+      / `Shift+Click`** range selection across top and bottom editor splits
+      (since Rex Mac App reserves `Shift+Click` locally for native terminal
+      mouse-reporting bypass while forwarding `Option+Click` as SGR `btn=8`,
+      `Option+Click` extends selection anywhere in the editor/Find bar while
+      `Cmd+Click` via Kitty `>31u`, `Ctrl+Click`, `F12`, and Right-Click handle
+      Go-to-Definition; `Shift+Click` also works in terminals that forward it).
+  - **Smart `Cmd+/` comments (`src/syntax.rs`, `src/editor.rs`)**:
+    - Commenting a blank or whitespace-only line now inserts the comment prefix
+      at the existing indent and places the cursor right after it (and toggles
+      cleanly back off); preserves cursor & selection offsets, excludes trailing
+      col-0 lines on multi-line selections, skips blank spacer lines inside
+      mixed blocks, supports VS Code-aligned multi-line comments, and wraps
+      HTML/CSS block delimiters (`<!-- … -->`, `/* … */`).
+  - **Auto-close pairs & comment continuation (`src/editor.rs`)**:
+    - Auto-closes `()`, `[]`, `{}`, `""`, `''`, `` `` `` (with selection
+      wrapping, closer skip-over, empty-pair Backspace removal, and apostrophe /
+      Rust lifetime `&'` guards) and continues `//`/`///`/`//!`/`#`/`--`
+      comments on Enter (exiting cleanly when pressing Enter on an empty comment
+      line).
+  - **Markdown Preview clickable links, centered layout & Scroll Beyond Last Line (`src/ipc.rs`, `src/editor.rs`)**:
+    - Registered clickable link hitboxes (`TabHit::MarkdownLink`) on rendered
+      Markdown links (with status-bar hover preview `↗ <target>`): relative file
+      links (`./note.md`, `../foo.rs:42`, extensionless `.md`, `#anchor`) open
+      directly in Rexbench tabs (pushing to `◀ Back`), same-file `#anchors`
+      scroll to matching headings, and `http(s)://` URLs open via `rex open`.
+      Single-clicking plain Preview text focuses without switching to Edit
+      (double-click or `Edit` pill / `e` enters Edit). Centered wide-screen
+      Markdown Preview cleanly (removed `.min(4)` clamp) with 1 row of top
+      breathing room and a right-edge scrollbar.
+    - Added `scroll_beyond_last_line` (default ON, toggleable in `⚙ Settings`)
+      across Edit, Diff, and Markdown Preview with subtle dimmed `~` gutter
+      markers past EOF (Edit/Diff) and a `──── end of document ────` divider
+      in Markdown Preview.
+  - **Interactive `⚙ Settings` editor tab (`src/ipc.rs`, `src/editor.rs`,
+    `src/sidebar.rs`, `src/modals/{palette,help}.rs`, `src/main.rs`)**:
+    - Added `DocMode::Settings` (`⚙ Settings` tab in Row 0) with live-persisted
+      toggles (`autosave`, `soft_wrap`, `scroll_beyond_last_line`,
+      `auto_close_pairs`, `continue_comments`, `align_multiline_comments`,
+      `subword_navigation`, `follow_file`, `show_ignored`, and current
+      Workspace Trust), 1-click `Open settings.json ↗`, shortcut quick-reference,
+      and `IpcMsg::SettingsChanged` live sync across sibling editor/sidebar
+      panes. Accessible via `⚙` in the editor tab bar, sidebar footer, Welcome
+      screen, `> Settings` in Quick Open, and `rexbench settings`.
+- **Why**: Fix macOS `Option+←/→` word navigation (which Rex Mac App sends as
+  `Alt+b`/`Alt+f` in Kitty format), blank-line `Cmd+/`, Shift+Click block
+  selection, Markdown relative links, and scroll-beyond-EOF ergonomics, and give
+  users a discoverable in-editor Settings tab to customize editing behavior
+  without hand-editing JSON.
+- **Verified**:
+  - `cargo test --offline`: 72 unit tests + 10 CLI integration tests passing, 0
+    warnings (including `test_rex_compat_keymap_mappings`,
+    `test_kitty_full_flags_modifiers_releases_and_shifted_text`,
+    `test_word_boundaries_subword_and_rex_alt_bf_in_line_input`,
+    `test_word_nav_line_ops_shift_click_and_rex_alt_bf`,
+    `test_smart_comments_auto_close_and_comment_continuation`,
+    `test_settings_tab_toggle_persist_and_open_json`,
+    `test_markdown_clickable_relative_links_and_scroll_beyond_eof`, and expanded
+    `test_settings_defaults`).
+  - `cargo build --release --offline`: 2.7 MB release binary, 0 warnings;
+    `sh -n install.sh uninstall.sh` clean.
+  - Live headless Linux Rex E2E in an isolated temporary tab
+    (`REXBENCH_STATE=/tmp/...`): verified `⚙` tab-bar pill, `rexbench settings`
+    opening the Settings tab and persisting `Space` toggles to isolated
+    `settings.json`, Kitty `\x1b[102;3u` (`Alt+f`) + `\x1b[127;3u`
+    (`Option+Backspace`), blank-line `Cmd+/` + typing, comment continuation on
+    Enter + empty-comment exit, auto-close pairs, and 5.0 MB live RSS.
+- **Untested**: Physical macOS client Option/Shift+Click/Cmd keypresses and
+  macOS arm64 runtime (build to be validated by GitHub Actions CI on PR).
+
+## Markdown LaTeX Math Preview & 1-Click Browser KaTeX Viewer (2026-12-21)
+
+- **What**:
+  - **Pure-Rust Unicode LaTeX math engine (`src/math.rs`, `src/markdown.rs`)**:
+    - Enabled `pulldown-cmark` `Options::ENABLE_MATH` so `$...$` inline math and
+      `$$...$$` display math are parsed natively without underscores (`d_P(m)`,
+      `B^{0''}_{\rm pf}`) getting corrupted into Markdown emphasis.
+    - Built zero-dependency `src/math.rs` supporting Greek letters, logic &
+      quantifiers, set theory, relations, calculus/operators, blackboard bold /
+      script / fraktur / TeX font switches (`{\rm pf}`), fractions, roots,
+      combining accents, clean whole-token Unicode superscripts/subscripts with
+      readable `_pf`/`_(...)` fallback, multi-line environments
+      (`aligned`/`cases`/`gather`), top-level `\boxed{...}` Unicode boxes, and
+      right-aligned `\tag{...}` equation numbers.
+    - Shared `slugify_heading` in `src/markdown.rs` across terminal and browser
+      previews.
+  - **1-click `↗ Browser` Markdown + KaTeX live preview (`src/liveserver.rs`,
+    `src/webdiff.rs`, `src/editor.rs`)**:
+    - Added `/__rexbench_md?path=...` to the hardened loopback `LiveServer`
+      (`O_NOFOLLOW | O_NONBLOCK`, workspace root jail, dotfile/secret blocking,
+      strict HTML escaping of raw HTML, CSP allowlisting only
+      `https://cdn.jsdelivr.net` for KaTeX JS/CSS/fonts, `trust: false`).
+    - Progressively enhances `.rb-math` / `.rb-math-display` elements with
+      KaTeX `0.16.11` while pre-rendering Rust Unicode math inside every node as
+      an instant offline fallback.
+    - Rewrites relative `.md` links to `/__rexbench_md?path=...#anchor` with
+      matching heading `id="..."` slugs, rewrites relative images/media, blocks
+      `javascript:`/`data:` URLs, preserves scroll across auto-reloads on save,
+      and surfaces the `↗ Browser` / `↗ Web` pill on Markdown tabs and preview
+      status bars.
+- **Why**: Make math-heavy Markdown papers readable both directly inside the
+  terminal preview pane (zero bloat, zero external dependencies) and in full
+  publication-grade TeX typography one click away in the browser (including over
+  SSH via `rex open`).
+- **Verified**:
+  - `cargo test --offline`: 76 unit tests + 10 CLI integration tests passing, 0
+    warnings (including `test_inline_and_display_busy_beaver_equations`,
+    `test_fractions_roots_fonts_and_environments`,
+    `test_markdown_renders_inline_and_display_latex_math`, and
+    `test_markdown_browser_endpoint_katex_links_and_security`).
+  - `cargo build --release --offline`: 2.8 MB release binary, 0 warnings;
+    `sh -n install.sh uninstall.sh` clean.
+  - Live headless Linux Rex E2E in an isolated temporary tab
+    (`REXBENCH_STATE=/tmp/...`): verified inline `$x=\Omega$` / `$B^x(l)$`,
+    boxed display equation `\boxed{B^{0''}_{\rm pf}(t)<L(t+a).} \tag{1}` with
+    Unicode box and right-aligned `(1)`, `↗ Web` / `↗ Browser` pill, EOF marker,
+    and 5.0 MB (`5072 KB`) live `rb-editor` RSS.
+- **Untested**: Live KaTeX rendering in a real browser against jsDelivr CDN
+  (offline fallback and generated HTML/CSP were unit-tested) and macOS arm64
+  client/server runtime (CI will validate macOS build on PR).

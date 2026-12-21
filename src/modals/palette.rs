@@ -32,6 +32,7 @@ const PALETTE_CMDS: &[(&str, &str)] = &[
     ("> Terminal: Toggle Bottom Split Drawer", "term-tab toggle-split"),
     ("> Terminal: Split external shell side by side", "term-tab split"),
     ("> Bring back closed panes", "fix"),
+    ("> Settings (editor & workspace preferences)", "settings"),
     ("> Help & shortcuts", "help"),
 ];
 
@@ -469,6 +470,9 @@ pub fn run_palette(
                     theme = Theme::from_terminal(None, None, Some(light));
                     screen.invalidate();
                     term.query_theme();
+                }
+                Event::ModifierKey { .. } | Event::Focus(_) => {
+                    dirty = false;
                 }
                 Event::Mouse { kind, row, col, mods } => {
                     hover_row = Some(row);

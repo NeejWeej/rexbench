@@ -69,10 +69,24 @@ pub struct RawTerminal {
     saved: libc::termios,
     kitty_kbd: bool,
     mouse_motion: bool,
+    focus_events: bool,
 }
 
 impl RawTerminal {
     pub fn enter(kitty_kbd: bool, mouse_motion: bool) -> io::Result<Self> {
+        Self::enter_inner(if kitty_kbd { 1 } else { 0 }, mouse_motion, false)
+    }
+
+    /// Enter raw terminal mode for `rb-editor` with full Kitty keyboard progressive enhancement
+    /// (`>31u`: disambiguate + press/release + alternate keys + standalone modifiers + text)
+    /// and FocusIn/FocusOut reporting (`?1004h`) so held `Shift`/`Cmd` modifiers work reliably
+    /// with mouse clicks (e.g. `Shift+Click` selection & `Cmd+Click` Go-to-Definition) even
+    /// when a terminal omits the Shift/Cmd bits from SGR mouse events.
+    pub fn enter_editor(mouse_motion: bool) -> io::Result<Self> {
+        Self::enter_inner(31, mouse_motion, true)
+    }
+
+    fn enter_inner(kitty_flags: u8, mouse_motion: bool, focus_events: bool) -> io::Result<Self> {
         let fd = libc::STDIN_FILENO;
         let mut saved: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
@@ -102,9 +116,12 @@ impl RawTerminal {
             seq.push_str("\x1b[?1003h");
         }
         seq.push_str("\x1b[?1006h");
-        // Enable Kitty keyboard protocol (disambiguate escape codes)
-        if kitty_kbd {
-            seq.push_str("\x1b[>1u");
+        if focus_events {
+            seq.push_str("\x1b[?1004h");
+        }
+        // Enable Kitty keyboard protocol
+        if kitty_flags > 0 {
+            seq.push_str(&format!("\x1b[>{kitty_flags}u"));
         }
         // Subscribe to light/dark color scheme updates (mode 2031) & query OSC 10/11
         seq.push_str("\x1b[?2031h\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[?996n");
@@ -116,8 +133,9 @@ impl RawTerminal {
         Ok(Self {
             fd,
             saved,
-            kitty_kbd,
+            kitty_kbd: kitty_flags > 0,
             mouse_motion,
+            focus_events,
         })
     }
 
@@ -149,6 +167,9 @@ impl Drop for RawTerminal {
         }
         if self.mouse_motion {
             seq.push_str("\x1b[?1003l");
+        }
+        if self.focus_events {
+            seq.push_str("\x1b[?1004l");
         }
         // Clear any kitty graphics, disable mouse/paste/scheme, restore cursor & screen
         seq.push_str("\x1b_Ga=d,d=a,q=2\x1b\\");
@@ -223,9 +244,26 @@ pub enum MouseBtn {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModKey {
+    LeftShift,
+    RightShift,
+    LeftCtrl,
+    RightCtrl,
+    LeftAlt,
+    RightAlt,
+    LeftCmd,
+    RightCmd,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Key(Key, Modifiers),
+    ModifierKey {
+        key: ModKey,
+        pressed: bool,
+    },
+    Focus(bool),
     Mouse {
         kind: MouseKind,
         col: usize, // 0-based
@@ -610,38 +648,86 @@ fn parse_csi(params: &str, final_byte: u8) -> Option<Event> {
         return None;
     }
 
-    // Kitty keyboard protocol: ESC [ codepoint [:shifted[:base]] [; mods[:event]] u
+    // FocusIn / FocusOut (CSI I / CSI O)
+    if params.is_empty() && final_byte == b'I' {
+        return Some(Event::Focus(true));
+    }
+    if params.is_empty() && final_byte == b'O' {
+        return Some(Event::Focus(false));
+    }
+
+    // Kitty keyboard protocol: ESC [ codepoint [:shifted[:base]] [; mods[:event] [; text]] u
     if final_byte == b'u' {
         let mut semi = params.split(';');
         let code_part = semi.next().unwrap_or("");
         let mod_part = semi.next().unwrap_or("1");
-        // Ignore key release events (event_type == 3)
-        if let Some((_, ev_type)) = mod_part.split_once(':') {
-            if ev_type == "3" {
-                return None;
-            }
-        }
+        let text_part = semi.next();
+        let is_release = mod_part
+            .split_once(':')
+            .is_some_and(|(_, ev_type)| ev_type == "3");
         let mut code_fields = code_part.split(':');
         let cp: u32 = code_fields.next()?.parse().ok()?;
         let shifted_cp: Option<u32> = code_fields.next().and_then(|s| s.parse().ok());
+
+        // Standalone modifier key press / release (Kitty flags 2+8)
+        let mod_key = match cp {
+            57441 => Some(ModKey::LeftShift),
+            57442 => Some(ModKey::LeftCtrl),
+            57443 => Some(ModKey::LeftAlt),
+            57444 => Some(ModKey::LeftCmd),
+            57447 => Some(ModKey::RightShift),
+            57448 => Some(ModKey::RightCtrl),
+            57449 => Some(ModKey::RightAlt),
+            57450 => Some(ModKey::RightCmd),
+            _ => None,
+        };
+        if let Some(mk) = mod_key {
+            return Some(Event::ModifierKey {
+                key: mk,
+                pressed: !is_release,
+            });
+        }
+        // Ignore release events for all non-modifier keys
+        if is_release {
+            return None;
+        }
+
         let mod_bits: u32 = mod_part.split(':').next().unwrap_or("1").parse().unwrap_or(1);
         let mut mods = Modifiers::from_kitty(mod_bits);
 
         let key = match cp {
             27 => Key::Esc,
-            13 => Key::Enter,
+            13 | 57414 => Key::Enter,
             9 => Key::Tab,
             127 | 8 => Key::Backspace,
             57358..=57369 => Key::F((cp - 57357) as u8),
+            // Ignore remaining Kitty functional PUA keys (CapsLock, NumLock, Media, etc.)
+            57344..=63743 => return None,
             _ => {
+                // Tier 1: associated text field (flag 16) for plain/shifted typing on any layout
+                if !mods.ctrl && !mods.alt && !mods.cmd {
+                    if let Some(tp) = text_part {
+                        if let Some(tc) = tp
+                            .split(':')
+                            .next()
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .and_then(char::from_u32)
+                            .filter(|c| !c.is_control())
+                        {
+                            mods.shift = false;
+                            return Some(Event::Key(Key::Char(tc), mods));
+                        }
+                    }
+                }
+                // Tier 2 & 3: shifted alternate codepoint (flag 4) or US-ASCII shift fallback
                 let use_cp = if mods.shift && !mods.ctrl && !mods.alt && !mods.cmd {
                     if let Some(sc) = shifted_cp {
                         mods.shift = false;
                         sc
                     } else if let Some(ch) = char::from_u32(cp) {
-                        if ch.is_ascii_lowercase() {
+                        if let Some(sh) = ascii_shifted(ch) {
                             mods.shift = false;
-                            ch.to_ascii_uppercase() as u32
+                            sh as u32
                         } else {
                             cp
                         }
@@ -661,12 +747,19 @@ fn parse_csi(params: &str, final_byte: u8) -> Option<Event> {
         return Some(Event::Key(key, mods));
     }
 
-    // Standard CSI keys with optional modifier (e.g. 1;2D, 5;5~)
+    // Standard CSI keys with optional modifier & Kitty event type (e.g. 1;2D, 1;1:3D, 5;5~)
     let mut parts = params.split(';');
     let first: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-    let mod_bits: u32 = parts
+    let mod_field = parts.next().unwrap_or("1");
+    if mod_field
+        .split_once(':')
+        .is_some_and(|(_, ev_type)| ev_type == "3")
+    {
+        return None;
+    }
+    let mod_bits: u32 = mod_field
+        .split(':')
         .next()
-        .and_then(|s| s.split(':').next())
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
     let mods = Modifiers::from_kitty(mod_bits);
@@ -715,6 +808,36 @@ fn parse_csi(params: &str, final_byte: u8) -> Option<Event> {
     };
 
     Some(Event::Key(key, mods))
+}
+
+fn ascii_shifted(c: char) -> Option<char> {
+    if c.is_ascii_lowercase() {
+        return Some(c.to_ascii_uppercase());
+    }
+    Some(match c {
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        '`' => '~',
+        _ => return None,
+    })
 }
 
 /// Drain all immediately available bytes from STDIN without blocking after the first read.
@@ -937,5 +1060,27 @@ mod tests {
     fn test_base64() {
         assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
         assert_eq!(base64_encode(b"rex"), "cmV4");
+    }
+
+    #[test]
+    fn test_kitty_full_flags_modifiers_releases_and_shifted_text() {
+        // Standalone Left Shift down/up, Left Cmd down/up, arrow release ignored,
+        // shifted text (flag 16), shifted alternate key (flag 4), ASCII fallback, and FocusOut
+        let mut buf = b"\x1b[57441;2u\x1b[57441;1:3u\x1b[57444;9u\x1b[57444;1:3u\x1b[1;1:3D\x1b[49:33;2;33u\x1b[57:40;2u\x1b[47;2u\x1b[O".to_vec();
+        let evs = parse_events(&mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(
+            evs,
+            vec![
+                Event::ModifierKey { key: ModKey::LeftShift, pressed: true },
+                Event::ModifierKey { key: ModKey::LeftShift, pressed: false },
+                Event::ModifierKey { key: ModKey::LeftCmd, pressed: true },
+                Event::ModifierKey { key: ModKey::LeftCmd, pressed: false },
+                Event::Key(Key::Char('!'), Modifiers::default()),
+                Event::Key(Key::Char('('), Modifiers::default()),
+                Event::Key(Key::Char('?'), Modifiers::default()),
+                Event::Focus(false),
+            ]
+        );
     }
 }

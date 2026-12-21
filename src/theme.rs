@@ -421,6 +421,126 @@ pub fn str_width(s: &str) -> usize {
     s.chars().map(|c| UnicodeWidthChar::width(c).unwrap_or(0)).sum()
 }
 
+/// Character class for VS Code-style word boundary navigation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordCharClass {
+    Space,
+    Word,
+    Punct,
+}
+
+fn word_char_class(c: char) -> WordCharClass {
+    if c.is_whitespace() {
+        WordCharClass::Space
+    } else if c.is_alphanumeric() || c == '_' {
+        WordCharClass::Word
+    } else {
+        WordCharClass::Punct
+    }
+}
+
+/// Move one word (or camelCase/snake_case subword when `subword == true`) left within `chars`.
+/// Stops cleanly on word tokens and punctuation runs instead of blasting across symbols.
+pub fn word_left_col(chars: &[char], col: usize, subword: bool) -> usize {
+    let mut i = col.min(chars.len());
+    while i > 0 && word_char_class(chars[i - 1]) == WordCharClass::Space {
+        i -= 1;
+    }
+    if i == 0 {
+        return 0;
+    }
+    match word_char_class(chars[i - 1]) {
+        WordCharClass::Punct => {
+            while i > 0 && word_char_class(chars[i - 1]) == WordCharClass::Punct {
+                i -= 1;
+            }
+        }
+        WordCharClass::Word => {
+            if !subword {
+                while i > 0 && word_char_class(chars[i - 1]) == WordCharClass::Word {
+                    i -= 1;
+                }
+            } else {
+                while i > 0 && chars[i - 1] == '_' {
+                    i -= 1;
+                }
+                if i == 0 || word_char_class(chars[i - 1]) != WordCharClass::Word {
+                    return i;
+                }
+                if chars[i - 1].is_uppercase() {
+                    while i > 0 && chars[i - 1].is_uppercase() {
+                        i -= 1;
+                    }
+                } else {
+                    while i > 0 && chars[i - 1].is_alphanumeric() && !chars[i - 1].is_uppercase() {
+                        i -= 1;
+                    }
+                    if i > 0 && chars[i - 1].is_uppercase() {
+                        i -= 1;
+                    }
+                }
+            }
+        }
+        WordCharClass::Space => {}
+    }
+    i
+}
+
+/// Move one word (or camelCase/snake_case subword when `subword == true`) right within `chars`.
+/// Stops cleanly on word ends and punctuation runs (VS Code macOS Option+Right style).
+pub fn word_right_col(chars: &[char], col: usize, subword: bool) -> usize {
+    let n = chars.len();
+    let mut i = col.min(n);
+    while i < n && word_char_class(chars[i]) == WordCharClass::Space {
+        i += 1;
+    }
+    if i >= n {
+        return n;
+    }
+    match word_char_class(chars[i]) {
+        WordCharClass::Punct => {
+            while i < n && word_char_class(chars[i]) == WordCharClass::Punct {
+                i += 1;
+            }
+        }
+        WordCharClass::Word => {
+            if !subword {
+                while i < n && word_char_class(chars[i]) == WordCharClass::Word {
+                    i += 1;
+                }
+            } else {
+                while i < n && chars[i] == '_' {
+                    i += 1;
+                }
+                if i >= n || word_char_class(chars[i]) != WordCharClass::Word {
+                    return i;
+                }
+                if chars[i].is_uppercase() {
+                    if i + 1 < n && chars[i + 1].is_uppercase() {
+                        while i < n && chars[i].is_uppercase() {
+                            i += 1;
+                        }
+                        if i < n && chars[i].is_lowercase() {
+                            i -= 1;
+                        }
+                    } else {
+                        i += 1;
+                        while i < n && chars[i].is_alphanumeric() && !chars[i].is_uppercase() {
+                            i += 1;
+                        }
+                    }
+                } else {
+                    while i < n && chars[i].is_alphanumeric() && !chars[i].is_uppercase() {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        WordCharClass::Space => {}
+    }
+    i
+}
+
 /// Truncate a string to fit within `max_cols` terminal cells, adding `…` if cut.
 pub fn truncate(s: &str, max_cols: usize) -> String {
     if max_cols == 0 {
@@ -954,27 +1074,12 @@ impl LineInput {
 
     fn word_left(&self, from: usize) -> usize {
         let chars: Vec<char> = self.text.chars().collect();
-        let mut i = from.min(chars.len());
-        while i > 0 && !Self::is_word_char(chars[i - 1]) {
-            i -= 1;
-        }
-        while i > 0 && Self::is_word_char(chars[i - 1]) {
-            i -= 1;
-        }
-        i
+        word_left_col(&chars, from, false)
     }
 
     fn word_right(&self, from: usize) -> usize {
         let chars: Vec<char> = self.text.chars().collect();
-        let n = chars.len();
-        let mut i = from.min(n);
-        while i < n && !Self::is_word_char(chars[i]) {
-            i += 1;
-        }
-        while i < n && Self::is_word_char(chars[i]) {
-            i += 1;
-        }
-        i
+        word_right_col(&chars, from, false)
     }
 
     fn delete_selection(&mut self) -> bool {
@@ -1084,6 +1189,68 @@ impl LineInput {
     /// Cursor movement returns `(true, false)` so callers skip expensive re-searches!
     pub fn handle_key(&mut self, key: Key, mods: Modifiers) -> (bool, bool) {
         let len = self.char_len();
+        if let Some(act) = crate::keymap::resolve_editor_compat(&key, mods, true) {
+            match act {
+                crate::keymap::CompatAction::WordLeft { select } => {
+                    let target = self.word_left(self.cursor);
+                    self.move_cursor(target, select);
+                    return (true, false);
+                }
+                crate::keymap::CompatAction::WordRight { select } => {
+                    let target = self.word_right(self.cursor);
+                    self.move_cursor(target, select);
+                    return (true, false);
+                }
+                crate::keymap::CompatAction::DeleteWordRight => {
+                    if self.delete_selection() {
+                        return (true, true);
+                    }
+                    if self.cursor >= len {
+                        return (true, false);
+                    }
+                    let end = self.word_right(self.cursor);
+                    let b0 = self.char_to_byte(self.cursor);
+                    let b1 = self.char_to_byte(end);
+                    self.text.replace_range(b0..b1, "");
+                    return (true, true);
+                }
+                crate::keymap::CompatAction::LineStart { select } => {
+                    self.move_cursor(0, select);
+                    return (true, false);
+                }
+                crate::keymap::CompatAction::LineEnd { select } => {
+                    self.move_cursor(len, select);
+                    return (true, false);
+                }
+                crate::keymap::CompatAction::DeleteToLineStart => {
+                    if self.text.is_empty() {
+                        return (true, false);
+                    }
+                    if self.cursor > 0 {
+                        let b1 = self.char_to_byte(self.cursor);
+                        self.text.replace_range(..b1, "");
+                        self.cursor = 0;
+                        self.anchor = None;
+                    } else {
+                        self.clear();
+                    }
+                    return (true, true);
+                }
+                crate::keymap::CompatAction::DeleteToLineEnd => {
+                    if self.cursor >= len {
+                        return (true, false);
+                    }
+                    let b0 = self.char_to_byte(self.cursor);
+                    self.text.truncate(b0);
+                    self.anchor = None;
+                    return (true, true);
+                }
+                crate::keymap::CompatAction::SelectAll => {
+                    self.select_all();
+                    return (true, false);
+                }
+            }
+        }
         match key {
             Key::Left => {
                 if !mods.shift && !mods.alt && !mods.ctrl && !mods.cmd {
@@ -1124,18 +1291,6 @@ impl LineInput {
                 (true, false)
             }
             Key::End => {
-                self.move_cursor(len, mods.shift);
-                (true, false)
-            }
-            Key::Char('a') if mods.ctrl => {
-                self.move_cursor(0, mods.shift);
-                (true, false)
-            }
-            Key::Char('a') if mods.cmd => {
-                self.select_all();
-                (true, false)
-            }
-            Key::Char('e') if mods.ctrl => {
                 self.move_cursor(len, mods.shift);
                 (true, false)
             }
@@ -1188,29 +1343,6 @@ impl LineInput {
                 let b1 = self.char_to_byte(self.cursor);
                 self.text.replace_range(b0..b1, "");
                 self.cursor = start;
-                (true, true)
-            }
-            Key::Char('u') if mods.ctrl => {
-                if self.text.is_empty() {
-                    return (true, false);
-                }
-                if self.cursor > 0 {
-                    let b1 = self.char_to_byte(self.cursor);
-                    self.text.replace_range(..b1, "");
-                    self.cursor = 0;
-                    self.anchor = None;
-                } else {
-                    self.clear();
-                }
-                (true, true)
-            }
-            Key::Char('k') if mods.ctrl => {
-                if self.cursor >= len {
-                    return (true, false);
-                }
-                let b0 = self.char_to_byte(self.cursor);
-                self.text.truncate(b0);
-                self.anchor = None;
                 (true, true)
             }
             Key::Char(ch) if !mods.ctrl && !mods.cmd && !mods.alt => {
@@ -1384,6 +1516,65 @@ mod tests {
         assert_eq!(inp.selected_text().as_deref(), Some("hi"));
         assert_eq!(inp.handle_key(Key::Backspace, Modifiers::default()), (true, true));
         assert_eq!(inp.as_str(), " !orld");
+    }
+
+    #[test]
+    fn test_word_boundaries_subword_and_rex_alt_bf_in_line_input() {
+        // VS Code-style 3-class boundaries stop cleanly at words AND punctuation runs
+        let chars: Vec<char> = "foo.bar(baz_qux);".chars().collect();
+        assert_eq!(word_right_col(&chars, 0, false), 3);  // foo|
+        assert_eq!(word_right_col(&chars, 3, false), 4);  // foo.|
+        assert_eq!(word_right_col(&chars, 4, false), 7);  // foo.bar|
+        assert_eq!(word_right_col(&chars, 7, false), 8);  // foo.bar(|
+        assert_eq!(word_right_col(&chars, 8, false), 15); // foo.bar(baz_qux|
+        assert_eq!(word_right_col(&chars, 15, false), 17); // foo.bar(baz_qux);|
+        assert_eq!(word_left_col(&chars, 17, false), 15); // foo.bar(baz_qux|);
+        assert_eq!(word_left_col(&chars, 15, false), 8);  // foo.bar(|baz_qux);
+        assert_eq!(word_left_col(&chars, 8, false), 7);   // foo.bar|(baz_qux);
+
+        // Subword (camelCase / acronym / snake_case) navigation
+        let sub: Vec<char> = "HTMLParser_v2".chars().collect();
+        assert_eq!(word_right_col(&sub, 0, true), 4);   // HTML|Parser_v2
+        assert_eq!(word_right_col(&sub, 4, true), 10);  // HTMLParser|_v2
+        assert_eq!(word_right_col(&sub, 10, true), 13); // HTMLParser_v2|
+        assert_eq!(word_left_col(&sub, 13, true), 11);  // HTMLParser_|v2
+        assert_eq!(word_left_col(&sub, 11, true), 4);   // HTML|Parser_v2
+        assert_eq!(word_left_col(&sub, 4, true), 0);    // |HTMLParser_v2
+
+        // LineInput handles Rex Mac App Kitty Alt+b (`\x1b[98;3u`), Alt+f, Alt+Shift+b, and Alt+d
+        let mut inp = LineInput::new("alpha beta gamma");
+        let mut wire = b"\x1b[98;3u".to_vec();
+        let evs = crate::term::parse_events(&mut wire);
+        let crate::term::Event::Key(k, m) = evs[0].clone() else {
+            panic!("expected key event");
+        };
+        assert_eq!(inp.handle_key(k, m), (true, false));
+        assert_eq!(inp.cursor, 11); // before "gamma"
+
+        // Shift+Alt+b selects previous word ("beta ")
+        assert_eq!(
+            inp.handle_key(
+                Key::Char('b'),
+                Modifiers { alt: true, shift: true, ..Default::default() }
+            ),
+            (true, false)
+        );
+        assert_eq!(inp.selected_text().as_deref(), Some("beta "));
+
+        // Alt+f jumps forward word-by-word
+        inp.click(0, false);
+        assert_eq!(
+            inp.handle_key(Key::Char('f'), Modifiers { alt: true, ..Default::default() }),
+            (true, false)
+        );
+        assert_eq!(inp.cursor, 5);
+
+        // Alt+d deletes next word forward
+        assert_eq!(
+            inp.handle_key(Key::Char('d'), Modifiers { alt: true, ..Default::default() }),
+            (true, true)
+        );
+        assert_eq!(inp.as_str(), "alpha gamma");
     }
 
     #[test]
