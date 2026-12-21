@@ -28,9 +28,10 @@ use crate::git::{
 use crate::history::{format_time_hms, save_snapshot};
 use crate::image::{PreparedImage, is_image_path, prepare_image, render_kitty_image};
 use crate::ipc::{
-    DropZone, IpcMsg, Settings, TransferDocPayload, TransferTermPayload, is_sidebar_collapsed,
-    load_settings, pane_socket, save_current_file, save_focused_editor, save_settings, send_msg,
-    send_msg_with_fds, send_msg_with_fds_wait, spawn_socket_server_with_fds,
+    DropZone, ExternalTermInfo, IpcMsg, Settings, TransferDocPayload, TransferTermPayload,
+    is_inplace_editor, is_sidebar_collapsed, load_settings, pane_socket, save_current_file,
+    save_focused_editor, save_settings, send_msg, send_msg_with_fds, send_msg_with_fds_wait,
+    spawn_socket_server_with_fds,
 };
 use crate::liveserver::LiveServer;
 use crate::lsp::{
@@ -39,7 +40,8 @@ use crate::lsp::{
 use crate::markdown::{RenderedLine, render_markdown};
 use crate::rex::{
     LABEL_EDITOR, LABEL_SIDEBAR, are_direct_siblings, close_block, focus_block, move_block,
-    new_split, open_url, session_view, sibling_editors, swap_blocks, whoami, window_blocks,
+    new_split, open_url, query_external_terms, session_view, sibling_editors, swap_blocks, whoami,
+    window_blocks,
 };
 use crate::syntax::{
     Lang, LexState, Span, advance_lex_state, highlight_line, highlight_line_with_state,
@@ -159,6 +161,17 @@ enum TabHit {
     DropAccept(DropZone),
     DropPaneMove(&'static str),
     DropCancel,
+    // Wrapped external terminal / coding agent (`rb-term`) live drawer pill & inline action bar
+    AgentToggle(String),
+    AgentMenu(String),
+    AgentAction(String, &'static str),
+    AgentMenuCancel,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EditorLaunchOpts {
+    pub init_term: bool,
+    pub inplace: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1386,6 +1399,10 @@ struct EditorApp {
     last_split_term_view: Option<(u64, usize, usize, bool)>,
     find_count_cache: Option<(PathBuf, u64, String, bool, usize, usize, usize, usize)>,
     sidebar_collapsed: bool,
+    inplace: bool,
+    ext_terms: Vec<ExternalTermInfo>,
+    ext_terms_rx: Receiver<Vec<ExternalTermInfo>>,
+    agent_menu_block: Option<String>,
 }
 
 impl EditorApp {
@@ -1465,6 +1482,28 @@ impl EditorApp {
         let (lsp_tx, lsp_rx) = mpsc::channel::<(String, Option<LspClient>)>();
         let (live_open_tx, live_open_rx) = mpsc::channel::<(String, Result<(), String>)>();
         let (term_out_tx, term_out_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(64);
+        let (ext_terms_tx, ext_terms_rx) = mpsc::channel::<Vec<ExternalTermInfo>>();
+
+        // One-shot startup fetch of any wrapped external terminal (`rb-term`) so the live agent
+        // pill appears immediately without waiting for the first `_guard` cycle (runs off-thread).
+        if !session_id.is_empty() && !window_id.is_empty() {
+            let sid = session_id.clone();
+            let wid = window_id.clone();
+            let et_wake = Arc::clone(&wake_fd);
+            thread::spawn(move || {
+                let terms = query_external_terms(&sid, &wid);
+                if !terms.is_empty() && ext_terms_tx.send(terms).is_ok() {
+                    unsafe {
+                        let b = 1u8;
+                        libc::write(
+                            et_wake.as_raw_fd(),
+                            &b as *const u8 as *const libc::c_void,
+                            1,
+                        );
+                    }
+                }
+            });
+        }
 
         let sidebar_collapsed = is_sidebar_collapsed(&window_id);
         let mut app = Self {
@@ -1547,6 +1586,10 @@ impl EditorApp {
             last_split_term_view: None,
             find_count_cache: None,
             sidebar_collapsed,
+            inplace: false,
+            ext_terms: Vec::new(),
+            ext_terms_rx,
+            agent_menu_block: None,
         };
 
         for (p, line, col) in initial_files {
@@ -3051,7 +3094,9 @@ impl EditorApp {
                 }
                 let _ = send_msg(&pane_socket(&target_block), &IpcMsg::ClosePane);
                 thread::sleep(Duration::from_millis(80));
-                close_block(&target_block);
+                if !is_inplace_editor(&target_block) {
+                    close_block(&target_block);
+                }
                 save_focused_editor(&wid, &me);
                 focus_block(&me);
             });
@@ -3962,6 +4007,75 @@ impl EditorApp {
         doc.content_max_width().saturating_sub(text_w.saturating_sub(4).max(1))
     }
 
+    fn draw_agent_menu_bar(&mut self, row_idx: usize, cols: usize, t: &Theme) -> String {
+        let mut rb = RowBuf::new(row_idx + 1, cols, t.fg, t.bar_bg);
+        let Some(bid) = self.agent_menu_block.clone() else {
+            return rb.finish(t.bar_bg);
+        };
+        let info = self
+            .ext_terms
+            .iter()
+            .find(|e| e.block_id == bid)
+            .cloned();
+        let (name, placement) = match info {
+            Some(e) => (e.name, e.placement),
+            None => {
+                self.agent_menu_block = None;
+                return rb.finish(t.bar_bg);
+            }
+        };
+        let head = format!(" ▸ {} ", truncate(&name, 12));
+        rb.push(&head, Style::new().fg(t.accent).bg(t.bar_bg).bold());
+        if cols >= 68 {
+            let state_tag = format!("({placement}) ");
+            rb.push(&state_tag, Style::new().fg(t.dim_fg).bg(t.bar_bg));
+        }
+
+        let actions: [(&str, &str, &str, bool); 4] = [
+            (" Float ", " Float ", "float", placement == "floating"),
+            (" Minimize ", " Min ", "minimize", placement == "minimized"),
+            (" Dock Right ", " Right ", "dock-right", placement == "docked"),
+            (" Dock Below ", " Below ", "dock-below", false),
+        ];
+        let cancel_lbl = " × ";
+        let cancel_w = str_width(cancel_lbl) + 1;
+        for (long_lbl, short_lbl, act, is_cur) in actions {
+            let lbl = if cols >= 64 { long_lbl } else { short_lbl };
+            if rb.used + str_width(lbl) + 1 + cancel_w > cols {
+                break;
+            }
+            let x0 = rb.used;
+            let st = if is_cur {
+                Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
+            } else {
+                Style::new().fg(t.fg).bg(t.pill_bg)
+            };
+            rb.push(lbl, st);
+            self.hits.push(HitBox {
+                row: row_idx,
+                x0,
+                x1: rb.used,
+                action: TabHit::AgentAction(bid.clone(), act),
+            });
+            rb.push(" ", Style::new().bg(t.bar_bg));
+        }
+        if cols > rb.used + cancel_w {
+            rb.push_spaces(cols - rb.used - cancel_w, t.bar_bg);
+        }
+        if rb.used + str_width(cancel_lbl) <= cols {
+            let cx0 = rb.used;
+            rb.push(cancel_lbl, Style::new().fg(t.muted_fg).bg(t.pill_bg));
+            self.hits.push(HitBox {
+                row: row_idx,
+                x0: cx0,
+                x1: rb.used,
+                action: TabHit::AgentMenuCancel,
+            });
+            rb.push(" ", Style::new().bg(t.bar_bg));
+        }
+        rb.finish(t.bar_bg)
+    }
+
     fn draw_outgoing_move_bar(&mut self, row_idx: usize, cols: usize, t: &Theme) -> String {
         let mut rb = RowBuf::new(row_idx + 1, cols, t.fg, t.bar_bg);
         let Some(om) = self.outgoing_move.clone() else {
@@ -4658,19 +4772,24 @@ impl EditorApp {
                 .is_some_and(|o| o.origin == MoveBarOrigin::Top)
             {
                 screen_rows.push(self.draw_outgoing_move_bar(0, cols, &t));
+            } else if self.agent_menu_block.is_some() {
+                screen_rows.push(self.draw_agent_menu_bar(0, cols, &t));
             } else {
                 let mut rb = RowBuf::new(1, cols, t.fg, t.bar_bg);
 
                 // Keep Row 0 right pills ultra-lean so tabs ALWAYS get 80-94% of the width (even on 68-col iPad!)
-                let mut right_pills: Vec<(String, TabHit, bool)> = Vec::new();
+                // Tuple: (label, action, custom_style_override_or_active_flag)
+                let mut right_pills: Vec<(String, TabHit, Option<Style>)> = Vec::new();
+                let active_st = Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold();
+                let normal_st = Style::new().fg(t.muted_fg).bg(t.pill_bg);
                 if let Some(ref srv) = self.live_server {
                     right_pills.push((
                         format!(" ● :{} ↗ ", srv.port()),
                         TabHit::LiveStartOrOpen,
-                        true,
+                        Some(active_st),
                     ));
                     let stop_lbl = if cols >= 96 { " ■ Stop " } else { " ■ " };
-                    right_pills.push((stop_lbl.into(), TabHit::LiveStop, false));
+                    right_pills.push((stop_lbl.into(), TabHit::LiveStop, None));
                 }
                 if !top_term {
                     if let Some(spot) = self.back_stack.last() {
@@ -4684,27 +4803,27 @@ impl EditorApp {
                         } else {
                             " ◀ ".to_string()
                         };
-                        right_pills.push((lbl, TabHit::GoBack, true));
+                        right_pills.push((lbl, TabHit::GoBack, Some(active_st)));
                     }
                     if let Some(d) = self.cur() {
                         if d.read_only {
                             let lbl = if cols >= 84 { " Unlock " } else { " \u{f09c} " };
-                            right_pills.push((lbl.into(), TabHit::UnlockEdit, true));
+                            right_pills.push((lbl.into(), TabHit::UnlockEdit, Some(active_st)));
                         } else if !self.is_trusted() {
                             let lbl = if cols >= 84 { " \u{f023} Trust " } else { " \u{f023} " };
-                            right_pills.push((lbl.into(), TabHit::TrustWorkspace, true));
+                            right_pills.push((lbl.into(), TabHit::TrustWorkspace, Some(active_st)));
                         }
                         if self.live_server.is_none() {
                             if d.mode == DocMode::Diff && !d.external {
                                 let lbl = if cols >= 86 { " ↗ Browser " } else { " ↗ Web " };
-                                right_pills.push((lbl.into(), TabHit::OpenDiffBrowser, false));
+                                right_pills.push((lbl.into(), TabHit::OpenDiffBrowser, None));
                             } else if !d.external && LiveServer::is_previewable(&d.path) {
                                 let lbl = if LiveServer::is_media(&d.path) {
                                     if cols >= 86 { " ↗ Browser " } else { " ↗ Web " }
                                 } else {
                                     " Live ↗ "
                                 };
-                                right_pills.push((lbl.into(), TabHit::LiveStartOrOpen, false));
+                                right_pills.push((lbl.into(), TabHit::LiveStartOrOpen, None));
                             }
                         }
                         if d.lang == Lang::Markdown || is_mermaid_path(&d.path) {
@@ -4713,14 +4832,59 @@ impl EditorApp {
                             } else {
                                 " Preview "
                             };
-                            right_pills.push((lbl.into(), TabHit::TogglePreview, false));
+                            right_pills.push((lbl.into(), TabHit::TogglePreview, None));
                         }
                     }
                 }
-                if cols >= 30 {
-                    right_pills.push((" ⇄ ".into(), TabHit::ToggleMoveMode, false));
+                // Live wrapped external terminal / coding agent (`rb-term`) pill:
+                // click to toggle float/minimize drawer; click `▾` (or right-click) to dock/float.
+                for et in self.ext_terms.iter().take(2) {
+                    let glyph = match et.status.as_str() {
+                        "blocked" => "!",
+                        "error" => "✗",
+                        "working" => "◐",
+                        "done" => "✓",
+                        _ => match et.placement.as_str() {
+                            "minimized" => "▸",
+                            "floating" => "◈",
+                            _ => "●",
+                        },
+                    };
+                    let pill_st = match et.status.as_str() {
+                        "blocked" => Style::new().fg(t.warn_fg).bg(t.warn_bg).bold(),
+                        "error" => Style::new().fg(t.err_fg).bg(t.err_bg).bold(),
+                        "working" => Style::new().fg(t.accent).bg(t.pill_bg).bold(),
+                        "done" => Style::new().fg(t.saved_fg).bg(t.pill_bg).bold(),
+                        _ => {
+                            if et.placement == "minimized" {
+                                active_st
+                            } else {
+                                Style::new().fg(t.fg).bg(t.pill_bg)
+                            }
+                        }
+                    };
+                    let lbl = if cols >= 54 {
+                        format!(" {glyph} {} ", truncate(&et.name, 10))
+                    } else {
+                        format!(" {glyph} ")
+                    };
+                    right_pills.push((lbl, TabHit::AgentToggle(et.block_id.clone()), Some(pill_st)));
+                    if cols >= 60 {
+                        right_pills.push((
+                            " ▾ ".into(),
+                            TabHit::AgentMenu(et.block_id.clone()),
+                            Some(normal_st),
+                        ));
+                    }
                 }
-                right_pills.push((" ⬓ ".into(), TabHit::TermToggleSplit, is_split));
+                if cols >= 30 {
+                    right_pills.push((" ⇄ ".into(), TabHit::ToggleMoveMode, None));
+                }
+                right_pills.push((
+                    " ⬓ ".into(),
+                    TabHit::TermToggleSplit,
+                    if is_split { Some(active_st) } else { None },
+                ));
 
                 let right_w: usize = right_pills.iter().map(|(s, _, _)| str_width(s) + 1).sum();
                 let plus_lbl = if self.terms.is_empty() && cols >= 58 { " + ❯ " } else { " + " };
@@ -4996,13 +5160,9 @@ impl EditorApp {
                 if cols > rb.used + right_w {
                     rb.push_spaces(cols - rb.used - right_w, t.bar_bg);
                 }
-                for (lbl, act, active) in right_pills {
+                for (lbl, act, custom_st) in right_pills {
                     let x0 = rb.used;
-                    let st = if active {
-                        Style::new().fg(t.accent_fg).bg(t.pill_active_bg).bold()
-                    } else {
-                        Style::new().fg(t.muted_fg).bg(t.pill_bg)
-                    };
+                    let st = custom_st.unwrap_or(normal_st);
                     rb.push(&lbl, st);
                     let x1 = rb.used;
                     self.hits.push(HitBox {
@@ -7445,8 +7605,22 @@ impl EditorApp {
                         }
                     }
                     MouseKind::Down(MouseBtn::Right) => {
-                        // Right-clicking any tab on Row 0 or the bottom divider starts single-tab Move Mode!
+                        // Right-clicking the live agent pill on Row 0 opens the inline Agent Action Bar!
                         if row == 0 {
+                            if let Some(hit) = self
+                                .hits
+                                .iter()
+                                .find(|h| h.row == 0 && col >= h.x0 && col < h.x1)
+                                .cloned()
+                            {
+                                match hit.action {
+                                    TabHit::AgentToggle(bid) | TabHit::AgentMenu(bid) => {
+                                        self.agent_menu_block = Some(bid);
+                                        return (true, true);
+                                    }
+                                    _ => {}
+                                }
+                            }
                             if let Some(&(_, _, item)) = self
                                 .top_tab_slots
                                 .iter()
@@ -8356,6 +8530,29 @@ impl EditorApp {
             TabHit::DropAccept(zone) => self.accept_incoming_drop(zone),
             TabHit::DropPaneMove(dir) => self.handle_drop_pane_move(dir),
             TabHit::DropCancel => self.cancel_move_mode(true),
+            TabHit::AgentToggle(bid) => {
+                self.agent_menu_block = None;
+                self.spawn_cli(&["agent", "toggle", "--block", &bid]);
+            }
+            TabHit::AgentMenu(bid) => {
+                self.outgoing_move = None;
+                self.agent_menu_block = Some(bid);
+            }
+            TabHit::AgentAction(bid, act) => {
+                self.agent_menu_block = None;
+                self.spawn_cli(&["agent", act, "--block", &bid]);
+                let label = match act {
+                    "float" => "Floating terminal drawer",
+                    "minimize" => "Minimized terminal to bar",
+                    "dock-right" => "Docked terminal on right",
+                    "dock-below" => "Docked terminal below",
+                    _ => "Updated terminal layout",
+                };
+                self.set_msg(label);
+            }
+            TabHit::AgentMenuCancel => {
+                self.agent_menu_block = None;
+            }
         }
     }
 
@@ -8528,11 +8725,21 @@ impl EditorApp {
             self.jump_diagnostic(!mods.shift);
             return true;
         }
-        // Esc dismisses inline Hunk Peek or Info Peek if open
-        if key == Key::Esc && (self.hunk_peek.is_some() || self.info_peek.is_some()) {
+        // Esc dismisses inline Agent Action Bar, Hunk Peek, or Info Peek if open
+        if key == Key::Esc
+            && (self.agent_menu_block.is_some()
+                || self.hunk_peek.is_some()
+                || self.info_peek.is_some())
+        {
+            self.agent_menu_block = None;
             self.hunk_peek = None;
             self.info_peek = None;
             return true;
+        }
+        // In-place CLI workbench (`rexbench` / `rexbench .`): Ctrl+Q cleanly exits back to shell
+        if self.inplace && mods.ctrl && !mods.alt && !mods.shift && matches!(key, Key::Char('q') | Key::Char('Q')) {
+            self.should_quit = true;
+            return false;
         }
 
         // Global workbench shortcuts inside editor
@@ -8840,6 +9047,22 @@ pub fn run_editor(
     root: PathBuf,
     initial_files: Vec<(PathBuf, Option<usize>, Option<usize>)>,
 ) -> std::io::Result<()> {
+    let init_term = std::env::var("REXBENCH_INIT_TERM").ok().as_deref() == Some("1");
+    run_editor_with_opts(
+        root,
+        initial_files,
+        EditorLaunchOpts {
+            init_term,
+            inplace: false,
+        },
+    )
+}
+
+pub fn run_editor_with_opts(
+    root: PathBuf,
+    initial_files: Vec<(PathBuf, Option<usize>, Option<usize>)>,
+    opts: EditorLaunchOpts,
+) -> std::io::Result<()> {
     let mut pipe_fds = [0i32; 2];
     unsafe {
         if libc::pipe(pipe_fds.as_mut_ptr()) != 0 {
@@ -8879,6 +9102,7 @@ pub fn run_editor(
     // over remote Rex while keeping click, drag (1002h), double/triple-click, right-click & wheel!
     let term = RawTerminal::enter(true, false)?;
     let mut app = EditorApp::new(root, initial_files, ipc_rx, Arc::clone(&wake_wr));
+    app.inplace = opts.inplace;
     let mut sz = TermSize::query(libc::STDIN_FILENO);
     let mut input_buf = Vec::new();
     let mut dirty = true;
@@ -8888,13 +9112,19 @@ pub fn run_editor(
     let mut seen_color_scheme = false;
     let mut last_input_at = Instant::now();
 
-    // If launched with no files and `REXBENCH_INIT_TERM=1` (e.g. `rexbench new`), open a ready
-    // integrated terminal tab immediately so the user sees live normal tabs on Row 0 right away!
-    if app.docs.is_empty() && std::env::var("REXBENCH_INIT_TERM").ok().as_deref() == Some("1") {
+    // If launched with no files and `init_term` (e.g. `rexbench new` or in-place `rexbench .`),
+    // open a ready integrated terminal tab immediately so the user has live tabs on Row 0!
+    if app.docs.is_empty() && opts.init_term {
         app.spawn_term_tab(sz);
     }
 
     loop {
+        while let Ok(terms) = app.ext_terms_rx.try_recv() {
+            if app.ext_terms != terms {
+                app.ext_terms = terms;
+                dirty = true;
+            }
+        }
         while let Ok((url, res)) = app.live_open_rx.try_recv() {
             match res {
                 Ok(()) => {
@@ -9083,6 +9313,17 @@ pub fn run_editor(
                         dirty = true;
                     }
                 }
+                IpcMsg::SyncExternalTerms { terms } => {
+                    if app.ext_terms != terms {
+                        app.ext_terms = terms;
+                        if let Some(ref bid) = app.agent_menu_block {
+                            if !app.ext_terms.iter().any(|e| &e.block_id == bid) {
+                                app.agent_menu_block = None;
+                            }
+                        }
+                        dirty = true;
+                    }
+                }
                 IpcMsg::MoveOffer {
                     source_block,
                     tab_count,
@@ -9141,7 +9382,9 @@ pub fn run_editor(
                         thread::spawn(move || {
                             let _ = send_msg(&pane_socket(&sb), &IpcMsg::ClosePane);
                             thread::sleep(Duration::from_millis(80));
-                            close_block(&sb);
+                            if !is_inplace_editor(&sb) {
+                                close_block(&sb);
+                            }
                         });
                     }
                     if focus && !app.rex_block.is_empty() {
@@ -9412,17 +9655,15 @@ pub fn run_editor(
                     }
                     let (keep, changed) = app.handle_event(ev, sz);
                     if !keep || app.should_quit {
-                        if let Some(p) = sock_path {
-                            let _ = fs::remove_file(p);
-                        }
-                        drop(app);
-                        drop(wake_wr);
-                        drop(wake_rd);
-                        return Ok(());
+                        app.should_quit = true;
+                        break;
                     }
                     if changed {
                         dirty = true;
                     }
+                }
+                if app.should_quit {
+                    break;
                 }
                 if scroll_v != 0 || scroll_h != 0 {
                     let body_h = app.body_height(ed_sz).max(1);
@@ -9449,14 +9690,9 @@ pub fn run_editor(
         if input_buf.as_slice() == b"\x1b" && last_input_at.elapsed() >= Duration::from_millis(25) {
             input_buf.clear();
             let (keep, changed) = app.handle_event(Event::Key(Key::Esc, Modifiers::default()), sz);
-            if !keep {
-                if let Some(p) = sock_path {
-                    let _ = fs::remove_file(p);
-                }
-                drop(app);
-                drop(wake_wr);
-                drop(wake_rd);
-                return Ok(());
+            if !keep || app.should_quit {
+                app.should_quit = true;
+                break;
             }
             if changed {
                 dirty = true;
@@ -10163,6 +10399,59 @@ mod tests {
         assert!(app.hits.iter().any(|h| h.action == TabHit::DropPaneMove("right")));
         assert!(app.hits.iter().any(|h| h.action == TabHit::DropPaneMove("swap")));
         assert!(!app.hits.iter().any(|h| matches!(h.action, TabHit::DropAccept(_))));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_agent_pill_and_action_bar() {
+        let dir = std::env::temp_dir().join(format!("rexbench-agentpill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut pfd = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        let _wrd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
+        let wwr = Arc::new(unsafe { OwnedFd::from_raw_fd(pfd[1]) });
+        let (_tx, rx) = mpsc::channel::<(IpcMsg, Vec<OwnedFd>)>();
+        let mut app = EditorApp::new(dir.clone(), Vec::new(), rx, wwr);
+        let sz = TermSize { cols: 100, rows: 24, px_w: 800, px_h: 384 };
+
+        app.ext_terms = vec![ExternalTermInfo {
+            block_id: "block:agent-1".into(),
+            name: "claude".into(),
+            placement: "minimized".into(),
+            status: "blocked".into(),
+            layer_id: "layer:9".into(),
+        }];
+
+        // Opening the agent menu switches Row 0 to the inline Float/Minimize/Dock action bar
+        app.run_hit(TabHit::AgentMenu("block:agent-1".into()), sz);
+        assert_eq!(app.agent_menu_block.as_deref(), Some("block:agent-1"));
+        let t = app.theme.clone();
+        app.hits.clear();
+        let row = app.draw_agent_menu_bar(0, 100, &t);
+        assert!(row.contains("claude"));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::AgentAction("block:agent-1".into(), "float")));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::AgentAction("block:agent-1".into(), "minimize")));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::AgentAction("block:agent-1".into(), "dock-right")));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::AgentAction("block:agent-1".into(), "dock-below")));
+        assert!(app.hits.iter().any(|h| h.action == TabHit::AgentMenuCancel));
+
+        // Esc cleanly closes the inline Agent Action Bar
+        app.handle_key(Key::Esc, Modifiers::default(), sz);
+        assert!(app.agent_menu_block.is_none());
+
+        // In-place Ctrl+Q cleanly requests exit back to shell
+        app.inplace = true;
+        let keep = app.handle_key(
+            Key::Char('q'),
+            Modifiers { ctrl: true, alt: false, shift: false, cmd: false },
+            sz,
+        );
+        assert!(!keep);
+        assert!(app.should_quit);
 
         drop(app);
         let _ = fs::remove_dir_all(&dir);

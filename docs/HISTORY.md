@@ -749,3 +749,73 @@ untested. No installation or deployment.
 - **Untested**: Real macOS/iPadOS Rex client touch/trackpad drags, macOS arm64
   `SCM_RIGHTS` compilation/runtime (to be validated by GitHub Actions CI on PR),
   and SSH hosts.
+
+## In-place CLI launch, side-by-side wrap & floating Agent Drawer pill (2026-12-21)
+
+- **What**:
+  - **In-place CLI mode (`rexbench`, `rexbench .`, `rexbench here`)**: runs
+    `rb-editor` directly in the foreground of an interactive Rex shell pane
+    (spawning `rb-files` on the left, zero extra Rex tab, zero extra stacked
+    `rb-term`), inheriting `.venv`/env purely in OS memory without passing
+    secrets over Rex `--env` metadata. Exits cleanly back to the waiting shell
+    prompt on `Ctrl+Q` or `Cmd+Shift+B` (`rexbench toggle`/`unwrap`), restoring
+    the block's original label; non-TTY invocations automatically fall back to
+    non-destructive wrap.
+  - **Side-by-side non-destructive wrap (`Cmd+Shift+B` / `rexbench wrap`)**:
+    wraps live terminals and coding agents side-by-side (`rb-files` 22% |
+    `rb-editor` 45% | `rb-term` 33%) without touching or restarting the running
+    process, anchoring `rb-editor` beside `rb-term` even when `rb-files` was
+    already open.
+  - **Floating/Minimizable Agent Drawer (`Cmd+Shift+J` / `rexbench agent`) &
+    live status pill in `rb-editor`**: added `session.float_block`,
+    `session.move_block`, and live foreground-process + OSC 7501
+    `program_status` polling (`src/rex.rs`, `src/guard.rs`). `rb-editor` Row 0
+    renders a clickable pill (`●`/`▸`/`◈`/`◐`/`!`/`✓`/`✗` + program name + `▾`)
+    that floats/minimizes the wrapped agent to 0 px in one click or keypress
+    while keeping it visibly tracked, plus an inline `Float` / `Minimize` /
+    `Dock Right` / `Dock Below` action bar on `▾` or right-click.
+  - **Subtle bug fixes**:
+    - Removed default `Ctrl+W` (`block.close`) and `Ctrl+T` bindings on
+      wrapped `rb-term` panes in `lua/rexbench.lua` so live coding agents and
+      shells keep native `Ctrl+W` (delete word) and `Ctrl+T` (todos/fzf).
+    - Persisted and restored original Rex pane labels across wrap/in-place
+      and unwrap instead of hardcoding `"shell"`.
+    - Fixed `cmd_unwrap` to re-dock floating/minimized `rb-term` blocks back
+      into the tiled layout before closing `rb-files`/`rb-editor` so unwrapping
+      never strands an empty tiled tab.
+    - Guarded `cmd_reload` and cross-pane merges against calling `close_block`
+      on an in-place `rb-editor` (which would kill the user's shell).
+    - Fixed early-exit paths in `run_editor_with_opts` so dirty tabs always
+      autosave before exit.
+    - Persisted custom sidebar width (`sb_ratio`) per tab with a global
+      fallback (`default`) across `Cmd+Shift+E`, clicking `«`, and `_guard`
+      divider drags, plus a detached post-mount `session.resize_pane`
+      reinforcement (`_apply_sb_ratio`) and 700 ms guard grace window so
+      clients that snap newly mounted splits to `0.50` always settle back to
+      your saved sidebar width.
+- **Why**: Give users a zero-clutter in-place CLI launch for quick shell
+  sessions and a non-destructive, zero-restart side-by-side + floating/minimized
+  drawer workflow for live coding agents without losing screen space or
+  forgetting background agents.
+- **Verified**:
+  - `cargo test --offline --locked`: 65 unit tests + 10 CLI integration tests
+    passing, 0 warnings (including `orig_label` + `inplace` + `sb_ratio` state
+    roundtrips, `ExternalTermInfo` IPC, `extract_process_label`,
+    `extract_program_status` priority, `sidebar_ratio` / `sidebar_after_block`,
+    and `rb-editor` live agent pill + action bar + in-place `Ctrl+Q`).
+  - `cargo build --release --offline --locked`: 2.7 MB release binary, 0
+    warnings; `sh -n install.sh uninstall.sh` clean.
+  - Live headless Linux Rex E2E in an isolated temporary tab
+    (`REXBENCH_STATE=/tmp/...`): verified side-by-side `rexbench wrap`, live
+    `● bash ▾` → `▸ bash ▾` (minimized) → `◈ bash ▾` (floating) pill sync,
+    `dock-below` / `dock-right`, `rexbench unwrap` from minimized state
+    re-docking and restoring custom label `"my-agent"` with live shell env
+    intact, `rexbench .` in-place launch, `rexbench sidebar` collapse/expand
+    restoring custom width (`0.170`), simulated `0.50`-snap recovery (`0.210`),
+    and `rexbench toggle` exiting cleanly back to `"custom-shell"` with env
+    preserved.
+  - Manually verified sidebar drag + `Cmd+Shift+E` persistence on macOS Rex
+    client.
+- **Untested**: Real macOS/iPadOS Rex client `Cmd+Shift+J` / `Cmd+Shift+B`
+  interactions across all viewport sizes, macOS arm64 native runtime (build
+  validated by CI on PR), and SSH hosts.

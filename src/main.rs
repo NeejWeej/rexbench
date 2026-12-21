@@ -23,21 +23,24 @@ mod vterm;
 mod webdiff;
 
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, exit};
 use std::time::Duration;
 
 use crate::fuzzy::parse_query;
 use crate::ipc::{
-    IpcMsg, is_sidebar_collapsed, load_current_file, load_focused_editor, load_tab_root,
-    pane_socket, save_focused_editor, save_tab_root, send_msg, send_msg_wait,
-    set_sidebar_collapsed, state_dir, window_key,
+    IpcMsg, is_inplace_editor, is_sidebar_collapsed, load_current_file, load_focused_editor,
+    load_sidebar_ratio, load_tab_root, pane_socket, save_block_orig_label, save_focused_editor,
+    save_sidebar_ratio, save_tab_root, send_msg, send_msg_wait, set_inplace_editor,
+    set_sidebar_collapsed, state_dir, take_block_orig_label, window_key,
 };
 use crate::rex::{
     LABEL_COMPARE, LABEL_EDITOR, LABEL_GIT, LABEL_HELP, LABEL_HISTORY, LABEL_PALETTE, LABEL_SEARCH,
-    LABEL_SIDEBAR, LABEL_TERM, close_block, editor_area_anchor, focus_block, is_rexbench_label,
-    layout_root_anchor, new_float, new_split, new_window, rename_block, session_view,
-    terminal_cwd, toggle_float, whoami, window_blocks,
+    LABEL_SIDEBAR, LABEL_TERM, close_block, editor_area_anchor, float_block, focus_block,
+    is_rexbench_label, layout_root_anchor, move_block_api, new_float, new_split, new_window,
+    query_external_terms, rename_block, resize_pane, session_view, set_layer_state,
+    sidebar_after_block, sidebar_ratio, terminal_cwd, toggle_float, whoami, window_blocks,
 };
 
 pub const VERSION: &str = env!("REXBENCH_VERSION");
@@ -48,11 +51,15 @@ fn usage() {
 rexbench — fast, mouse-first VS Code/IntelliJ-style workbench for Rex
 
 Usage:
-  rexbench                     Wrap THIS current tab around your running terminal (or repair it)
+  rexbench                     Open workbench IN-PLACE in this shell (or repair existing workbench)
+  rexbench .                   Open workbench IN-PLACE in the current directory
   rexbench --inspect-json ...  Print read-only JSON for changes, diff, list or read
-  rexbench here [DIR]          Wrap THIS current tab around your running terminal at DIR
-  rexbench unwrap              Close workbench panes and keep your running terminal full-screen
-  rexbench toggle [DIR]        Toggle workbench wrap/unwrap in THIS tab (Cmd+Shift+B)
+  rexbench here [DIR]          Open workbench IN-PLACE at DIR (pass --wrap for non-destructive wrap)
+  rexbench wrap [DIR]          Wrap THIS tab side-by-side around your running terminal/agent
+  rexbench unwrap              Unwrap workbench back to your shell/agent (restores pane label)
+  rexbench toggle [DIR]        Toggle non-destructive workbench wrap/unwrap in THIS tab (Cmd+Shift+B)
+  rexbench agent [toggle|float|minimize|dock-right|dock-below]
+                               Float, minimize, or dock your wrapped terminal/agent (Cmd+Shift+J)
   rexbench sidebar [hide|show] Collapse or expand the left sidebar (Cmd+Shift+E)
   rexbench reload              Restart sidebar & editor with the latest binary (keeps terminal!)
   rexbench update [--nightly] [--reload]
@@ -208,16 +215,22 @@ fn ensure_layout(
 
     let mut editor = target_editor(session_id, window_id, caller).or_else(|| placed(LABEL_EDITOR));
     let mut sidebar = placed(LABEL_SIDEBAR);
-    let term = placed(LABEL_TERM);
+    let tiled_term = blocks
+        .iter()
+        .find(|b| b.label == LABEL_TERM && b.placement == "placed" && b.layer_kind == "tiled")
+        .map(|b| b.block_id.clone());
+    let any_term = blocks.iter().any(|b| b.label == LABEL_TERM);
     let env = pane_env(root, None);
     let bin = self_bin();
 
     if editor.is_none() {
         let cmd = vec![bin.clone(), "_editor".into(), root.display().to_string()];
-        let (anchor, dir, side, ratio) = if let Some(ref sb) = sidebar {
+        // Prefer anchoring beside a tiled `rb-term` (side-by-side: editor 58% | agent 42%) even if
+        // `rb-files` was already open, so we never split inside the sidebar!
+        let (anchor, dir, side, ratio) = if let Some(ref tm) = tiled_term {
+            (tm.as_str(), "horizontal", "before", 0.58)
+        } else if let Some(ref sb) = sidebar {
             (sb.as_str(), "horizontal", "after", 0.27)
-        } else if let Some(ref tm) = term {
-            (tm.as_str(), "vertical", "before", 0.70)
         } else {
             (caller, "horizontal", "after", 0.27)
         };
@@ -243,21 +256,27 @@ fn ensure_layout(
             .and_then(|v| layout_root_anchor(v, window_id))
             .or_else(|| editor.clone())
             .unwrap_or_else(|| caller.to_string());
+        // Restore user's custom sidebar width if previously adjusted, else 22% (3-col) / 27% (2-col)
+        let default_ratio = if tiled_term.is_some() { 0.22 } else { 0.27 };
+        let sb_ratio = load_sidebar_ratio(window_id).unwrap_or(default_ratio);
         sidebar = new_split(
             session_id,
             &root_anchor,
             "horizontal",
             "before",
-            0.27,
+            sb_ratio,
             LABEL_SIDEBAR,
             root,
             &env,
             Some(&cmd),
             false,
         );
+        if let Some(ref sb_id) = sidebar {
+            spawn_apply_sidebar_ratio(session_id, window_id, sb_id, sb_ratio);
+        }
     }
 
-    if term.is_none() && !no_term {
+    if !any_term && !no_term {
         let fresh_view = session_view(session_id);
         let anchor = fresh_view
             .as_ref()
@@ -267,9 +286,9 @@ fn ensure_layout(
         let _ = new_split(
             session_id,
             &anchor,
-            "vertical",
+            "horizontal",
             "after",
-            0.70,
+            0.58,
             LABEL_TERM,
             root,
             &env,
@@ -282,11 +301,119 @@ fn ensure_layout(
     editor
 }
 
-/// Wrap the CURRENT Rex tab around the caller's live terminal pane!
-/// The running terminal (e.g. an active AI chat session) stays 100% alive and
-/// automatically becomes the bottom `rb-term` pane, with `rb-editor` placed above
-/// it and `rb-files` on the left of the entire tab.
-fn cmd_here(dir_arg: Option<&str>) {
+/// Broadcast current wrapped external terminal (`rb-term`) state & live OSC 7501 status
+/// to all `rb-editor` panes in `window_id`.
+fn broadcast_external_terms(session_id: &str, window_id: &str) {
+    let Some(view) = session_view(session_id) else {
+        return;
+    };
+    let terms = query_external_terms(session_id, window_id);
+    let msg = IpcMsg::SyncExternalTerms { terms };
+    for b in window_blocks(&view, window_id) {
+        if b.label == LABEL_EDITOR && b.placement == "placed" {
+            let _ = send_msg(&pane_socket(&b.block_id), &msg);
+        }
+    }
+}
+
+/// Open Rexbench IN-PLACE in the current interactive Rex shell pane!
+/// Runs `rb-editor` directly in the foreground of this pane (inheriting your shell's exact
+/// environment/.venv in OS memory without passing env vars over Rex metadata), spawns `rb-files`
+/// on the left, and returns cleanly to your waiting shell prompt on unwrap (`Cmd+Shift+B`) or exit.
+fn cmd_inplace(dir_arg: Option<&str>) {
+    // Non-interactive invocations (e.g. Lua / scripts without a TTY) fall back to non-destructive wrap.
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        cmd_wrap(dir_arg);
+        return;
+    }
+    let Some(who) = whoami() else {
+        eprintln!("rexbench: run this inside a Rex terminal");
+        exit(1);
+    };
+    let raw_root = match dir_arg {
+        Some(d) => fs::canonicalize(d).unwrap_or_else(|_| PathBuf::from(d)),
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    if !raw_root.is_dir() {
+        eprintln!("rexbench: not a directory: {}", raw_root.display());
+        exit(1);
+    }
+    let root = git::toplevel(&raw_root).unwrap_or(raw_root);
+
+    // Never nest an in-place editor inside an existing Rexbench tab: repair and focus instead.
+    let mut orig_label = String::new();
+    if let Some(view) = session_view(&who.session_id) {
+        let blocks = window_blocks(&view, &who.window_id);
+        let has_wb = blocks
+            .iter()
+            .any(|b| b.placement == "placed" && (b.label == LABEL_SIDEBAR || b.label == LABEL_EDITOR));
+        if has_wb {
+            let tab_root = resolve_root(&who.window_id).unwrap_or(root);
+            if let Some(ed) = ensure_layout(&who.session_id, &who.window_id, &who.block_id, &tab_root, true) {
+                start_guard(&who.session_id, &who.window_id, &tab_root);
+                focus_block(&ed);
+            }
+            return;
+        }
+        if let Some(me) = blocks.iter().find(|b| b.block_id == who.block_id) {
+            orig_label = me.label.clone();
+        }
+    }
+
+    if !orig_label.is_empty() && !is_rexbench_label(&orig_label) {
+        save_block_orig_label(&who.block_id, &orig_label);
+    }
+    set_inplace_editor(&who.block_id, true);
+    rename_block(&who.block_id, LABEL_EDITOR);
+    save_tab_root(&who.window_id, &root);
+    save_focused_editor(&who.window_id, &who.block_id);
+    set_sidebar_collapsed(&who.window_id, false);
+    let _ = ensure_layout(&who.session_id, &who.window_id, &who.block_id, &root, true);
+    start_guard(&who.session_id, &who.window_id, &root);
+    focus_block(&who.block_id);
+
+    let _ = editor::run_editor_with_opts(
+        root,
+        Vec::new(),
+        editor::EditorLaunchOpts {
+            init_term: true,
+            inplace: true,
+        },
+    );
+
+    // Cleanly restore the user's original shell pane and tear down workbench chrome if this was
+    // the last editor in the tab.
+    set_inplace_editor(&who.block_id, false);
+    let restored_label = take_block_orig_label(&who.block_id)
+        .or_else(|| (!orig_label.is_empty() && !is_rexbench_label(&orig_label)).then_some(orig_label))
+        .unwrap_or_else(|| "shell".to_string());
+    rename_block(&who.block_id, &restored_label);
+
+    if let Some(view) = session_view(&who.session_id) {
+        let blocks = window_blocks(&view, &who.window_id);
+        let other_editors = blocks.iter().any(|b| {
+            b.block_id != who.block_id && b.label == LABEL_EDITOR && b.placement == "placed"
+        });
+        if !other_editors {
+            stop_guard(&who.window_id);
+            set_sidebar_collapsed(&who.window_id, false);
+            for b in &blocks {
+                if b.block_id == who.block_id {
+                    continue;
+                }
+                if is_rexbench_label(&b.label) && b.label != LABEL_TERM {
+                    close_block(&b.block_id);
+                }
+            }
+        }
+    }
+    focus_block(&who.block_id);
+}
+
+/// Non-destructively wrap the CURRENT Rex tab side-by-side around the caller's live terminal/agent!
+/// Your running process stays 100% alive in `rb-term` on the right, with `rb-editor` beside it
+/// and `rb-files` on the left, plus a live floating/minimizable drawer pill in `rb-editor`.
+fn cmd_wrap(dir_arg: Option<&str>) {
     let Some(who) = whoami() else {
         eprintln!("rexbench: run this inside a Rex terminal");
         exit(1);
@@ -304,8 +431,8 @@ fn cmd_here(dir_arg: Option<&str>) {
     }
     let root = git::toplevel(&raw_root).unwrap_or(raw_root);
 
-    // If the caller pane isn't already a workbench pane, claim it as `rb-term` so
-    // the live chat/shell stays intact right in the terminal slot!
+    // If the caller pane isn't already a workbench pane, save its original label and claim it as
+    // `rb-term` so the live coding agent / shell stays 100% intact right beside the editor!
     if let Some(view) = session_view(&who.session_id) {
         let blocks = window_blocks(&view, &who.window_id);
         let caller_label = blocks
@@ -314,6 +441,9 @@ fn cmd_here(dir_arg: Option<&str>) {
             .map(|b| b.label.as_str())
             .unwrap_or("");
         if !is_rexbench_label(caller_label) {
+            if !caller_label.is_empty() {
+                save_block_orig_label(&who.block_id, caller_label);
+            }
             rename_block(&who.block_id, LABEL_TERM);
         }
     }
@@ -323,12 +453,14 @@ fn cmd_here(dir_arg: Option<&str>) {
         save_focused_editor(&who.window_id, &ed_id);
         start_guard(&who.session_id, &who.window_id, &root);
         focus_block(&who.block_id);
+        broadcast_external_terms(&who.session_id, &who.window_id);
     }
 }
 
 /// Unwrap the current Rexbench tab back into a plain terminal tab!
-/// Stops the guard, closes sidebar/editor/modal panes (autosaving dirty tabs on exit),
-/// and renames `rb-term` back to `shell` without touching or restarting your live terminal.
+/// Stops the guard, cleanly exits any in-place `rb-editor` back to its shell (never killing it!),
+/// docks any floating/minimized `rb-term` back into the tiled layout, restores original pane labels,
+/// and closes workbench chrome without touching or restarting your live terminal or coding agent.
 fn cmd_unwrap() {
     let Some(who) = whoami() else {
         eprintln!("rexbench: run this inside a Rex terminal");
@@ -341,27 +473,65 @@ fn cmd_unwrap() {
     };
     let blocks = window_blocks(&view, &who.window_id);
 
-    // Find surviving terminal pane(s) so we never close the last pane in the tab
-    let mut keep_term: Option<String> = None;
+    // 1. Check for an in-place `rb-editor` (which runs inside the user's shell pane).
+    let mut inplace_block: Option<String> = None;
     for b in &blocks {
-        if b.placement != "placed" {
-            continue;
+        if b.label == LABEL_EDITOR && b.placement == "placed" && is_inplace_editor(&b.block_id) {
+            inplace_block = Some(b.block_id.clone());
+            break;
         }
+    }
+
+    // 2. Find surviving terminal pane(s), including floating/minimized `rb-term` blocks!
+    let mut keep_term: Option<String> = inplace_block.clone();
+    let mut floating_terms: Vec<(String, String, String)> = Vec::new();
+    for b in &blocks {
         if b.label == LABEL_TERM {
-            rename_block(&b.block_id, "shell");
+            let orig = take_block_orig_label(&b.block_id).unwrap_or_else(|| "shell".to_string());
+            rename_block(&b.block_id, &orig);
+            if b.layer_kind == "floating" {
+                floating_terms.push((b.block_id.clone(), b.layer_id.clone(), b.layer_state.clone()));
+            }
             if keep_term.is_none() {
                 keep_term = Some(b.block_id.clone());
             }
-        } else if !is_rexbench_label(&b.label) && b.layer_kind == "tiled" && keep_term.is_none() {
+        } else if !is_rexbench_label(&b.label)
+            && b.placement == "placed"
+            && b.layer_kind == "tiled"
+            && keep_term.is_none()
+        {
             keep_term = Some(b.block_id.clone());
         }
     }
 
-    // If user previously closed the terminal, open a plain shell before closing workbench panes
+    // If any wrapped `rb-term` was floating or minimized, dock it back into the tiled layout
+    // BEFORE closing `rb-editor`/`rb-files` so the tab never becomes an empty tiled canvas!
+    if !floating_terms.is_empty() {
+        let tiled_anchor = blocks
+            .iter()
+            .find(|b| b.layer_kind == "tiled" && b.placement == "placed")
+            .map(|b| b.block_id.clone());
+        for (bid, lid, lstate) in floating_terms {
+            if lstate == "minimized" && !lid.is_empty() {
+                set_layer_state(&who.session_id, &lid, "normal");
+            }
+            if let Some(ref anchor) = tiled_anchor {
+                let _ = move_block_api(&who.session_id, &bid, anchor, "horizontal", "after", 0.50);
+            }
+        }
+    }
+
+    // If user previously closed the terminal (and there is no in-place shell), open a plain shell
+    // before closing workbench panes so we never close the last pane in the tab.
     if keep_term.is_none() {
         let root = resolve_root(&who.window_id).unwrap_or_else(|| PathBuf::from("."));
         let env = pane_env(&root, None);
-        if let Some(anchor) = blocks.first().map(|b| b.block_id.as_str()) {
+        if let Some(anchor) = blocks
+            .iter()
+            .find(|b| b.layer_kind == "tiled")
+            .or_else(|| blocks.first())
+            .map(|b| b.block_id.as_str())
+        {
             keep_term = new_split(
                 &who.session_id,
                 anchor,
@@ -381,13 +551,155 @@ fn cmd_unwrap() {
         if Some(&b.block_id) == keep_term.as_ref() {
             continue;
         }
+        if is_inplace_editor(&b.block_id) {
+            let _ = send_msg(&pane_socket(&b.block_id), &IpcMsg::ClosePane);
+            continue;
+        }
         if is_rexbench_label(&b.label) && b.label != LABEL_TERM {
             close_block(&b.block_id);
         }
     }
+
+    // If the surviving pane is an in-place editor, ask it to exit cleanly back to its shell prompt.
+    if let Some(ref inp) = inplace_block {
+        let _ = send_msg(&pane_socket(inp), &IpcMsg::ClosePane);
+    }
+
     if let Some(ref t) = keep_term {
         focus_block(t);
     }
+}
+
+const AGENT_DRAWER_BOUNDS: [f64; 4] = [0.06, 0.12, 0.88, 0.80];
+
+/// Toggle, float, minimize, or dock a wrapped external terminal / coding agent (`rb-term`).
+fn cmd_agent(args: &[String]) {
+    let Some(who) = whoami() else {
+        eprintln!("rexbench: run this inside a Rex terminal");
+        exit(1);
+    };
+    let mut action = "toggle";
+    let mut target_block: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--block" => {
+                if let Some(v) = args.get(i + 1) {
+                    target_block = Some(v.clone());
+                    i += 1;
+                }
+            }
+            other => action = other,
+        }
+        i += 1;
+    }
+
+    let Some(view) = session_view(&who.session_id) else {
+        return;
+    };
+    let blocks = window_blocks(&view, &who.window_id);
+    let term = target_block
+        .as_deref()
+        .and_then(|id| blocks.iter().find(|b| b.block_id == id))
+        .or_else(|| blocks.iter().find(|b| b.block_id == who.block_id && b.label == LABEL_TERM))
+        .or_else(|| blocks.iter().find(|b| b.label == LABEL_TERM));
+    let Some(term) = term.cloned() else {
+        return;
+    };
+
+    let editor_anchor = target_editor(&who.session_id, &who.window_id, &who.block_id).or_else(|| {
+        blocks
+            .iter()
+            .find(|b| {
+                b.block_id != term.block_id
+                    && b.layer_kind == "tiled"
+                    && b.placement == "placed"
+                    && b.label != LABEL_SIDEBAR
+            })
+            .map(|b| b.block_id.clone())
+    });
+    let has_other_visible = blocks.iter().any(|b| {
+        b.block_id != term.block_id
+            && b.placement == "placed"
+            && (b.layer_kind == "tiled" || b.layer_state != "minimized")
+    });
+
+    let is_floating = term.layer_kind == "floating";
+    let is_minimized = is_floating && term.layer_state == "minimized";
+
+    match action {
+        "toggle" => {
+            if is_minimized {
+                set_layer_state(&who.session_id, &term.layer_id, "normal");
+                focus_block(&term.block_id);
+            } else if is_floating {
+                if has_other_visible {
+                    set_layer_state(&who.session_id, &term.layer_id, "minimized");
+                    if let Some(ref ed) = editor_anchor {
+                        focus_block(ed);
+                    }
+                }
+            } else if has_other_visible {
+                if let Some(lid) = float_block(&who.session_id, &term.block_id, AGENT_DRAWER_BOUNDS) {
+                    set_layer_state(&who.session_id, &lid, "minimized");
+                    if let Some(ref ed) = editor_anchor {
+                        focus_block(ed);
+                    }
+                }
+            }
+        }
+        "float" | "show" => {
+            if is_minimized {
+                set_layer_state(&who.session_id, &term.layer_id, "normal");
+                focus_block(&term.block_id);
+            } else if !is_floating {
+                if float_block(&who.session_id, &term.block_id, AGENT_DRAWER_BOUNDS).is_some() {
+                    focus_block(&term.block_id);
+                }
+            } else {
+                focus_block(&term.block_id);
+            }
+        }
+        "minimize" | "hide" => {
+            if !has_other_visible {
+                return;
+            }
+            if is_floating {
+                if !is_minimized {
+                    set_layer_state(&who.session_id, &term.layer_id, "minimized");
+                }
+            } else if let Some(lid) = float_block(&who.session_id, &term.block_id, AGENT_DRAWER_BOUNDS) {
+                set_layer_state(&who.session_id, &lid, "minimized");
+            }
+            if let Some(ref ed) = editor_anchor {
+                focus_block(ed);
+            }
+        }
+        "dock-right" | "right" => {
+            if let Some(ref anchor) = editor_anchor {
+                if is_minimized {
+                    set_layer_state(&who.session_id, &term.layer_id, "normal");
+                }
+                let _ = move_block_api(&who.session_id, &term.block_id, anchor, "horizontal", "after", 0.58);
+                focus_block(&term.block_id);
+            }
+        }
+        "dock-below" | "below" => {
+            if let Some(ref anchor) = editor_anchor {
+                if is_minimized {
+                    set_layer_state(&who.session_id, &term.layer_id, "normal");
+                }
+                let _ = move_block_api(&who.session_id, &term.block_id, anchor, "vertical", "after", 0.62);
+                focus_block(&term.block_id);
+            }
+        }
+        _ => {
+            eprintln!("usage: rexbench agent [toggle|float|minimize|dock-right|dock-below] [--block ID]");
+            exit(1);
+        }
+    }
+
+    broadcast_external_terms(&who.session_id, &who.window_id);
 }
 
 /// Collapse or expand the left file-tree sidebar in the current tab (`rexbench sidebar [toggle|hide|show]`).
@@ -427,6 +739,9 @@ fn cmd_sidebar(args: &[String]) {
         set_sidebar_collapsed(&who.window_id, true);
         notify_editors(true);
         if let Some(sb_id) = sidebar_id {
+            if let Some(r) = sidebar_ratio(&view, &who.window_id, &sb_id) {
+                save_sidebar_ratio(&who.window_id, r);
+            }
             if who.block_id == sb_id {
                 if let Some(target) = load_focused_editor(&who.window_id)
                     .filter(|id| editors.contains(id))
@@ -479,22 +794,75 @@ fn cmd_sidebar(args: &[String]) {
     let root_anchor = layout_root_anchor(&view, &who.window_id)
         .or_else(|| editors.first().cloned())
         .unwrap_or_else(|| who.block_id.clone());
-    let _ = new_split(
+    let has_tiled_term = blocks
+        .iter()
+        .any(|b| b.label == LABEL_TERM && b.placement == "placed" && b.layer_kind == "tiled");
+    let default_ratio = if has_tiled_term { 0.22 } else { 0.27 };
+    let sb_ratio = load_sidebar_ratio(&who.window_id).unwrap_or(default_ratio);
+    if let Some(sb_id) = new_split(
         &who.session_id,
         &root_anchor,
         "horizontal",
         "before",
-        0.27,
+        sb_ratio,
         LABEL_SIDEBAR,
         &root,
         &env,
         Some(&cmd),
         true,
-    );
+    ) {
+        spawn_apply_sidebar_ratio(&who.session_id, &who.window_id, &sb_id, sb_ratio);
+    }
     notify_editors(false);
 }
 
-/// Toggle workbench mode in the current tab: unwrap if already wrapped, else wrap around this terminal.
+/// Detached follow-up that reinforces the requested sidebar ratio via `session.resize_pane`
+/// right after `session.new_split` mounts on Rex Mac App (which can snap a newly created split
+/// back to 0.50 during initial layout).
+fn spawn_apply_sidebar_ratio(session_id: &str, window_id: &str, sb_id: &str, ratio: f64) {
+    let _ = Command::new(self_bin())
+        .args([
+            "_apply_sb_ratio",
+            session_id,
+            window_id,
+            sb_id,
+            &format!("{ratio:.4}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn cmd_apply_sb_ratio(session_id: &str, window_id: &str, sb_id: &str, want: f64) {
+    let want = want.clamp(0.10, 0.60);
+    // First pass after initial client mount (~150 ms): always send `session.resize_pane`
+    // because Rex explicitly emits a fresh `session_view_changed` to update the client split.
+    std::thread::sleep(Duration::from_millis(150));
+    if let Some(view) = session_view(session_id) {
+        if let Some(after) = sidebar_after_block(&view, window_id, sb_id) {
+            let _ = resize_pane(session_id, "horizontal", sb_id, &after, want);
+        } else {
+            return;
+        }
+    } else {
+        return;
+    }
+    // Second safety check (~280 ms later): if a remote client snapped it back to 0.50 during
+    // layout settle (and the user didn't actually ask for ~0.50), re-apply once more.
+    if (want - 0.50).abs() > 0.02 {
+        std::thread::sleep(Duration::from_millis(280));
+        if let Some(view) = session_view(session_id) {
+            if sidebar_ratio(&view, window_id, sb_id).is_some_and(|r| (r - 0.50).abs() < 0.005) {
+                if let Some(after) = sidebar_after_block(&view, window_id, sb_id) {
+                    let _ = resize_pane(session_id, "horizontal", sb_id, &after, want);
+                }
+            }
+        }
+    }
+}
+
+/// Toggle workbench mode in the current tab: unwrap if already wrapped, else non-destructively wrap.
 fn cmd_toggle(dir_arg: Option<&str>) {
     let Some(who) = whoami() else {
         eprintln!("rexbench: run this inside a Rex terminal");
@@ -510,10 +878,11 @@ fn cmd_toggle(dir_arg: Option<&str>) {
             return;
         }
     }
-    cmd_here(dir_arg);
+    cmd_wrap(dir_arg);
 }
 
-/// Restart sidebar, editor, and guard with the latest binary while keeping your live terminal untouched!
+/// Restart sidebar, editor, and guard with the latest binary while keeping your live terminal
+/// (and any in-place shell editor!) untouched.
 fn cmd_reload() {
     let Some(who) = whoami() else {
         eprintln!("rexbench: run this inside a Rex terminal");
@@ -521,18 +890,29 @@ fn cmd_reload() {
     };
     let root = resolve_root(&who.window_id).unwrap_or_else(|| PathBuf::from("."));
     stop_guard(&who.window_id);
+    let mut skipped_inplace = false;
     if let Some(view) = session_view(&who.session_id) {
         let blocks = window_blocks(&view, &who.window_id);
         for b in &blocks {
             if b.placement == "placed" && (b.label == LABEL_SIDEBAR || b.label == LABEL_EDITOR) {
+                if b.label == LABEL_EDITOR && is_inplace_editor(&b.block_id) {
+                    skipped_inplace = true;
+                    continue;
+                }
                 close_block(&b.block_id);
             }
         }
+    }
+    if skipped_inplace {
+        eprintln!(
+            "rexbench: kept in-place editor alive (unwrap with Cmd+Shift+B and re-run `rexbench` to upgrade it)."
+        );
     }
     std::thread::sleep(Duration::from_millis(200));
     if let Some(_ed) = ensure_layout(&who.session_id, &who.window_id, &who.block_id, &root, true) {
         start_guard(&who.session_id, &who.window_id, &root);
         focus_block(&who.block_id);
+        broadcast_external_terms(&who.session_id, &who.window_id);
     }
 }
 
@@ -1122,6 +1502,13 @@ fn main() {
                 guard::run_guard(args[1].clone(), args[2].clone(), PathBuf::from(&args[3]));
             }
         }
+        "_apply_sb_ratio" => {
+            if args.len() >= 5 {
+                if let Ok(r) = args[4].parse::<f64>() {
+                    cmd_apply_sb_ratio(&args[1], &args[2], &args[3], r);
+                }
+            }
+        }
         "_sidebar" => {
             let mut root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let mut follow = None;
@@ -1201,12 +1588,27 @@ fn main() {
         "_help" => {
             let _ = modals::run_help_modal();
         }
-        "here" | "attach" | "wrap" => cmd_here(args.get(1).map(|s| s.as_str())),
+        "here" => {
+            let wrap_flag = args.iter().skip(1).any(|a| a == "--wrap");
+            let dir = args
+                .iter()
+                .skip(1)
+                .find(|a| !a.starts_with('-'))
+                .map(|s| s.as_str());
+            if wrap_flag {
+                cmd_wrap(dir);
+            } else {
+                cmd_inplace(dir);
+            }
+        }
+        "attach" | "wrap" => cmd_wrap(args.get(1).map(|s| s.as_str())),
         "unwrap" | "detach" => cmd_unwrap(),
         "toggle" => cmd_toggle(args.get(1).map(|s| s.as_str())),
+        "agent" | "drawer" => cmd_agent(&args[1..]),
         "reload" => cmd_reload(),
         "new" => cmd_new(args.get(1).map(|s| s.as_str())),
-        "" => cmd_here(None),
+        "" => cmd_inplace(None),
+        "." | "./" => cmd_inplace(Some(".")),
         other if other.starts_with('-') => {
             eprintln!("rexbench: unknown option: {other}");
             usage();

@@ -310,6 +310,62 @@ pub fn move_block(
         .is_ok_and(|s| s.success())
 }
 
+/// Move a block (tiled, floating, or detached) into a split beside `anchor_block_id`
+/// via `session.move_block`.
+pub fn move_block_api(
+    session_id: &str,
+    block_id: &str,
+    anchor_block_id: &str,
+    direction: &str, // "horizontal" | "vertical"
+    side: &str,      // "before" | "after"
+    ratio: f64,
+) -> bool {
+    let payload = json!({
+        "session_id": session_id,
+        "block_id": block_id,
+        "anchor_block_id": anchor_block_id,
+        "direction": direction,
+        "side": side,
+        "ratio": ratio.clamp(0.10, 0.90),
+    })
+    .to_string();
+    run_rex_json(&["api", "call", "session.move_block", "-"], Some(&payload)).is_some()
+}
+
+/// Move the border between two blocks via `session.resize_pane`.
+pub fn resize_pane(
+    session_id: &str,
+    direction: &str, // "horizontal" | "vertical"
+    before_block_id: &str,
+    after_block_id: &str,
+    ratio: f64,
+) -> bool {
+    let payload = json!({
+        "session_id": session_id,
+        "direction": direction,
+        "before_block_id": before_block_id,
+        "after_block_id": after_block_id,
+        "ratio": ratio.clamp(0.10, 0.90),
+    })
+    .to_string();
+    run_rex_json(&["api", "call", "session.resize_pane", "-"], Some(&payload)).is_some()
+}
+
+/// Move a tiled block out of its window's tiled layout into a new floating layer.
+/// Returns the newly created `layer_id`.
+pub fn float_block(session_id: &str, block_id: &str, bounds: [f64; 4]) -> Option<String> {
+    let payload = json!({
+        "session_id": session_id,
+        "block_id": block_id,
+        "bounds": bounds,
+    })
+    .to_string();
+    let v = run_rex_json(&["api", "call", "session.float_block", "-"], Some(&payload))?;
+    v.get("layer_id")
+        .and_then(|s| s.as_str())
+        .map(String::from)
+}
+
 /// Swap the layout positions of two visible Rex blocks in the same session.
 pub fn swap_blocks(session_id: &str, block_a: &str, block_b: &str) -> bool {
     rex_cmd()
@@ -629,12 +685,233 @@ pub fn layout_root_anchor(view: &Value, window_id: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// Read the current horizontal split ratio of the left sidebar (`rb-files`) block in `window_id`.
+pub fn sidebar_ratio(view: &Value, window_id: &str, sidebar_block_id: &str) -> Option<f64> {
+    let win = view
+        .get("windows")?
+        .as_array()?
+        .iter()
+        .find(|w| w.get("window_id").and_then(|s| s.as_str()) == Some(window_id))?;
+    let tiled = win
+        .get("layers")?
+        .as_array()?
+        .iter()
+        .find(|l| l.get("kind").and_then(|s| s.as_str()) == Some("tiled"))?;
+    let layout = tiled.get("layout")?;
+
+    fn walk(n: &Value, sb: &str) -> Option<f64> {
+        let s = n.get("split")?;
+        if s.get("direction").and_then(|d| d.as_str()) == Some("horizontal")
+            && s.get("before")
+                .and_then(|b| b.get("block_id"))
+                .and_then(|id| id.as_str())
+                == Some(sb)
+        {
+            return s
+                .get("ratio")
+                .and_then(|r| r.as_f64())
+                .filter(|r| r.is_finite())
+                .map(|r| r.clamp(0.10, 0.60));
+        }
+        s.get("before")
+            .and_then(|b| walk(b, sb))
+            .or_else(|| s.get("after").and_then(|a| walk(a, sb)))
+    }
+
+    walk(layout, sidebar_block_id)
+}
+
+/// Return a leaf `block_id` immediately to the right of `sidebar_block_id` in its horizontal split,
+/// suitable as `after_block_id` for `session.resize_pane`.
+pub fn sidebar_after_block(view: &Value, window_id: &str, sidebar_block_id: &str) -> Option<String> {
+    let win = view
+        .get("windows")?
+        .as_array()?
+        .iter()
+        .find(|w| w.get("window_id").and_then(|s| s.as_str()) == Some(window_id))?;
+    let tiled = win
+        .get("layers")?
+        .as_array()?
+        .iter()
+        .find(|l| l.get("kind").and_then(|s| s.as_str()) == Some("tiled"))?;
+    let layout = tiled.get("layout")?;
+
+    fn first_leaf(n: &Value) -> Option<String> {
+        if let Some(id) = n.get("block_id").and_then(|s| s.as_str()) {
+            return Some(id.to_string());
+        }
+        let s = n.get("split")?;
+        s.get("before")
+            .and_then(first_leaf)
+            .or_else(|| s.get("after").and_then(first_leaf))
+    }
+
+    fn walk(n: &Value, sb: &str) -> Option<String> {
+        let s = n.get("split")?;
+        if s.get("direction").and_then(|d| d.as_str()) == Some("horizontal")
+            && s.get("before")
+                .and_then(|b| b.get("block_id"))
+                .and_then(|id| id.as_str())
+                == Some(sb)
+        {
+            return s.get("after").and_then(first_leaf);
+        }
+        s.get("before")
+            .and_then(|b| walk(b, sb))
+            .or_else(|| s.get("after").and_then(|a| walk(a, sb)))
+    }
+
+    walk(layout, sidebar_block_id)
+}
+
 /// Query a terminal block's current working directory via Rex's Lua API.
 pub fn terminal_cwd(block_id: &str) -> Option<String> {
     let code = r#"local r = rex.block.call("com.superlogical.terminal", "process", {block_id = rex.args.b}) if r and r.foreground and r.foreground.cwd then return r.foreground.cwd end if r and r.ancestors and r.ancestors[1] then return r.ancestors[1].cwd end return nil"#;
     let arg = format!("b={block_id}");
     let v = run_rex_json(&["do", "-e", code, &arg, "--json"], None)?;
     v.as_str().map(String::from).filter(|s| !s.is_empty())
+}
+
+fn clean_proc_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Strip path prefix, then strip leading login-shell '-'
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_start_matches('-');
+    // Take first whitespace-delimited token and sanitize control chars
+    let tok = base.split_whitespace().next().unwrap_or("");
+    tok.chars()
+        .filter(|c| !c.is_control())
+        .take(20)
+        .collect()
+}
+
+pub fn extract_process_label(proc_val: &Value) -> String {
+    let pick = |obj: &Value| -> Option<String> {
+        for key in ["script", "argv0", "name"] {
+            if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                let c = clean_proc_label(s);
+                if !c.is_empty() {
+                    return Some(c);
+                }
+            }
+        }
+        None
+    };
+    if let Some(fg) = proc_val.get("foreground") {
+        if let Some(lbl) = pick(fg) {
+            return lbl;
+        }
+    }
+    if let Some(ch) = proc_val.get("child") {
+        if let Some(lbl) = pick(ch) {
+            return lbl;
+        }
+    }
+    if let Some(anc) = proc_val.get("ancestors").and_then(|a| a.as_array()) {
+        if let Some(first) = anc.first() {
+            if let Some(lbl) = pick(first) {
+                return lbl;
+            }
+        }
+    }
+    "shell".to_string()
+}
+
+pub fn extract_program_status(status_val: &Value) -> String {
+    let Some(records) = status_val.get("records").and_then(|r| r.as_array()) else {
+        return "idle".to_string();
+    };
+    let rank = |s: &str| -> u8 {
+        match s {
+            "blocked" => 4,
+            "error" => 3,
+            "working" => 2,
+            "done" => 1,
+            _ => 0,
+        }
+    };
+    let mut best = "idle";
+    let mut best_rank = 0u8;
+    for rec in records {
+        let st = rec.get("state").and_then(|s| s.as_str()).unwrap_or("idle");
+        let r = rank(st);
+        if r > best_rank {
+            best_rank = r;
+            best = st;
+        }
+    }
+    best.to_string()
+}
+
+/// Query foreground program name and OSC 7501 status for a Rex terminal block in one Lua call.
+pub fn terminal_program_info(block_id: &str) -> (String, String) {
+    let code = r#"local p = rex.block.call("com.superlogical.terminal", "process", {block_id = rex.args.b}); local s = rex.block.call("com.superlogical.terminal", "program_status", {block_id = rex.args.b}); return {process = p, status = s}"#;
+    let arg = format!("b={block_id}");
+    let Some(v) = run_rex_json(&["do", "-e", code, &arg, "--json"], None) else {
+        return ("shell".to_string(), "idle".to_string());
+    };
+    let name = v
+        .get("process")
+        .map(extract_process_label)
+        .unwrap_or_else(|| "shell".to_string());
+    let status = v
+        .get("status")
+        .map(extract_program_status)
+        .unwrap_or_else(|| "idle".to_string());
+    (name, status)
+}
+
+/// Collect all wrapped external terminal (`rb-term`) blocks in `window_id` from a `session.view`
+/// snapshot, including tiled, floating, and minimized blocks, with live process & OSC 7501 status.
+pub fn query_external_terms_from_view(
+    view: &Value,
+    window_id: &str,
+) -> Vec<crate::ipc::ExternalTermInfo> {
+    let blocks = window_blocks(view, window_id);
+    let mut out = Vec::new();
+    for b in blocks {
+        if b.label != LABEL_TERM {
+            continue;
+        }
+        let placement = if b.layer_kind == "floating" {
+            if b.layer_state == "minimized" {
+                "minimized"
+            } else {
+                "floating"
+            }
+        } else {
+            "docked"
+        };
+        let (name, status) = terminal_program_info(&b.block_id);
+        out.push(crate::ipc::ExternalTermInfo {
+            block_id: b.block_id,
+            name,
+            placement: placement.to_string(),
+            status,
+            layer_id: if b.layer_kind == "floating" {
+                b.layer_id
+            } else {
+                String::new()
+            },
+        });
+    }
+    out
+}
+
+pub fn query_external_terms(
+    session_id: &str,
+    window_id: &str,
+) -> Vec<crate::ipc::ExternalTermInfo> {
+    let Some(view) = session_view(session_id) else {
+        return Vec::new();
+    };
+    query_external_terms_from_view(&view, window_id)
 }
 
 pub fn active_window_id(view: &Value) -> Option<String> {
@@ -868,5 +1145,101 @@ pub fn close_forwards_for_port(port: u16) {
                     .status();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_process_label() {
+        assert_eq!(
+            extract_process_label(&json!({
+                "foreground": {"script": "/usr/local/bin/claude", "argv0": "node", "name": "node"}
+            })),
+            "claude"
+        );
+        assert_eq!(
+            extract_process_label(&json!({
+                "foreground": {"argv0": "-zsh", "name": "zsh"}
+            })),
+            "zsh"
+        );
+        assert_eq!(
+            extract_process_label(&json!({
+                "foreground": {"argv0": "agy", "name": "agy"}
+            })),
+            "agy"
+        );
+        assert_eq!(
+            extract_process_label(&json!({
+                "child": {"argv0": "/bin/bash", "name": "bash"}
+            })),
+            "bash"
+        );
+        assert_eq!(extract_process_label(&json!({})), "shell");
+    }
+
+    #[test]
+    fn test_extract_program_status_priority() {
+        assert_eq!(extract_program_status(&json!({"records": []})), "idle");
+        assert_eq!(
+            extract_program_status(&json!({
+                "records": [
+                    {"state": "working"},
+                    {"state": "done"}
+                ]
+            })),
+            "working"
+        );
+        assert_eq!(
+            extract_program_status(&json!({
+                "records": [
+                    {"state": "working"},
+                    {"state": "blocked", "kind": "permission"},
+                    {"state": "error"}
+                ]
+            })),
+            "blocked"
+        );
+        assert_eq!(
+            extract_program_status(&json!({
+                "records": [{"state": "unknown_future_state"}]
+            })),
+            "idle"
+        );
+    }
+
+    #[test]
+    fn test_sidebar_ratio_extraction() {
+        let view = json!({
+            "windows": [{
+                "window_id": "w1",
+                "layers": [{
+                    "kind": "tiled",
+                    "layout": {
+                        "split": {
+                            "direction": "horizontal",
+                            "ratio": 0.185,
+                            "before": { "block_id": "sb1" },
+                            "after": {
+                                "split": {
+                                    "direction": "horizontal",
+                                    "ratio": 0.58,
+                                    "before": { "block_id": "ed1" },
+                                    "after": { "block_id": "tm1" }
+                                }
+                            }
+                        }
+                    }
+                }]
+            }]
+        });
+        let r = sidebar_ratio(&view, "w1", "sb1").unwrap();
+        assert!((r - 0.185).abs() < 1e-6);
+        assert_eq!(sidebar_after_block(&view, "w1", "sb1").as_deref(), Some("ed1"));
+        assert_eq!(sidebar_ratio(&view, "w1", "tm1"), None);
+        assert_eq!(sidebar_ratio(&view, "w1", "missing"), None);
     }
 }
