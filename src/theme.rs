@@ -765,13 +765,15 @@ impl RowBuf {
         }
     }
 
-    /// Push styled text wrapped in a safe OSC 8 terminal hyperlink (`http://` or `https://` only).
-    /// Allows native Rex Cmd/Ctrl+Click link opening to target the exact URL (e.g. a file path).
+    /// Push styled text wrapped in a safe OSC 8 terminal hyperlink (`http://`, `https://`, or `mailto:`).
+    /// Allows native Rex Cmd/Ctrl+Click link opening to target the exact URL without Remote Control.
     pub fn push_link(&mut self, text: &str, url: &str, style: Style) {
         if self.used >= self.cols {
             return;
         }
-        let valid_url = (url.starts_with("http://") || url.starts_with("https://"))
+        let valid_url = (url.starts_with("http://")
+            || url.starts_with("https://")
+            || url.starts_with("mailto:"))
             && !url.chars().any(|c| c.is_control() || c.is_whitespace());
         if !valid_url {
             self.push(text, style);

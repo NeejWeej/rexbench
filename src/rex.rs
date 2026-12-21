@@ -1087,7 +1087,7 @@ pub fn open_url(
     window_id: Option<&str>,
     block_id: Option<&str>,
 ) -> Result<(), String> {
-    if !(url.starts_with("http://") || url.starts_with("https://"))
+    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:"))
         || url.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err("invalid URL".into());
