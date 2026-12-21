@@ -23,7 +23,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::git::GitKind;
-use crate::ipc::{IpcMsg, load_focused_editor, pane_socket, send_msg};
+use crate::ipc::{
+    IpcMsg, load_focused_editor, open_target_candidates, pane_socket, save_focused_editor,
+    send_msg,
+};
 use crate::rex::{focus_block, whoami};
 use crate::term::{Event, drain_stdin, parse_events};
 use crate::theme::{LineInput, Rgb, Theme};
@@ -115,23 +118,27 @@ pub(super) fn open_file_from_modal(
     col: Option<usize>,
     mode: Option<&str>,
 ) {
+    let canon = std::fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
     if let Some(who) = whoami() {
-        if let Some(ed_blk) = load_focused_editor(&who.window_id) {
-            let msg = IpcMsg::Open {
-                path: abs_path.display().to_string(),
-                line,
-                col,
-                mode: mode.map(String::from),
-                diff_base: None,
-                focus: true,
-            };
+        let msg = IpcMsg::Open {
+            path: canon.display().to_string(),
+            line,
+            col,
+            mode: mode.map(String::from),
+            diff_base: None,
+            anchor: None,
+            back_spot: None,
+            focus: true,
+        };
+        for ed_blk in open_target_candidates(&who.window_id, &canon, mode, None) {
             if send_msg(&pane_socket(&ed_blk), &msg) {
+                save_focused_editor(&who.window_id, &ed_blk);
                 focus_block(&ed_blk);
                 return;
             }
         }
     }
-    let mut spec = abs_path.display().to_string();
+    let mut spec = canon.display().to_string();
     if let Some(l) = line {
         spec.push_str(&format!(":{l}"));
         if let Some(c) = col {

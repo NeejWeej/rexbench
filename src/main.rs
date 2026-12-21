@@ -33,9 +33,9 @@ use std::time::Duration;
 use crate::fuzzy::parse_query;
 use crate::ipc::{
     IpcMsg, is_inplace_editor, is_sidebar_collapsed, load_current_file, load_focused_editor,
-    load_sidebar_ratio, load_tab_root, pane_socket, save_block_orig_label, save_focused_editor,
-    save_sidebar_ratio, save_tab_root, send_msg, send_msg_wait, set_inplace_editor,
-    set_sidebar_collapsed, state_dir, take_block_orig_label, window_key,
+    load_sidebar_ratio, load_tab_root, open_target_candidates, pane_socket, save_block_orig_label,
+    save_focused_editor, save_sidebar_ratio, save_tab_root, send_msg, send_msg_wait,
+    set_inplace_editor, set_sidebar_collapsed, state_dir, take_block_orig_label, window_key,
 };
 use crate::rex::{
     LABEL_COMPARE, LABEL_EDITOR, LABEL_GIT, LABEL_HELP, LABEL_HISTORY, LABEL_PALETTE, LABEL_SEARCH,
@@ -1094,6 +1094,26 @@ fn cmd_open(spec: &str) {
         return;
     }
 
+    let msg = IpcMsg::Open {
+        path: abs.display().to_string(),
+        line,
+        col,
+        mode: None,
+        diff_base: None,
+        anchor: None,
+        back_spot: None,
+        focus: true,
+    };
+
+    // Fast path: reuse an existing live pane that already has this file open (0 subprocesses).
+    for cand in open_target_candidates(&who.window_id, &abs, None, None) {
+        if send_msg(&pane_socket(&cand), &msg) {
+            save_focused_editor(&who.window_id, &cand);
+            focus_block(&cand);
+            return;
+        }
+    }
+
     let editor = target_editor(&who.session_id, &who.window_id, &who.block_id).or_else(|| {
         // Spawn an editor pane above the terminal (or right of caller)
         let env = pane_env(&root, None);
@@ -1113,20 +1133,24 @@ fn cmd_open(spec: &str) {
     });
 
     if let Some(ed) = editor {
-        let msg = IpcMsg::Open {
-            path: abs.display().to_string(),
-            line,
-            col,
-            mode: None,
-            diff_base: None,
-            focus: true,
-        };
         let _ = send_msg_wait(&pane_socket(&ed), &msg, Duration::from_secs(4));
+        save_focused_editor(&who.window_id, &ed);
         focus_block(&ed);
     }
 }
 
 fn cmd_split(spec: Option<&str>) {
+    if matches!(spec, Some("--copy" | "--copy-right" | "--copy-below")) {
+        let direction = if spec == Some("--copy-below") {
+            "vertical"
+        } else {
+            "horizontal"
+        };
+        cmd_editor_ipc(IpcMsg::DuplicateSplit {
+            direction: direction.to_string(),
+        });
+        return;
+    }
     let Some(who) = whoami() else {
         exit(1);
     };
@@ -1410,9 +1434,15 @@ fn cmd_editor_ipc(msg: IpcMsg) {
     let Some(who) = whoami() else {
         return;
     };
+    let refocus_sender = !matches!(
+        msg,
+        IpcMsg::GoToDef | IpcMsg::GoBack | IpcMsg::PopOut | IpcMsg::DuplicateSplit { .. }
+    );
     if let Some(ed) = target_editor(&who.session_id, &who.window_id, &who.block_id) {
         let _ = send_msg_wait(&pane_socket(&ed), &msg, Duration::from_secs(2));
-        focus_block(&ed);
+        if refocus_sender {
+            focus_block(&ed);
+        }
     }
 }
 

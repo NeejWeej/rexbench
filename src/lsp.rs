@@ -920,7 +920,7 @@ fn walk_for_def(
             }
             continue;
         }
-        if !meta.is_file() || meta.len() > 512 * 1024 {
+        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
             continue;
         }
         let ext = path.extension().and_then(|s| s.to_str());

@@ -27,8 +27,9 @@ use crate::git::{
 };
 use crate::history::save_snapshot;
 use crate::ipc::{
-    IpcMsg, Settings, load_current_file, load_focused_editor, load_settings, pane_socket,
-    save_settings, save_sidebar_ratio, send_msg_wait, set_sidebar_collapsed, spawn_socket_server,
+    IpcMsg, Settings, load_current_file, load_focused_editor, load_settings,
+    open_target_candidates, pane_socket, save_focused_editor, save_settings, save_sidebar_ratio,
+    send_msg_wait, set_sidebar_collapsed, spawn_socket_server,
 };
 use crate::modals::search::{SearchHit, run_rg_search};
 use crate::rex::{
@@ -1148,23 +1149,25 @@ impl Sidebar {
 
     fn open_file_at_loc(&mut self, path: &Path, line: Option<usize>, col: Option<usize>, focus_editor: bool) {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.active_file = Some(canon);
+        self.active_file = Some(canon.clone());
         let msg = IpcMsg::Open {
-            path: path.display().to_string(),
+            path: canon.display().to_string(),
             line,
             col,
             mode: None,
             diff_base: None,
+            anchor: None,
+            back_spot: None,
             focus: focus_editor,
         };
-        if let Err(e) = self.send_to_editor(msg, focus_editor) {
+        if let Err(e) = self.send_open_to_editor(&canon, None, msg, focus_editor) {
             self.set_msg(e);
         }
     }
 
     fn open_file_in_editor(&mut self, path: &Path, diff_mode: bool, focus_editor: bool) {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.active_file = Some(canon);
+        self.active_file = Some(canon.clone());
         let mode = if diff_mode {
             Some("diff".to_string())
         } else {
@@ -1177,17 +1180,46 @@ impl Sidebar {
         } else {
             None
         };
+        let mode_hint = mode.clone();
         let msg = IpcMsg::Open {
-            path: path.display().to_string(),
+            path: canon.display().to_string(),
             line: None,
             col: None,
             mode,
             diff_base,
+            anchor: None,
+            back_spot: None,
             focus: focus_editor,
         };
-        if let Err(e) = self.send_to_editor(msg, focus_editor) {
+        if let Err(e) = self.send_open_to_editor(&canon, mode_hint.as_deref(), msg, focus_editor) {
             self.set_msg(e);
         }
+    }
+
+    fn send_open_to_editor(
+        &mut self,
+        canon: &Path,
+        mode: Option<&str>,
+        msg: IpcMsg,
+        focus: bool,
+    ) -> Result<(), String> {
+        let mut candidates = open_target_candidates(&self.window_id, canon, mode, None);
+        if let Some(ref cached) = self.cached_editor {
+            if !candidates.contains(cached) {
+                candidates.push(cached.clone());
+            }
+        }
+        for blk in candidates {
+            if crate::ipc::send_msg(&pane_socket(&blk), &msg) {
+                self.cached_editor = Some(blk.clone());
+                save_focused_editor(&self.window_id, &blk);
+                if focus {
+                    thread::spawn(move || focus_block(&blk));
+                }
+                return Ok(());
+            }
+        }
+        self.send_to_editor(msg, focus)
     }
 
     fn send_to_editor(&mut self, msg: IpcMsg, focus: bool) -> Result<(), String> {
