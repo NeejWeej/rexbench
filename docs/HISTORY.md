@@ -819,3 +819,23 @@ untested. No installation or deployment.
 - **Untested**: Real macOS/iPadOS Rex client `Cmd+Shift+J` / `Cmd+Shift+B`
   interactions across all viewport sizes, macOS arm64 native runtime (build
   validated by CI on PR), and SSH hosts.
+
+## v2.5.0 release (2026-12-21)
+
+- **What**: Bumped the version from 2.4.0 to 2.5.0 in `Cargo.toml`,
+  `Cargo.lock`, and the `install.sh` examples so tagging `v2.5.0` publishes a
+  stable multi-arch GitHub Release.
+- **Why**: Ship the unified pane/tab management and agent workflow milestones
+  in `/releases/latest` (used by `install.sh` and `rexbench update`),
+  including general file+terminal bottom splits with soft `⬓` memory,
+  intra-pane tab drag, 2-tap cross-pane Pick & Drop merge with live `SCM_RIGHTS`
+  PTY migration and empty-pane tiling (#19), plus in-place CLI launch
+  (`rexbench` / `rexbench .`), side-by-side non-destructive wrap (`Cmd+Shift+B`),
+  floating/minimizable Agent Drawer (`Cmd+Shift+J`) with live OSC 7501 status
+  pill, sidebar width persistence across toggles, and `rb-term` `Ctrl+W`/`Ctrl+T`
+  fixes (#20).
+- **Verified**: `cargo test --offline --locked`, `cargo build --release
+  --offline --locked`, `sh -n install.sh uninstall.sh`, and
+  `target/release/rexbench --version` prints `rexbench 2.5.0`.
+- **Untested**: Tag-triggered Release workflow artifacts and macOS builds
+  (validated by GitHub Actions CI on PR and tag).
